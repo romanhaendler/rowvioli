@@ -16,8 +16,8 @@ Cut out of ticket 22 after ticket 19 (see its `## Answer`, "how the tickets shou
 
 ## Acceptance criteria
 
-- [ ] One run process could hold the staging and diff tables of two target tables at once (the names derive from the table; say how in a comment where they are made).
-- [ ] No reason, line or page shows a name it did not show before, or the pages that name `_stage` / `_diff` are corrected.
-- [ ] The whole suite passes (`uv run pytest`) unchanged.
+- [x] One run process could hold the staging and diff tables of two target tables at once (the names derive from the table; say how in a comment where they are made).
+- [x] No reason, line or page shows a name it did not show before, or the pages that name `_stage` / `_diff` are corrected.
+- [x] The whole suite passes (`uv run pytest`) unchanged.
 
 ## Comments

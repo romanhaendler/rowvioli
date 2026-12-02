@@ -77,6 +77,8 @@ def claim(conn, worker, source, table):
         t["options"]["columns"] = dict(c)
     t["pinned"] = c if isinstance(c := t["options"].get("columns"), dict) else {}
     t["name"] = f"{t['schema']}.{t['table']}"
+    # the TEMP tables of the run's connection are named by the table's id, so that one connection holds several
+    t["stage"], t["diff"] = f"_stage_{t['id']}", f"_diff_{t['id']}"
     t["mirror"] = f"{quote(t['schema'])}.{quote(t['table'])}"
     t["log_table"] = f"{quote(t['schema'])}.{quote(t['table'] + '__log')}"
     t["history"] = f"{quote(t['schema'])}.{quote(t['table'] + '__history')}"
@@ -88,7 +90,7 @@ def load(conn, t):
     t["step"] = "reading the source"
     rows_read = stage(conn, t)
     t["step"] = "checking the data"
-    delivered = staged = sql(conn, COLUMNS, ["pg_temp._stage"])
+    delivered = staged = sql(conn, COLUMNS, [f"pg_temp.{t['stage']}"])
     mirror = sql(conn, COLUMNS, [t["mirror"]])  # empty before the first run
     log_columns = sql(conn, COLUMNS, [t["log_table"]])
     # decision 54: a connector whose catalog is its data (a file) has no column that goes; one its data lack this run
@@ -100,8 +102,8 @@ def load(conn, t):
     renamed = acting(t["options"].get("renamed"), had, dict(staged), logged)
     if t["catalog"] == "data" and (missing := [(n, type) for n, type in mirror if n not in dict(staged)
                                             and n not in renamed.values() and n in logged]):
-        sql(conn, "ALTER TABLE _stage " + ", ".join(f"ADD {quote(n)} {type}" for n, type in missing))
-        staged = sql(conn, COLUMNS, ["pg_temp._stage"])
+        sql(conn, f"ALTER TABLE {t['stage']} " + ", ".join(f"ADD {quote(n)} {type}" for n, type in missing))
+        staged = sql(conn, COLUMNS, [f"pg_temp.{t['stage']}"])
     plan = check(conn, t, staged, mirror, log_columns, renamed)
     staged, plan["widen"], plan["followed"] = fit(conn, t, staged, mirror, log_columns, plan["renamed"])
     t["step"] = "comparing with the mirror"
@@ -373,12 +375,12 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                             f"COMMENT ON COLUMN {t['log_table']}.{quote(name)} IS {literal(text)}")
     if key:
         names = ", ".join(quote(k) for k in key)
-        if sql(conn, f"SELECT 1 FROM _stage WHERE {' OR '.join(quote(k) + ' IS NULL' for k in key)} LIMIT 1"):
+        if sql(conn, f"SELECT 1 FROM {t['stage']} WHERE {' OR '.join(quote(k) + ' IS NULL' for k in key)} LIMIT 1"):
             # a source without a catalog delivers a field its data lack, or name otherwise, as null
             missing = " or missing from its data, where it may be named otherwise, also in case" if t["catalog"] else ""
             raise Exception(f"a key column of ({names}) is null in a row of the source{missing}: give it a value there, "
                             "or give the table a key whose columns always have one")
-        if sql(conn, f"SELECT 1 FROM _stage GROUP BY {names} HAVING count(*) > 1 LIMIT 1"):
+        if sql(conn, f"SELECT 1 FROM {t['stage']} GROUP BY {names} HAVING count(*) > 1 LIMIT 1"):
             raise Exception(f"a key combination of ({names}) occurs twice in the source: make it unique there, or give "
                             "the table a key that identifies a row")
     plan["moved"] = plan["retired"] | {old: new for new, old in renamed.items()}  # the names carry_out gives
@@ -476,7 +478,7 @@ def proven(conn, t, mirror, staged, log_columns, renamed):
                         f"count(DISTINCT m.{quote(old)})" for old, new in pairs)
     with long(f"comparing {' and '.join(f'{old} with {new}' for old, new in pairs)} in every row of {t['name']} to "
               "prove a rename; raise max_seconds once, until a run has proven it"):
-        [(rows, *found)] = sql(conn, f"SELECT count(*), {numbers} FROM ONLY {t['mirror']} m JOIN _stage s ON {on} "
+        [(rows, *found)] = sql(conn, f"SELECT count(*), {numbers} FROM ONLY {t['mirror']} m JOIN {t['stage']} s ON {on} "
                                      f"{unchanged}")
     proofs = [(old, new, equal, values) for (old, new), equal, values in zip(pairs, found[::2], found[1::2])
               if rows >= PROOF_ROWS and equal == rows and values >= PROOF_VALUES]
@@ -534,7 +536,7 @@ def fit(conn, t, staged, mirror, log_columns, renamed):
              and family(into) == family(type)]  # another family is a column that goes and comes, check() plans it
     # only a target that does not hold the staged type already needs the scan
     widened = [(table, name, wider(into, types[name]))
-               for table, name, into in misfits(conn, [p for p in pairs if wider(p[2], types[p[1]]) != p[2]])]
+               for table, name, into in misfits(conn, t, [p for p in pairs if wider(p[2], types[p[1]]) != p[2]])]
     follow = [(t["log_table"], renamed_to.get(n, n), into) for n, into in followed.items()
               if (t["log_table"], renamed_to.get(n, n)) not in {w[:2] for w in widened}]
     widened += follow
@@ -545,17 +547,17 @@ def fit(conn, t, staged, mirror, log_columns, renamed):
     return [(name, taken.get(name, type)) for name, type in staged], widened, [name for _, name, _ in follow]
 
 
-def misfits(conn, columns):
+def misfits(conn, t, columns):
     """The (table, column, type) of `columns` with a staged value that the type would change, in one scan."""
     if not columns:
         return []
     changed = [f"bool_or({quote(name)}::{type} IS DISTINCT FROM {quote(name)})" for _, name, type in columns]
     try:
-        [row] = sql(conn, f"SELECT {', '.join(changed)} FROM _stage")
+        [row] = sql(conn, f"SELECT {', '.join(changed)} FROM {t['stage']}")
     except Exception as e:  # a value too large for the type raises instead; column by column finds which
         if getattr(e, "sqlstate", None) != "22003":  # numeric_value_out_of_range
             raise
-        return columns if len(columns) == 1 else [c for column in columns for c in misfits(conn, [column])]
+        return columns if len(columns) == 1 else [c for column in columns for c in misfits(conn, t, [column])]
     return [c for c, changes in zip(columns, row) if changes]
 
 
@@ -615,24 +617,24 @@ def stage(conn, t):
                  if pa.types.is_decimal128(f.type) and 0 <= f.type.scale <= f.type.precision}
         # a reader without batches: Arrow cannot make an empty array of a list of an extension type
         empty = pa.RecordBatchReader.from_batches(batches.schema, [])
-        c.adbc_ingest("_driver" if exact else "_stage", empty, mode="create", temporary=True)
+        c.adbc_ingest("_driver" if exact else t["stage"], empty, mode="create", temporary=True)
         if exact:  # a table made AS SELECT takes milliseconds, an ALTER of 300 columns seconds
-            sql(conn, "CREATE TEMP TABLE _stage AS SELECT " + ", ".join(
+            sql(conn, f"CREATE TEMP TABLE {t['stage']} AS SELECT " + ", ".join(
                 f"{quote(n)}::{exact[n]} AS {quote(n)}" if n in exact else quote(n) for n in batches.schema.names)
                 + " FROM _driver")
             sql(conn, "DROP TABLE _driver")
         raised = []
         try:
-            rows_read = c.adbc_ingest("_stage", without_nul(batches, raised), mode="append", temporary=True)
+            rows_read = c.adbc_ingest(t["stage"], without_nul(batches, raised), mode="append", temporary=True)
         except Exception as e:  # the driver gives what the connector raised in its stream as its own error, wrapped
             if raised:
                 raise raised[0] from None
             t["step"] = "staging the rows"  # the target refused them, not the source
             # a value its column's type cannot hold (a timestamp before 4713 BC): Postgres names the column, no value
-            at = re.fullmatch(r"COPY _stage, line \d+, column (.+)", dict(getattr(e, "details", None) or []).get(
+            at = re.fullmatch(rf"COPY {t['stage']}, line \d+, column (.+)", dict(getattr(e, "details", None) or []).get(
                 b"PG_DIAG_CONTEXT", b"").decode(errors="replace"))
             if (getattr(e, "sqlstate", None) or "").startswith("22") and at and \
-                    at[1] in (types := dict(sql(conn, COLUMNS, ["pg_temp._stage"]))):
+                    at[1] in (types := dict(sql(conn, COLUMNS, [f"pg_temp.{t['stage']}"]))):
                 raise Exception(f"{t['source_table']}: column {at[1]} has a value its type in the target, "
                                 f"{types[at[1]]}, cannot hold (SQLSTATE {e.sqlstate}); cast it in a view of the source "
                                 "or change it there") from None
@@ -643,9 +645,9 @@ def stage(conn, t):
         raise Exception("the source delivered zero rows; max_delete_share = 1.0 allows an empty table")
     # the driver writes Arrow's json only as json
     to_jsonb = [f"ALTER {quote(n)} TYPE {JSONB[type]} USING {quote(n)}::{JSONB[type]}"
-                for n, type in sql(conn, COLUMNS, ["pg_temp._stage"]) if type in JSONB]
+                for n, type in sql(conn, COLUMNS, [f"pg_temp.{t['stage']}"]) if type in JSONB]
     if to_jsonb:
-        sql(conn, "ALTER TABLE _stage " + ", ".join(to_jsonb))
+        sql(conn, f"ALTER TABLE {t['stage']} " + ", ".join(to_jsonb))
     return rows_read
 
 
@@ -730,7 +732,7 @@ def odd(batch, connector):
 
 
 def diff(conn, t, staged, mirror, plan):
-    """Step 5, by the plan (decision 54): the rows that differ into the TEMP table _diff (docs/target.md "Comparing in
+    """Step 5, by the plan (decision 54): the rows that differ into the TEMP table _diff_<id> (docs/target.md "Comparing in
     the target"), over the columns of staging table and mirror together, every column list by name. Returns the
     counts."""
     had, staging = dict(mirror), dict(staged)
@@ -748,16 +750,16 @@ def diff(conn, t, staged, mirror, plan):
     on = " AND ".join(f"s.{quote(k)} = m.{quote(read.get(k, k))}" for k in t["key"])
     if not mirror or plan["key"].get("by") == "definition":  # under another key: every old row goes, every new comes
         old = f"SELECT 'D'::text, {m} FROM ONLY {t['mirror']} m UNION ALL " if mirror else ""
-        sql(conn, f"CREATE TEMP TABLE _diff (_op, {', '.join(quote(c) for c, _ in columns)}) AS "
-                  f"{old}SELECT 'I'::text, {s} FROM _stage s")
+        sql(conn, f"CREATE TEMP TABLE {t['diff']} (_op, {', '.join(quote(c) for c, _ in columns)}) AS "
+                  f"{old}SELECT 'I'::text, {s} FROM {t['stage']} s")
     else:
-        sql(conn, f"""CREATE TEMP TABLE _diff (_op, {', '.join(quote(c) for c, _ in columns)}) AS
-            SELECT 'D'::text AS _op, {m} FROM ONLY {t['mirror']} m WHERE NOT EXISTS (SELECT FROM _stage s WHERE {on})
+        sql(conn, f"""CREATE TEMP TABLE {t['diff']} (_op, {', '.join(quote(c) for c, _ in columns)}) AS
+            SELECT 'D'::text AS _op, {m} FROM ONLY {t['mirror']} m WHERE NOT EXISTS (SELECT FROM {t['stage']} s WHERE {on})
             UNION ALL
             SELECT CASE WHEN m.{first} IS NULL THEN 'I' ELSE 'U' END, {s}
-              FROM _stage s LEFT JOIN ONLY {t['mirror']} m ON {on}
+              FROM {t['stage']} s LEFT JOIN ONLY {t['mirror']} m ON {on}
              WHERE m.{first} IS NULL OR ROW({s}) IS DISTINCT FROM ROW({m})""")
-    counts = dict(sql(conn, "SELECT _op, count(*) FROM _diff GROUP BY _op"))
+    counts = dict(sql(conn, f"SELECT _op, count(*) FROM {t['diff']} GROUP BY _op"))
     return {"inserted": counts.get("I", 0), "updated": counts.get("U", 0), "deleted": counts.get("D", 0)}
 
 
@@ -790,7 +792,7 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         say(long=t["long"])
     if new:  # created inside publishing, so a mirror never exists empty
         key = f", PRIMARY KEY ({', '.join(quote(k) for k in t['key'])})" if t["key"] else ""
-        sql(conn, f"CREATE TABLE {t['mirror']} (LIKE _stage{key})")
+        sql(conn, f"CREATE TABLE {t['mirror']} (LIKE {t['stage']}{key})")
     else:
         add_columns(conn, t["mirror"], staged, [(moved.get(n, n), type) for n, type in mirror if n not in plan["gone"]])
     if t["key"] and plan["key"].get("by") != "definition":
@@ -799,19 +801,19 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         if plan["gone"]:  # a row that differs only in a column that went keeps its place in the mirror (story 5)
             ds, ms = (", ".join(f"{a}.{quote(c)}" for c, _ in staged) for a in "dm")
             kept = f" AND ROW({ds}) IS DISTINCT FROM ROW({ms})"
-        sql(conn, f"DELETE FROM ONLY {t['mirror']} m USING _diff d WHERE d._op = 'D' AND {on}")
+        sql(conn, f"DELETE FROM ONLY {t['mirror']} m USING {t['diff']} d WHERE d._op = 'D' AND {on}")
         # an update in place: as a delete and an insert, a consumer's foreign key onto the mirror refused it, or
         # cascaded the delete to its rows (ticket 17)
         values = ", ".join(f"{quote(c)} = d.{quote(c)}" for c, _ in staged)
-        updated = rowcount(conn, f"UPDATE ONLY {t['mirror']} m SET {values} FROM _diff d WHERE d._op = 'U' AND {on}{kept}")
+        updated = rowcount(conn, f"UPDATE ONLY {t['mirror']} m SET {values} FROM {t['diff']} d WHERE d._op = 'U' AND {on}{kept}")
         # with the row of a U a person deleted while the run compared, which the change log keeps (ticket 18)
-        inserted = rowcount(conn, f"""INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff d WHERE _op = 'I'
+        inserted = rowcount(conn, f"""INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM {t['diff']} d WHERE _op = 'I'
                                        OR _op = 'U' AND NOT EXISTS (SELECT FROM ONLY {t['mirror']} m WHERE {on})""")
         # the counts are the mirror's: a U only the change log gets, for a column that went, updates no row of it
         counts = {**counts, "updated": updated + inserted - counts["inserted"]}
     else:  # without a key, or under another key (decision 54): replaced as a whole
         deleted = rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
-        counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _stage"),
+        counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM {t['stage']}"),
                   "updated": 0, "deleted": deleted}
     if t["key"] and plan["key"]:  # once the old rows are gone, which may hold the new key twice
         sql(conn, f"ALTER TABLE {t['mirror']} ADD PRIMARY KEY ({', '.join(quote(k) for k in t['key'])})")
@@ -1175,7 +1177,7 @@ def write_log(conn, t, staged, log_columns, names, closed=None):
     no lock."""
     if log_columns:
         widened = add_columns(conn, t["log_table"], staged, log_columns)
-        rows = f"SELECT _op, {names} FROM _diff"
+        rows = f"SELECT _op, {names} FROM {t['diff']}"
     else:
         sql(conn, f"CREATE TABLE {t['log_table']} (_run bigint, _op text, _loaded_at timestamptz, LIKE {t['mirror']})")
         # its one key said, so that a change of key the columns table noted for an earlier change log does not stop it
