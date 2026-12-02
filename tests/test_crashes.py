@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from datetime import timedelta
 
 import psycopg
@@ -227,6 +228,63 @@ def test_a_reader_never_sees_an_empty_or_half_loaded_mirror(slow):
         reader.join()
     counts = {n for _, n in states.values()}
     assert {c for c, _ in seen} == counts and {n for _, n in seen} == counts
+
+
+def reading(rv):
+    """How many statements on the slow view still compute in the source."""
+    return rv.source("""select count(*) from pg_stat_activity where datname = current_database()
+                          and pid <> pg_backend_pid() and state = 'active' and query ilike '%slow%'""")[0][0]
+
+
+@pytest.fixture
+def sleeping(slow):
+    """The slow view sleeps a minute before its first row, and the table's max_seconds is 2."""
+    apply(slow, definition(slow, SLOW.replace("] }", '], max_seconds = 2 }')))
+    slow.source("update delay set seconds = 60, after = 0")
+    return slow
+
+
+def test_a_run_ended_after_max_seconds_ends_its_read_in_the_source(sleeping):  # spec test 3, story 8
+    worker = sleeping.start("run")
+    until(lambda: reading(sleeping))
+    out, _ = worker.communicate(timeout=20)
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "ended after max_seconds = 2"}}
+    until(lambda: not reading(sleeping), timeout=3)
+    assert status(sleeping) == ("failed", "ended after max_seconds = 2")
+    assert sleeping.target("select status, reason from _rowvioli.runs order by run desc limit 1") == [
+        ("failed", "ended after max_seconds = 2")]
+
+
+def test_a_run_whose_worker_is_killed_ends_its_read_in_the_source(sleeping):  # spec test 3, story 9
+    worker = sleeping.start("work")
+    until(lambda: reading(sleeping))
+    worker.kill()
+    worker.wait()
+    until(lambda: not reading(sleeping), timeout=3)
+    until(lambda: status(sleeping) != ("loading", None))
+    assert status(sleeping) == ("failed", "worker lost")
+
+
+def test_a_run_whose_target_connection_is_lost_ends_its_read_in_the_source(sleeping):  # spec test 3, story 9
+    worker = sleeping.start("run")
+    until(lambda: reading(sleeping))
+    sleeping.target("""select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objsubid = 2
+                         and classid <> 0 and database = (select oid from pg_database where datname = current_database())""")
+    out, _ = worker.communicate(timeout=20)
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "connection to the target lost"}}
+    until(lambda: not reading(sleeping), timeout=3)
+    assert status(sleeping) == ("failed", "connection to the target lost")
+
+
+def test_a_run_that_does_not_end_when_asked_is_killed_after_the_grace(slow):  # story 10
+    """Inside the target's ingest, with batches staged and the source stalled, the request is not seen (ticket 01)."""
+    apply(slow, definition(slow, SLOW.replace("] }", '], max_seconds = 10 }')))
+    start = time.monotonic()
+    worker = hold_filling(slow)
+    out, _ = worker.communicate(timeout=30)
+    assert time.monotonic() - start >= 15  # max_seconds and the 5 s of grace
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "ended after max_seconds = 10"}}
+    assert status(slow) == ("failed", "ended after max_seconds = 10")
 
 
 def test_a_run_killed_after_its_claim_gives_a_worker_lost_line(slow):

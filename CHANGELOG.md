@@ -6,6 +6,7 @@ Changed:
 
 - `rowvioli run` ends on SIGTERM as it ends on Ctrl+C: it kills its run processes, writes `stopped by SIGTERM, 2 runs ended` and exits with 143. Before, cron or CI cancelling it left no line. `work` still lets its runs finish.
 - `apply` empties the sealed connection and key id of a source that is no longer in the definition, so a removed source leaves no connection in the target; applying it again writes them anew. `rowvioli list <source>` from the target says that such a source is not in the definition any more.
+- A run ended after `max_seconds`, or with its target connection lost, is asked to end before it is killed: SIGINT, which its driver turns into a cancel, and a kill only after 5 seconds. So a `postgres` source's read that has not delivered its first rows is cancelled in the source instead of computing on for nobody, beside the retry. A run whose worker was killed does the same for itself and records `worker lost`. The reason of the worker, `ended after max_seconds = ...`, still stands on the run and its table. Where a run cannot be interrupted (docs/open-points.md) it is killed after the 5 seconds, so it ends up to 5 seconds later than before. Not on Windows, where runs are killed at once as before.
 - The tests run on Python 3.14 too, which every dependency ships wheels for, and the package names it among its classifiers.
 
 ## 0.5.2 (2026-11-25)

@@ -1593,14 +1593,20 @@ def long(what):
 
 
 CHANNEL = sys.stdout  # the line to the worker; main takes it away from fd 1
+ORPHANED = []  # the worker died: the run asked itself to end
 
 
 def orphaned():
     """Decision 33: a worker killed hard takes its runs with it. Stdin is a pipe from the worker that it never
     writes to; it ends with the worker on every platform (a parent id does not change on Windows), and the run
-    process ends with it; its connection and lock go too."""
+    process ends with it; its connection and lock go too. On POSIX it first asks itself as the worker asks a run
+    (work.ask), so that its driver cancels what it waits for and it records `worker lost`, and ends after 5 seconds."""
     while os.read(0, 4096):  # not sys.stdin.buffer.read(): its lock aborts the interpreter if it exits meanwhile
         pass
+    if os.name != "nt":
+        ORPHANED.append(True)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(5)
     os._exit(1)
 
 
@@ -1629,7 +1635,7 @@ def main(worker, source, table):
                                        t.get("source"))}
     if "reason" in answer:  # outside the except, so a failing fail() cannot print the unscrubbed error with it
         try:
-            answer = fail(conn, t, answer["reason"])
+            answer = fail(conn, t, "worker lost" if ORPHANED else answer["reason"])
         except Exception:  # the target dropped the connection: the lock went with it, nothing can be stored
             answer = {"status": "failed", "reason": "connection to the target lost"}
     say(table=t["name"], **answer)

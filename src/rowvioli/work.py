@@ -192,12 +192,14 @@ def listen(runs, answers, ended, seconds, lines):
     while (now := time.monotonic()) < end:
         for p, claim in runs.items():
             if claim and claim["deadline"] <= now:
-                p.kill()  # docs/target.md "Order when finishing": kill first, write the reason afterwards
-                claim["deadline"], claim["reason"] = math.inf, f"ended after max_seconds = {claim['max_seconds']}" + (
-                    f" while {claim['long']}" if claim.get("long") else "")
+                if "reason" in claim:  # asked the grace ago and not ended
+                    p.kill()
+                    claim["deadline"] = math.inf
+                    continue
+                ask(p, claim, f"ended after max_seconds = {claim['max_seconds']}" + (
+                    f" while {claim['long']}" if claim.get("long") else ""))
                 say_run(claim, "failed", claim["reason"])
                 answers[claim["claimed"]] = claim["answer"] = {"status": "failed", "reason": claim["reason"]}
-                ended.append(claim)
         wake = min([end] + [c["deadline"] for c in runs.values() if c])
         try:
             p, line = lines.get(timeout=max(0, wake - now))
@@ -225,9 +227,11 @@ def listen(runs, answers, ended, seconds, lines):
             continue
         p.wait()  # end of its output: the process has ended
         claim = runs.pop(p)
-        if claim and "answer" not in claim:  # it died after its claim, e.g. kill -9, or end_lost killed it
+        if claim and "answer" not in claim:  # it died after its claim, e.g. kill -9, or end_lost asked it
             answers[claim["claimed"]] = {"status": "failed", "reason": claim.get("reason", "worker lost")}
             say_run(claim, "failed", answers[claim["claimed"]]["reason"])
+        if claim and "reason" in claim:  # the worker asked it to end: its reason is written now that it has
+            ended.append(claim)
         if claim is None and p.returncode != 0:
             return f"a run process ended with exit code {p.returncode} before it claimed anything" + (
                 f": {p.error}" if hasattr(p, "error") else "")
@@ -235,26 +239,31 @@ def listen(runs, answers, ended, seconds, lines):
     return None
 
 
+def ask(p, claim, reason):
+    """docs/target.md "Order when finishing": asks a run to end, as SIGINT does, which its driver turns into a cancel
+    of what it waits for, the read of its source too; listen kills it after 5 seconds of grace, and the reason is
+    written once it has ended. Windows cannot send SIGINT to a process (Python's documentation): it kills at once."""
+    claim["reason"], claim["deadline"] = reason, time.monotonic() + 5
+    p.kill() if os.name == "nt" else p.send_signal(signal.SIGINT)
+
+
 def end_lost(conn, runs):
-    """Kills a run whose connection to the target is gone: it notices only at its next statement, which may come
-    after a long read of its source, and it can never publish. One that already answered is left to end."""
-    waiting = {c["run"]: p for p, c in runs.items() if c and "answer" not in c}
+    """Asks a run whose connection to the target is gone to end: it notices only at its next statement, which may
+    come after a long read of its source, and it can never publish. One that already answered is left to end."""
+    waiting = {c["run"]: p for p, c in runs.items() if c and "answer" not in c and "reason" not in c}
     for (run,) in sql(conn, LOST, [",".join(map(str, waiting))]) if waiting else []:
-        runs[waiting[run]]["reason"] = "connection to the target lost"  # said once its output ends
-        record(conn, runs[waiting[run]])  # its lock is gone, so it cannot publish any more
-        waiting[run].kill()
+        ask(waiting[run], runs[waiting[run]], "connection to the target lost")  # said once its output ends
 
 
 def record(conn, claim):
-    """The reason of a run the worker ended (after max_seconds, or with its target connection lost), on the run and
-    its table, if the run is still running. A claim may have closed the row first as `worker lost` once the lock was
-    free: the reason the worker knows replaces it, but not on the table, which belongs to that claim's run now."""
-    sql(conn, """WITH old AS (SELECT "table", status FROM _rowvioli.runs WHERE run = $1),
-                      r AS (UPDATE _rowvioli.runs SET status = 'failed', reason = $2,
+    """The reason of a run the worker ended (after max_seconds, or with its target connection lost), on the run, unless
+    it published, and on its table, unless a later claim owns it: the reason the run wrote when asked, or the `worker
+    lost` of a claim that found its lock free, gives way to the one the worker knows."""
+    sql(conn, """WITH r AS (UPDATE _rowvioli.runs SET status = 'failed', reason = $2,
                                    finished_at = coalesce(finished_at, clock_timestamp())
-                             WHERE run = $1 AND (status = 'running' OR reason = 'worker lost'))
-                 UPDATE _rowvioli.tables SET reason = $2
-                  WHERE id IN (SELECT "table" FROM old WHERE status = 'running')""",
+                             WHERE run = $1 AND status <> 'ok' RETURNING "table")
+                 UPDATE _rowvioli.tables t SET reason = $2 FROM r
+                  WHERE t.id = r."table" AND NOT EXISTS (SELECT FROM _rowvioli.runs n WHERE n."table" = t.id AND n.run > $1)""",
         [claim["run"], claim["reason"]])
 
 
