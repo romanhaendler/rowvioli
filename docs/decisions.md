@@ -843,6 +843,18 @@ Smaller departures of the build: the notification is not sent for a first fill t
 
 **Evidence.** `tests/test_run_mistakes.py`, `test_checks.py`, `test_pause_requests.py`; measurement 14.
 
+## 56. A `file` source may lie in object storage, and DuckDB's `httpfs` is fetched, not shipped
+
+**Decision.** `path` of a `file` connection may be an `s3://bucket/prefix` address, for S3 and what speaks its protocol (MinIO, R2, Google's interface). `key_id`, `secret`, `region` and `endpoint` are further values of the connection, sealed like every connection; without a key DuckDB's credential chain is used (the machine's role or environment). They reach DuckDB as a temporary secret in the run's process, never as a persistent one. With an `endpoint` the connector sets path-style addressing, and the endpoint is written with its scheme (`http://127.0.0.1:9000`). The checks of a directory hold by other means: a table with an empty part, `.` or `..` is refused and every listed object must start with `path` + `/`; the kind is the extension; an empty object is found by its size; a pattern is listed by DuckDB with every `?` read as `*` (its S3 listing has no `?`) and cut here, so each object is checked, and `rowvioli list` lists the prefix.
+
+DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, from its own repository into the user's home. Beside decision 38: it is no dependency of the package and no file of the repository, so nothing is shipped. A worker without internet access gets it brought along (`docs/package.md`).
+
+**Deviation from the spec.** `region` and `endpoint` stay readable in reasons beside `path` (decision 47); `key_id` and `secret` are scrubbed. Neither is secret, and scrubbing `region` would also cut it out of DuckDB's own words (R2's region `auto` turns `auto_detect` into `***_detect`). Decided by assumption; the owner was asked and has not objected.
+
+**Price.** A pattern over many objects is a listing and a size per object, and one request per object for its shape before the read. A refused bucket is DuckDB's `HTTP 403 Forbidden` naming the bucket, not a reason of the connector's own. Tried: MinIO only.
+
+**Evidence.** `tests/test_file_s3.py`; `.scratch/after-0.5.2/issues/17-object-storage-checks.md`.
+
 ## Corrections after the prototype
 
 | Point | Before | Now |

@@ -2,6 +2,10 @@
 
 ## 0.6.0 (unreleased)
 
+Added:
+
+- A `file` source may lie in object storage: `path = "s3://bucket/prefix"`, with `key_id`, `secret`, `region` and `endpoint` as values of the connection (sealed like every connection; without a key, DuckDB's credential chain). The same files, options, patterns and `rowvioli list` as for a directory, and a table stays inside its `path`. DuckDB fetches its `httpfs` extension at the first read, so a worker without internet access needs it brought along (docs/package.md). Tried against MinIO only. `region` and `endpoint` stay readable in reasons beside `path`; `key_id` and `secret` never show.
+
 Changed:
 
 - The schema of the target is version 5. `rowvioli init` brings a target of version 4 to 5 (and one of version 3 to 5), as the role that owns `_rowvioli.runs` or a superuser: it adds the columns `log_keep`, `pruned_at` and `group` to `_rowvioli.tables`, empty for now, and an index on `_rowvioli.runs` by table and run, which bounds the claim's search for a dead run. The step needs no new right. Every worker is updated with this release: a worker of 0.5.2 or older refuses version 5, and this program refuses version 4 until `init` has run (docs/operation.md "The target").
