@@ -16,9 +16,9 @@ Spec stories 42 to 44, 47 and 48, section "The promise measured" without the col
 
 ## Acceptance criteria
 
-- [ ] Over runs with fixed dates the share and the worst age are right for: a table always in time, one with a long gap, one younger than 30 days (measured since its first publish), one never published.
-- [ ] The upgrade test of ticket 10 still passes and the view exists after it.
-- [ ] `docs/operation.md` (story 47), `docs/definition.md` (story 48, and every other page that says "never older than") and `docs/target.md` say what the measure is.
-- [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
+- [x] Over runs with fixed dates the share and the worst age are right for: a table always in time, one with a long gap, one younger than 30 days (measured since its first publish), one never published.
+- [x] The upgrade test of ticket 10 still passes and the view exists after it.
+- [x] `docs/operation.md` (story 47), `docs/definition.md` (story 48, and every other page that says "never older than") and `docs/target.md` say what the measure is.
+- [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
