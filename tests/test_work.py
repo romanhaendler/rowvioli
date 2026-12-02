@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -320,6 +321,91 @@ def said_after_sigterm(worker):
     worker.send_signal(signal.SIGTERM)
     assert worker.wait(timeout=20) == 0
     return worker.stderr.read()
+
+
+class Gate:
+    """A forwarding socket between the program and the shared target that can stop forwarding: connections are
+    accepted and stay open, and nothing passes, as behind a paused host or a firewall that drops packets."""
+
+    def __init__(self, url):
+        self.open, self.listener = threading.Event(), socket.create_server(("127.0.0.1", 0))
+        self.open.set()
+        self.address = url.split("@", 1)[1].split("/", 1)[0].rsplit(":", 1)
+        self.url = url.replace("@" + ":".join(self.address) + "/", f"@127.0.0.1:{self.listener.getsockname()[1]}/")
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        with contextlib.suppress(OSError):  # the listener closed at the test's end
+            while True:
+                client = self.listener.accept()[0]
+                server = socket.create_connection((self.address[0], int(self.address[1])))
+                for a, b in ((client, server), (server, client)):
+                    threading.Thread(target=self.forward, args=(a, b), daemon=True).start()
+
+    def forward(self, a, b):
+        with contextlib.suppress(OSError):
+            while data := a.recv(65536):
+                self.open.wait()  # held here while stopped
+                b.sendall(data)
+        with contextlib.suppress(OSError):
+            b.shutdown(socket.SHUT_WR)
+
+
+@pytest.fixture
+def gate(ready):
+    g = Gate(ready.target_url)
+    yield g
+    g.open.set()
+    g.listener.close()
+
+
+# the worker with the bound on its questions to the target at 3 seconds instead of 60, so that the test waits seconds
+# and not a minute: set on the module in the worker's own process, so it is no option, variable or file of the program
+SHORT_BOUND = [sys.executable, "-c", "import rowvioli.work, rowvioli.cli; rowvioli.work.BOUND = 3; rowvioli.cli.main()"]
+
+
+@pytest.mark.parametrize("command", ["work", "run"])
+def test_ctrl_c_ends_the_worker_within_seconds_while_the_target_does_not_answer(ready, gate, command):
+    slow(ready, "hanging", 60, 1)
+    apply(ready, source(ready, "erp", "", '"public.hanging" = { key = ["id"] }'))
+    worker = subprocess.Popen([ROWVIOLI, command], cwd=ready.dir, env=ready._env({"ROWVIOLI_TARGET_URL": gate.url}),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    ready.started.append(worker)
+    until(lambda: ready.target("select status from _rowvioli.status") == [("loading",)])
+    gate.open.clear()
+    time.sleep(3)  # the worker asks the target every two seconds: it waits for an answer now
+    os.killpg(worker.pid, signal.SIGINT)
+    assert worker.wait(timeout=10) == 130
+    assert re.search(r"stopped by Ctrl\+C, 1 run ended$", worker.stderr.read().strip())
+
+
+def test_work_on_sigterm_ends_within_seconds_while_the_target_does_not_answer(ready, gate):
+    worker = ready.start("work", env={"ROWVIOLI_TARGET_URL": gate.url})
+    time.sleep(1)
+    gate.open.clear()
+    time.sleep(3)
+    worker.send_signal(signal.SIGTERM)
+    assert worker.wait(timeout=10) == 0
+    assert "stopping, 0 runs finish" in worker.stderr.read()
+
+
+def test_a_target_that_does_not_answer_for_the_bound_is_unreachable_and_reachable_again_when_it_answers(ready, gate):
+    ready.source("create table customers (id int primary key)")
+    apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
+    worker = subprocess.Popen([*SHORT_BOUND, "work"], cwd=ready.dir, env=ready._env({"ROWVIOLI_TARGET_URL": gate.url}),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ready.started.append(worker)
+    until(lambda: ready.target("select status from _rowvioli.status") == [("ok",)])
+    gate.open.clear()
+    time.sleep(2 + 3 + 2)  # the next question, the bound, and a try to connect again
+    gate.open.set()
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    until(lambda: ready.target("select count(*) from _rowvioli.runs where status = 'ok'") == [(2,)], timeout=20)
+    err = said_after_sigterm(worker)
+    assert err.count("⚠ the target is unreachable") == 1, err
+    assert re.search(r"⚠ the target is unreachable, connecting again every two seconds: .*3 seconds", err), err
+    assert len(re.findall(r"✔ the target is reachable again after \d+s", err)) == 1, err
+    assert err.index("⚠ the target is unreachable") < err.index("reachable again"), err
 
 
 def test_work_says_its_start_and_what_it_loads_and_the_counts_equal_those_in_runs(ready):
