@@ -5,11 +5,12 @@ from importlib.resources import files
 
 import adbc_driver_postgresql.dbapi as adbc
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # schema.sql is version 3; the step at index i brings version 3 + i to 3 + i + 1 (decision 54), with what a worker's
 # role needs on the objects it creates: the program grants nothing, so init prints it
 MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _rowvioli.columns TO worker;\n"
-                                      "GRANT SELECT, INSERT ON _rowvioli.columns__log TO worker;")]
+                                      "GRANT SELECT, INSERT ON _rowvioli.columns__log TO worker;"),
+              ("sql/migrate_4_5.sql", "")]  # the new columns of tables and the index need no right of their own
 
 # docs/target.md "Failures": a dead client or network is noticed by Postgres within seconds to a minute. The URL's
 # keepalive is libpq's, so the worker notices a dead server; SESSION is the server's, so Postgres notices a dead worker
@@ -104,9 +105,10 @@ def connect(init=False, versioned=True, pooler=True):
             role = f"SET LOCAL ROLE {owner};\n"
         transaction(conn, role + "".join(files(__package__).joinpath(step).read_text() for step in steps))
         if version is not None:
-            print(f"the schema _rowvioli is brought from version {version} to {SCHEMA_VERSION}; a worker's role needs "
-                  "these rights on its new objects, which the program does not grant (worker stands for that role):\n"
-                  + "\n".join(grants for _, grants in MIGRATIONS[version - 3:]))
+            grants = [grants for _, grants in MIGRATIONS[version - 3:] if grants]
+            print(f"the schema _rowvioli is brought from version {version} to {SCHEMA_VERSION}"
+                  + (("; a worker's role needs these rights on its new objects, which the program does not grant "
+                      "(worker stands for that role):\n" + "\n".join(grants)) if grants else ""))
         version = SCHEMA_VERSION
     if init:
         sql(conn, "SELECT pg_advisory_unlock(hashtext('_rowvioli'))")

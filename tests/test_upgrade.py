@@ -18,15 +18,24 @@ REPO = Path(__file__).resolve().parent.parent
 HOW = "needs the tag v0.4.1 in the repository: git fetch --tags"
 
 
+def release(tmp_path_factory, tag):
+    where = tmp_path_factory.mktemp(tag)
+    archive = subprocess.run(["git", "-C", str(REPO), "archive", tag, "src"], capture_output=True)
+    if archive.returncode:
+        pytest.skip(HOW.replace("v0.4.1", tag))
+    subprocess.run(["tar", "-x", "-C", str(where)], input=archive.stdout, check=True)
+    return where / "src"
+
+
 @pytest.fixture(scope="session")
 def released(tmp_path_factory):
     """The source of 0.4.1 from its tag, no network needed: its dependencies are this program's."""
-    where = tmp_path_factory.mktemp("v0.4.1")
-    archive = subprocess.run(["git", "-C", str(REPO), "archive", "v0.4.1", "src"], capture_output=True)
-    if archive.returncode:
-        pytest.skip(HOW)
-    subprocess.run(["tar", "-x", "-C", str(where)], input=archive.stdout, check=True)
-    return where / "src"
+    return release(tmp_path_factory, "v0.4.1")
+
+
+@pytest.fixture(scope="session")
+def released_0_5_2(tmp_path_factory):
+    return release(tmp_path_factory, "v0.5.2")
 
 
 def old(rv, released, *args, env=None):
@@ -124,7 +133,7 @@ def test_a_target_of_the_released_0_4_1_with_every_stuck_state_is_upgraded_by_in
 
     # the new program refuses the old target, and the old program the new one
     r = rv.run("run")
-    assert r.returncode == 1 and "this program works with version 4; rowvioli init brings it to 4" in r.stderr
+    assert r.returncode == 1 and "this program works with version 5; rowvioli init brings it to 5" in r.stderr
     catalogue = [rv.target(q) for q in CATALOGUE]
     role = f"reader_{rv.target_url.rsplit('/', 1)[1]}"
     rv.target(f"create role {role} login password 'r'")
@@ -139,7 +148,7 @@ def test_a_target_of_the_released_0_4_1_with_every_stuck_state_is_upgraded_by_in
     assert rv.run("init", env={"ROWVIOLI_TARGET_URL": rv.source_url}).returncode == 0
     assert [rv.source(q) for q in CATALOGUE] == [rv.target(q) for q in CATALOGUE]
     r = old(rv, released, "run")
-    assert r.returncode == 1 and "4" in r.stderr and "3" in r.stderr, r.stderr
+    assert r.returncode == 1 and "5" in r.stderr and "3" in r.stderr, r.stderr
 
     rv.target("update _rowvioli.tables set requested_at = now()")
     assert subprocess.run([ROWVIOLI, "run"], cwd=rv.dir, env=rv._env(None), capture_output=True,
@@ -362,3 +371,28 @@ def test_a_comment_on_op_naming_columns_the_change_log_has_several_rows_of_at_on
     rv.target("update _rowvioli.tables set requested_at = now()")
     assert rv.run("run").returncode == 0
     assert rv.target("select count(*) from raw_erp.b__log where _run = (select max(run) from _rowvioli.runs)") == [(0,)]
+
+
+def test_a_target_of_the_released_0_5_2_is_brought_to_version_5_by_init_and_a_second_init_changes_nothing(
+        rv, released_0_5_2):
+    for args in (["init"], ["key", "new"]):
+        assert old(rv, released_0_5_2, *args).returncode == 0
+    rv.source(SOURCE.strip().split(";\n")[0] + ";\n" + SOURCE.strip().split(";\n")[1])
+    definition(rv, {"customers": TABLES["customers"]})
+    assert old(rv, released_0_5_2, "apply", "sources").returncode == 0
+    assert old(rv, released_0_5_2, "run").returncode == 0
+    assert rv.target("select schema_version from _rowvioli.meta") == [(4,)]
+    status = rv.run("status")  # the new program shows a version 4 target, `status` being allowed on it
+    assert status.returncode == 0 and "customers" in status.stdout, status.stdout + status.stderr
+    shown = lambda out: re.findall(r"public\.customers\s+raw_erp\.customers", out)  # noqa: E731 (the due time moves)
+    r = rv.run("init")
+    assert r.returncode == 0 and "GRANT" not in r.stdout, r.stdout + r.stderr
+    assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]
+    assert shown(rv.run("status").stdout) == shown(status.stdout) != []
+    rv.source("update customers set city = 'Bonn' where id = 1")
+    rv.target("update _rowvioli.tables set requested_at = now()")
+    assert rv.run("run").returncode == 0, reasons(rv)
+    assert rv.target("select city from raw_erp.customers where id = 1") == [("Bonn",)]
+    catalogue = [rv.target(q) for q in CATALOGUE]
+    assert rv.run("init").stdout == "the schema _rowvioli is ready in the target\n"
+    assert [rv.target(q) for q in CATALOGUE] == catalogue

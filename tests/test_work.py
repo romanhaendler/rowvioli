@@ -505,10 +505,10 @@ def test_a_run_process_whose_target_the_program_refuses_says_why_before_its_clai
     worker = ready.start("work")
     until(lambda: ready.target("select 1 from pg_stat_activity where datname = current_database() and query like "
                                "'%The claimable tables%' and pid <> pg_backend_pid()"))  # it asks what is claimable
-    ready.target("update _rowvioli.meta set schema_version = 5; update _rowvioli.tables set requested_at = now()")
+    ready.target("update _rowvioli.meta set schema_version = 6; update _rowvioli.tables set requested_at = now()")
     time.sleep(4)  # shortcut: a time, not a condition: the run process says it on the worker's stderr alone
     worker.send_signal(signal.SIGTERM)
-    assert ("before it claimed anything: the target has schema version 5, this program works with version 4"
+    assert ("before it claimed anything: the target has schema version 6, this program works with version 5"
             in worker.communicate(timeout=20)[1])
 
 
