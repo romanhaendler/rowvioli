@@ -19,6 +19,6 @@ Spec stories 29 to 41, section "A change log may forget", testing decisions 9 an
 - [x] Testing decisions 9 and 10 pass.
 - [x] A pruning that fails fails the run with a reason that names the log and the right; nothing is published.
 - [x] A new decision in `docs/decisions.md` replaces "nothing is ever removed"; `GLOSSARY.md` ("Change log"), `docs/target.md` (story 39), `docs/definition.md` and `CHANGELOG.md` say the rule.
-- [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
+- [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
