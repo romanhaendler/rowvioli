@@ -356,8 +356,14 @@ def test_a_name_from_a_csv_header_with_a_format_character_is_shown_with_a_questi
     assert "‮" not in r.stderr and "column a?b is missing in the source" in r.stderr, r.stderr
     status = files.run("status").stdout
     assert "‮" not in status and "column a?b is missing in the source" in status, status
-    # what is stored keeps the name, and the JSON answer writes it as the escape json.dumps makes
-    assert "column a\\u202eb is missing" in r.stdout
+    # a stored reason is read in psql or a dashboard: ? there too, and the way out names the column as an escape that
+    # works when pasted; the mirror's column keeps the name
+    [(reason,)] = files.target("select reason from _rowvioli.runs where status = 'failed'")
+    assert "column a?b is missing" in reason and "‮" not in reason and "column a?b is missing" in r.stdout, reason
+    assert files.target("select column_name from information_schema.columns where table_name = 'odd' "
+                        "order by ordinal_position") == [("id",), ("a‮b",)]
+    files.target(reason[reason.index("ALTER TABLE"):])
+    assert files.target("select column_name from information_schema.columns where table_name = 'odd'") == [("id",)]
 
 
 def test_a_column_a_person_added_to_the_mirror_of_a_file_is_not_emptied_and_stops_the_run(files):  # story 8, G1

@@ -16,6 +16,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime
 from urllib.parse import unquote
 
@@ -1437,6 +1438,12 @@ ODBC_STATE = re.compile(r"(?:\bcalling '(\w+)':\s*)?\bState: ([^,]{5}), Native e
 OWN = os.path.dirname(os.path.abspath(__file__)) + os.sep  # the program's code, its shipped connectors among it
 
 
+def unseen(c):
+    """A control character, or a format character (Cf: U+202E, zero width): a reason is read in psql or a dashboard
+    too, where either would garble or hide its text, so it shows as ? there as on a terminal (story 22)."""
+    return bool(CONTROL.match(c)) or unicodedata.category(c) == "Cf"
+
+
 def reason_line(values, e, step, source=None, name=None):
     """The reason as it is stored, shown and logged: the first line of the driver's message without its wrapper,
     joined with the next when it ends in a colon, without a value of a row (VALUE), scrubbed last, so that a password
@@ -1446,9 +1453,9 @@ def reason_line(values, e, step, source=None, name=None):
     message. A database's message that may hold a row's value is withheld (withheld); `source` is the source table,
     `name` the source's."""
     if reason := withheld(e, step, source, name):
-        return scrub(values, CONTROL.sub("?", reason))
+        return scrub(values, "".join("?" if unseen(c) else c for c in reason))
     # first only a value with a line break or another control character, which the cut and the ? would break up
-    text = scrub([v for v in values if v and CONTROL.search(v)], str(e)).strip()
+    text = scrub([v for v in values if v and any(map(unseen, v))], str(e)).strip()
     raised = e.__traceback__
     while raised and raised.tb_next:
         raised = raised.tb_next
@@ -1456,9 +1463,10 @@ def reason_line(values, e, step, source=None, name=None):
     # elsewhere, by a connector of one's own, is cut as a driver's message is, since its next lines may quote a row
     if type(e) is Exception and raised and os.path.abspath(raised.tb_frame.f_code.co_filename).startswith(OWN):
         # a name its way out quotes with one is written with Unicode escapes, so that the statement works when pasted
-        text = re.sub(r'"(?:[^"]|"")*"', lambda m: "U&" + CONTROL.sub(
-            lambda c: f"\\{ord(c[0]):04X}", m[0].replace("\\", "\\\\")) if CONTROL.search(m[0]) else m[0], text)
-        text = CONTROL.sub("?", text)
+        text = re.sub(r'"(?:[^"]|"")*"', lambda m: "U&" + "".join(
+            (f"\\{ord(c):04X}" if ord(c) < 0x10000 else f"\\+{ord(c):06X}") if unseen(c) else c
+            for c in m[0].replace("\\", "\\\\")) if any(map(unseen, m[0])) else m[0], text)
+        text = "".join("?" if unseen(c) else c for c in text)
     before, _, traceback = text.partition("Traceback (most recent call last)")
     before = re.sub(r"\s*Detail: Python exception:\s*$", "", before)
     first, *rest = (WRAPPER.sub("", before).strip() or traceback.strip().split("\n")[-1]).split("\n")
