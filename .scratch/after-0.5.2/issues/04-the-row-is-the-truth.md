@@ -43,3 +43,8 @@ Spec stories 12 to 14, implementation decision "For a run it did not hear finish
   so `say_waiting()` opens no connection of its own. Ctrl+C and SIGTERM end both within seconds, the 60 s bound gives
   `the target gave no answer for 60 seconds`. Tested with `Gate` for the request; the pause line has no test of its own
   under a silent target, since it is asked by the same question as the loop's.
+- **Fixed after the merge**: the `connection to the target lost` that replaced a run's own reason in the answer came
+  from `end_lost()` mistaking a run that ended on its own for lost (see ticket 03's Comments). And
+  `test_a_run_whose_worker_is_killed_ends_its_read_in_the_source` read the status as soon as it left
+  `("loading", None)`: the orphaned run writes `worker lost` on its table before its connection lets go of the table, so
+  the test waits for the status to leave `loading` instead.

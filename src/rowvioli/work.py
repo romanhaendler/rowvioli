@@ -27,9 +27,11 @@ CLAIMABLE_AND_BUSY = f"""SELECT (SELECT count(*) FROM ({CLAIMABLE}) c),
                                 count(*) FILTER (WHERE status = 'failed' AND due_at > now()),
                                 min(due_at) FILTER (WHERE status = 'failed' AND due_at > now())
                            FROM _rowvioli.status WHERE {SCOPE}"""
-# of the given runs, those whose table is no longer loading: their lock went with their connection (decision 7)
+# of the given runs, those whose table is no longer loading: their lock went with their connection (decision 7); one
+# whose row the run closed itself has ended on its own and its answer is on its way, unless a claim closed it as lost
 LOST = """SELECT r.run FROM _rowvioli.runs r JOIN _rowvioli.status s ON s.id = r."table"
-           WHERE r.run = ANY(string_to_array($1, ',')::bigint[]) AND s.status <> 'loading'"""
+           WHERE r.run = ANY(string_to_array($1, ',')::bigint[]) AND s.status <> 'loading'
+             AND (r.status = 'running' OR r.reason = 'worker lost')"""
 
 MASCOT = """\
 .----.     .~~~~~~~.     .~~~~~~~.     .~~~~~~~.     .----.

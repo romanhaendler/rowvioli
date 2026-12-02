@@ -261,7 +261,7 @@ def test_a_run_whose_worker_is_killed_ends_its_read_in_the_source(sleeping):  # 
     worker.kill()
     worker.wait()
     until(lambda: not reading(sleeping), timeout=3)
-    until(lambda: status(sleeping) != ("loading", None))
+    until(lambda: status(sleeping)[0] != "loading")  # the run writes its reason first, then lets go of the table
     assert status(sleeping) == ("failed", "worker lost")
 
 
