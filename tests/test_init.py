@@ -49,7 +49,7 @@ def test_init_keeps_what_is_there(rv):
 def version_4(rv):
     """A target as version 4 left it: without the three columns of tables, the index of runs and the freshness view."""
     rv.target("drop view _rowvioli.freshness")
-    rv.target("alter table _rowvioli.tables drop column log_keep, drop column pruned_at, drop column \"group\"")
+    rv.target("alter table _rowvioli.tables drop column log_keep, drop column pruned_at")
     rv.target("drop index _rowvioli.runs_table_run_idx")
     rv.target("update _rowvioli.meta set schema_version = 4")
 

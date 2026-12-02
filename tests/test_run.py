@@ -496,3 +496,26 @@ def test_run_says_start_and_end_on_stderr_and_stdout_stays_one_answer(erp):
     assert json.loads(r.stdout)["tables"]["raw_erp.customers"]["status"] == "ok"
     assert re.search(r"▶ raw_erp\.customers +started +run 1\b", r.stderr)
     assert re.search(r"✔ raw_erp\.customers +ok ", r.stderr) and "started with" not in r.stderr
+
+
+def test_a_publish_notifies_rowvioli_published_with_its_counts_also_when_nothing_changed_and_a_failed_run_does_not(erp):
+    listener = psycopg.connect(erp.target_url, autocommit=True)
+    listener.execute("listen rowvioli_published")
+
+    def heard():
+        return [json.loads(n.payload) for n in listener.notifies(timeout=1, stop_after=1)]
+
+    def last_run():
+        return erp.target("select max(run) from _rowvioli.runs")[0][0]
+
+    ok(erp)
+    assert heard() == [{"schema": "raw_erp", "table": "customers", "run": last_run(),
+                        "inserted": 3, "updated": 0, "deleted": 0}]
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert heard() == [{"schema": "raw_erp", "table": "customers", "run": last_run(),
+                        "inserted": 0, "updated": 0, "deleted": 0}]
+    erp.source("drop table customers")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert run(erp)[0] == 1
+    assert heard() == []
