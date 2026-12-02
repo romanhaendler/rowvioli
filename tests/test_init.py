@@ -23,7 +23,7 @@ def test_init_twice_leaves_the_same_schema_and_meta(rv):
     assert first.returncode == 0, first.stderr
     shape = rv.target(SHAPE)
     assert {r[0] for r in shape} == {"sources", "tables", "runs", "meta", "status", "columns", "columns__log",
-                                  "columns__history"}
+                                  "columns__history", "freshness"}
 
     second = rv.run("init")
     assert second.returncode == 0, second.stderr
@@ -47,7 +47,8 @@ def test_init_keeps_what_is_there(rv):
 
 
 def version_4(rv):
-    """A target as version 4 left it: without the three columns of tables and the index of runs."""
+    """A target as version 4 left it: without the three columns of tables, the index of runs and the freshness view."""
+    rv.target("drop view _rowvioli.freshness")
     rv.target("alter table _rowvioli.tables drop column log_keep, drop column pruned_at, drop column \"group\"")
     rv.target("drop index _rowvioli.runs_table_run_idx")
     rv.target("update _rowvioli.meta set schema_version = 4")

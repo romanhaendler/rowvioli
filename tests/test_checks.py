@@ -246,6 +246,8 @@ def test_two_sources_whose_sealed_connections_are_swapped_both_fail(secret):
     code, answer = run(secret)
     assert code == 1
     assert [a["reason"].count("sealed for another source") for a in answer["tables"].values()] == [1, 1]
+    # a run that failed on its own has let go of its table before its answer reaches the worker: it is not lost
+    assert [r.count("sealed for another source") for (r,) in secret.target("select reason from _rowvioli.runs")] == [1, 1]
 
 
 

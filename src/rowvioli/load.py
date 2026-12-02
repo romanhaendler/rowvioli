@@ -590,7 +590,7 @@ def stage(conn, t):
     except Exception as e:
         raise Exception(f"the connection of source {t['source']} cannot be decrypted on worker {t['worker']}: {e}")
     # a directory is no secret, and a reason without it is not readable (decision 47)
-    t["values"] = connection_values(connection, ("path",) if t["type"] == "file" else ())
+    t["values"] = connection_values(connection, ("path", "region", "endpoint") if t["type"] == "file" else ())
     options = dict(t["options"])
     options.pop("renamed", None)  # the run's, not the connector's (decision 54)
     batches = stream(connector.read(connection, t["source_table"], options), t["type"])

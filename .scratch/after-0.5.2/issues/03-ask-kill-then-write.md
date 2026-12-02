@@ -45,3 +45,11 @@ Differences to the spec, from ticket 01's answer:
 - **The worker's line still says `failed` at the request**, as it said it at the kill; a run that publishes within the
   grace (a COMMIT past its commit point) keeps `ok` on its row, and the line is ticket 04's.
 - **A run asked after `max_seconds` ends up to 5 s later** where it does not end when asked: `max_seconds` plus the grace.
+- **Regression, fixed after the merge: a run that failed on its own was taken for lost.** A run writes its failure,
+  says its answer and closes its connection, which frees its table; until the worker reads that line, `end_lost()`
+  saw a table no longer `loading` and asked the run as one whose target connection was lost. Up to 0.5.2 that did no
+  harm, since `record()` wrote only over a row still `running` or `worker lost`; with the loosened `record()` the
+  run's own reason on its row and table became `connection to the target lost`, and with ticket 04 the answer too
+  (`test_two_sources_whose_sealed_connections_are_swapped_both_fail`, the upgrade test of 0.4.1, `run` exiting 1).
+  The fix is in `LOST`: a run counts as lost only while its row says `running`, or `worker lost` from a claim that
+  found its lock free; a row the run closed itself is its answer on the way. `record()` keeps its rule.
