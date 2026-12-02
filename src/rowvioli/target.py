@@ -27,6 +27,7 @@ CLAIMABLE = files(__package__).joinpath("sql/claimable.sql").read_text()
 
 
 NO_SCHEMA = "the target has no schema _rowvioli: run `rowvioli init` first"
+NOT_OWNER = "_rowvioli belongs to the role {0}: run rowvioli init as {0} or as a superuser; nothing was changed"
 
 
 def check_address(url, name="ROWVIOLI_TARGET_URL", way=""):
@@ -91,8 +92,14 @@ def connect(init=False, versioned=True, pooler=True):
     if init:  # a second init waits for the first and reads the version it left (init containers on replicas)
         sql(conn, "SELECT pg_advisory_lock(hashtext('_rowvioli'))")
     version = None
-    if sql(conn, "SELECT to_regclass('_rowvioli.meta') IS NOT NULL")[0][0]:
-        version = sql(conn, "SELECT schema_version FROM _rowvioli.meta")[0][0]
+    try:
+        if sql(conn, "SELECT to_regclass('_rowvioli.meta') IS NOT NULL")[0][0]:
+            version = sql(conn, "SELECT schema_version FROM _rowvioli.meta")[0][0]
+    except adbc.Error as e:  # init by a role without USAGE on _rowvioli: who owns it can run it
+        if not init or e.sqlstate != "42501":
+            raise
+        [(owner,)] = sql(conn, "SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = '_rowvioli'")
+        raise SystemExit(NOT_OWNER.format(owner)) from None
     if init and (version is None or 3 <= version < SCHEMA_VERSION):  # below 3 there is no step: refused below
         steps = [step for step, _ in MIGRATIONS[0 if version is None else version - 3:]]
         steps = ["sql/schema.sql", *steps] if version is None else steps
@@ -101,15 +108,13 @@ def connect(init=False, versioned=True, pooler=True):
             [(owner, member)] = sql(conn, "SELECT relowner::regrole::text, pg_has_role(relowner, 'MEMBER') "
                                           "FROM pg_class WHERE oid = '_rowvioli.runs'::regclass")
             if not member:
-                raise SystemExit(f"_rowvioli belongs to the role {owner}: run rowvioli init as {owner} or as a "
-                                 "superuser; nothing was changed")
+                raise SystemExit(NOT_OWNER.format(owner))
             role = f"SET LOCAL ROLE {owner};\n"
         transaction(conn, role + "".join(files(__package__).joinpath(step).read_text() for step in steps))
         if version is not None:
-            grants = [grants for _, grants in MIGRATIONS[version - 3:] if grants]
-            print(f"the schema _rowvioli is brought from version {version} to {SCHEMA_VERSION}"
-                  + (("; a worker's role needs these rights on its new objects, which the program does not grant "
-                      "(worker stands for that role):\n" + "\n".join(grants)) if grants else ""))
+            print(f"the schema _rowvioli is brought from version {version} to {SCHEMA_VERSION}; a worker's role needs "
+                  "these rights on its new objects, which the program does not grant (worker stands for that role):\n"
+                  + "\n".join(grants for _, grants in MIGRATIONS[version - 3:]))
         version = SCHEMA_VERSION
     if init:
         sql(conn, "SELECT pg_advisory_unlock(hashtext('_rowvioli'))")

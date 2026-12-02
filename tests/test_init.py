@@ -422,6 +422,18 @@ def test_init_by_a_role_that_does_not_own_the_bookkeeping_names_the_owner(rv, ow
         rv.target(f"drop owned by {other}")
         rv.target(f"drop role {other}")
 
+
+def test_init_by_a_role_without_usage_on_the_bookkeeping_names_the_owner(rv, owner):
+    other = owner.replace("owner_", "other_")
+    rv.target(f"create role {other} login password 'secret_o'")
+    try:
+        r = rv.run("init", env=as_role(rv, other))
+        assert (r.returncode, r.stderr) == (1, f"_rowvioli belongs to the role {owner}: run rowvioli init as {owner} "
+                                               "or as a superuser; nothing was changed\n"), r.stderr
+    finally:
+        rv.target(f"drop role {other}")
+
+
 def test_init_interrupted_says_that_nothing_was_changed(rv):
     rv.run("init")
     version_3(rv)
