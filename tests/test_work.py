@@ -379,6 +379,18 @@ def test_ctrl_c_ends_the_worker_within_seconds_while_the_target_does_not_answer(
     assert re.search(r"stopped by Ctrl\+C, 1 run ended$", worker.stderr.read().strip())
 
 
+def test_ctrl_c_ends_run_of_a_source_within_seconds_while_the_target_does_not_answer_its_request(ready, gate):
+    gate.open.clear()
+    worker = subprocess.Popen([ROWVIOLI, "run", "erp"], cwd=ready.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=ready._env({"ROWVIOLI_TARGET_URL": gate.url}), text=True, start_new_session=True)
+    ready.started.append(worker)
+    time.sleep(2)
+    os.killpg(worker.pid, signal.SIGINT)
+    assert worker.wait(timeout=10) == 130
+    err = worker.stderr.read()
+    assert re.search(r"stopped by Ctrl\+C, 0 runs ended$", err.strip()) and "Traceback" not in err, err
+
+
 def test_work_on_sigterm_ends_within_seconds_while_the_target_does_not_answer(ready, gate):
     worker = ready.start("work", env={"ROWVIOLI_TARGET_URL": gate.url})
     time.sleep(1)
@@ -463,7 +475,7 @@ def test_work_on_sigterm_says_stopping_and_the_run_still_says_ok(ready):
 def test_a_run_ended_after_max_seconds_gives_a_failure_line(ready):
     slow(ready, "hanging", 30, 1)
     apply(ready, source(ready, "erp", "max_seconds = 2", '"public.hanging" = { key = ["id"] }'))
-    assert re.search(r"✘ raw_erp\.hanging +failed +2\.0s  ended after max_seconds = 2", ready.run("run").stderr)
+    assert re.search(r"✘ raw_erp\.hanging +failed +2\.\ds  ended after max_seconds = 2", ready.run("run").stderr)
 
 
 def test_a_run_process_dying_before_its_claim_gives_a_line_with_its_exit_code(ready):

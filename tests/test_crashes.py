@@ -287,6 +287,46 @@ def test_a_run_that_does_not_end_when_asked_is_killed_after_the_grace(slow):  # 
     assert status(slow) == ("failed", "ended after max_seconds = 10")
 
 
+PUBLISHED = """update _rowvioli.runs set status = 'ok', finished_at = now(), inserted = 1, updated = 2, deleted = 3;
+               update _rowvioli.tables set loaded_at = now(), attempts = 0"""  # what the publish writes
+
+
+def test_a_run_whose_row_says_ok_while_the_worker_lost_it_is_ok(slow):  # spec test 4, stories 12 and 13
+    with psycopg.connect(slow.target_url) as holder:
+        holder.execute("lock table raw_erp.slow in access exclusive mode")
+        worker = slow.start("run")
+        until(lambda: waiting_on(slow, "raw_erp.slow"))
+        slow.target(PUBLISHED)  # its publish committed, but the worker never heard it
+        slow.kill_runs(worker)
+        out, err = worker.communicate(timeout=20)
+        holder.rollback()
+    assert worker.returncode == 0, err
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "ok", "inserted": 1, "updated": 2, "deleted": 3}}
+    assert re.search(r"✔ raw_erp\.slow +ok ", err) and "failed" not in err, err
+
+
+def test_a_run_that_publishes_as_it_is_ended_keeps_its_ok(slow):  # story 14
+    """The publish commits only after the worker has ended the run: `ended after max_seconds` waits for it, and gives way."""
+    apply(slow, definition(slow, SLOW.replace("] }", '], max_seconds = 2 }')))
+    with psycopg.connect(slow.target_url) as holder:  # holds the run at the diff, then publishes for it
+        holder.execute("lock table raw_erp.slow in access exclusive mode")
+        worker = slow.start("run")
+        run = until(lambda: waiting_on(slow, "raw_erp.slow"))
+        holder.execute(PUBLISHED)
+        # asked after 2 s, killed after the grace, its server process gone (its own failure, which waits for the
+        # publish too, is an artefact of the test); then the worker's reason waits for the publish
+        until(lambda: not slow.target("select count(*) from pg_stat_activity where pid = %s", [run])[0][0], timeout=20)
+        until(lambda: slow.target("""select count(*) from pg_stat_activity where datname = current_database()
+                                       and wait_event_type = 'Lock' and query ilike '%status <> ''ok''%'""")[0][0])
+        holder.commit()
+        out, err = worker.communicate(timeout=20)
+    assert worker.returncode == 0, err
+    assert json.loads(out)["tables"]["raw_erp.slow"]["status"] == "ok"
+    assert slow.target("select status, reason from _rowvioli.runs order by run desc limit 1") == [("ok", None)]
+    assert status(slow) == ("ok", None)
+    assert "failed" not in err, err
+
+
 def test_a_run_killed_after_its_claim_gives_a_worker_lost_line(slow):
     with psycopg.connect(slow.target_url) as holder:
         holder.execute("lock table raw_erp.slow in access exclusive mode")

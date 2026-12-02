@@ -107,8 +107,6 @@ def command(a):
             return
         started = time.monotonic()
         answers, crashed = work.run(a.source or "", a.table or "", a.slots)
-        if not answers and not a.source:
-            work.say_waiting()
         print(json.dumps({"seconds": round(time.monotonic() - started, 1), "tables": answers}))
         sys.exit(1 if crashed or any(answer["status"] != "ok" for answer in answers.values()) else 0)
 

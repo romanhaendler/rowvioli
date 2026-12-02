@@ -19,10 +19,13 @@ from . import definition, load, target
 from .target import CLAIMABLE, sql
 
 SCOPE = "($1::text = '' OR source = $1::text) AND ($2::text = '' OR source_table = $2::text)"
-# how many runs may start now, and whether anything in scope is due or loading
+# how many runs may start now, whether anything in scope is due or loading, and how many wait out their pause after a
+# failure, until when the first
 CLAIMABLE_AND_BUSY = f"""SELECT (SELECT count(*) FROM ({CLAIMABLE}) c),
                                 count(*) FILTER (WHERE status = 'loading' OR due_at <= now()),
-                                coalesce(max(length(target_table)), 0)
+                                coalesce(max(length(target_table)), 0),
+                                count(*) FILTER (WHERE status = 'failed' AND due_at > now()),
+                                min(due_at) FILTER (WHERE status = 'failed' AND due_at > now())
                            FROM _rowvioli.status WHERE {SCOPE}"""
 # of the given runs, those whose table is no longer loading: their lock went with their connection (decision 7)
 LOST = """SELECT r.run FROM _rowvioli.runs r JOIN _rowvioli.status s ON s.id = r."table"
@@ -131,7 +134,7 @@ def loop(slots, source="", table="", once=False):
     worker = f"{socket.gethostname()}:{os.getpid()}"
     answers, runs, crashed = {}, {}, False  # runs: process -> what it said after its claim, None until then
     said_crash = None
-    ended = []  # runs killed after max_seconds whose reason is not yet recorded
+    ended = []  # runs that ended without an answer the worker takes: their row is read, the worker's reason recorded
     signal.signal(signal.SIGINT, lambda *_: HEARD.append(("Ctrl+C", 130)))
     lines = queue.Queue()  # what the run processes say, from one reader thread each
     if once:  # `run` answers SIGTERM as Ctrl+C
@@ -140,11 +143,14 @@ def loop(slots, source="", table="", once=False):
         for name in ("SIGTERM", "SIGBREAK"):  # Windows never delivers SIGTERM; Ctrl+Break is its stop signal
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), lambda *_: HEARD.append(None))
-    conn, started = None, once
+    conn, started, requesting = None, once, bool(source)
     stopped, down = False, None  # down: when the target became unreachable
     while True:
         try:
             conn = conn or ask(target.connect)
+            if requesting:  # `run <source>`, before anything is claimed
+                ask(request, conn, source, table)
+                requesting = False
             if not started:
                 if sys.stderr and sys.stderr.isatty():
                     out(MASCOT + "\n")
@@ -152,9 +158,9 @@ def loop(slots, source="", table="", once=False):
                     f"{ask(sql, conn, 'SELECT current_database()')[0][0]}")
                 started = True
             while ended:
-                record(conn, ended[0])
+                answers[ended[0]["claimed"]] = record(conn, ended[0])
                 ended.pop(0)
-            claimable, busy, width = ask(sql, conn, CLAIMABLE_AND_BUSY, [source, table])[0]
+            claimable, busy, width, pausing, first = ask(sql, conn, CLAIMABLE_AND_BUSY, [source, table])[0]
             WIDTH = max(WIDTH, width)
             end_lost(conn, runs)
             if down:
@@ -192,6 +198,8 @@ def loop(slots, source="", table="", once=False):
         if (once and not runs and (crashed or not busy)) or (stopping and not runs):
             if conn:
                 conn.close()
+            if once and not source and not answers and pausing:
+                say_waiting(pausing, first)
             return answers, crashed
         for _ in range(0 if stopping or (once and crashed) else min(claimable, slots - len(runs))):
             p = subprocess.Popen([sys.executable, "-m", "rowvioli.load", worker, source, table],
@@ -230,10 +238,20 @@ def say_run(claim, outcome, text):
     say(f"{claim['claimed']:<{WIDTH}} {outcome:<7} {secs:>8}  {text}", {"started": "▶", "ok": "✔"}.get(outcome, "✘"))
 
 
+def say_answer(claim, answer):
+    """A run's line for its answer: the counts of an `ok`, the reason of a failure."""
+    if answer["status"] == "ok":
+        # shortcut: a count of more than 8 digits pushes its line, widen when a run changes 100 million rows
+        say_run(claim, "ok", " ".join(f"{sign + format(answer[k], ','):>11}" for sign, k in zip("+~-", ("inserted", "updated", "deleted"))))
+    else:
+        say_run(claim, "failed", answer["reason"])
+
+
 def listen(runs, answers, ended, seconds, lines):
-    """Reads what the run processes say, for `seconds` or until one ends, and kills a run that exceeds its
-    `max_seconds`; its claim goes to `ended`. Returns the line to say if one died before it claimed anything, with
-    the cause it said."""
+    """Reads what the run processes say, for `seconds` or until one ends, and asks a run that exceeds its
+    `max_seconds` to end. A run that ended without an answer the worker takes (it was asked, lost its target
+    connection, or died) goes to `ended`, whose row tells. Returns the line to say if one died before it claimed
+    anything, with the cause it said."""
     end = time.monotonic() + seconds
     while (now := time.monotonic()) < end:
         for p, claim in runs.items():
@@ -244,8 +262,6 @@ def listen(runs, answers, ended, seconds, lines):
                     continue
                 interrupt(p, claim, f"ended after max_seconds = {claim['max_seconds']}" + (
                     f" while {claim['long']}" if claim.get("long") else ""))
-                say_run(claim, "failed", claim["reason"])
-                answers[claim["claimed"]] = claim["answer"] = {"status": "failed", "reason": claim["reason"]}
         wake = min([end] + [c["deadline"] for c in runs.values() if c])
         try:
             p, line = lines.get(timeout=max(0, wake - now))
@@ -260,23 +276,17 @@ def listen(runs, answers, ended, seconds, lines):
                 say_run(runs[p], "started", f"run {said['run']}")
             elif "long" in said:  # a step of a change that may outlast max_seconds, or its end (decision 54)
                 runs[p]["long"] = said["long"]
-            elif "answer" not in runs[p]:  # a run killed after max_seconds may still have answered
+            elif said["status"] != "ok" and ("reason" in runs[p] or said["reason"] == "connection to the target lost"):
+                # asked by the worker, whose reason wins, or unable to record its own: its row tells once it has ended
+                runs[p].setdefault("reason", said["reason"])
+            else:
                 answers[said.pop("table")] = runs[p]["answer"] = said
-                if said.get("reason") == "connection to the target lost":  # the run could not record it itself
-                    ended.append(runs[p] | {"reason": said["reason"]})
-                if said["status"] == "ok":
-                    # shortcut: a count of more than 8 digits pushes its line, widen when a run changes 100 million rows
-                    say_run(runs[p], "ok", " ".join(f"{sign + format(said[k], ','):>11}" for sign, k in zip("+~-", ("inserted", "updated", "deleted"))))
-                else:
-                    say_run(runs[p], "failed", said["reason"])
+                say_answer(runs[p], said)
                 runs[p]["deadline"] = math.inf
             continue
         p.wait()  # end of its output: the process has ended
         claim = runs.pop(p)
-        if claim and "answer" not in claim:  # it died after its claim, e.g. kill -9, or end_lost asked it
-            answers[claim["claimed"]] = {"status": "failed", "reason": claim.get("reason", "worker lost")}
-            say_run(claim, "failed", answers[claim["claimed"]]["reason"])
-        if claim and "reason" in claim:  # the worker asked it to end: its reason is written now that it has
+        if claim and "answer" not in claim:  # asked, lost, or died after its claim (kill -9)
             ended.append(claim)
         if claim is None and p.returncode != 0:
             return f"a run process ended with exit code {p.returncode} before it claimed anything" + (
@@ -287,8 +297,8 @@ def listen(runs, answers, ended, seconds, lines):
 
 def interrupt(p, claim, reason):
     """docs/target.md "Order when finishing": asks a run to end, as SIGINT does, which its driver turns into a cancel
-    of what it waits for, the read of its source too; listen kills it after 5 seconds of grace, and the reason is
-    written once it has ended. Windows cannot send SIGINT to a process (Python's documentation): it kills at once."""
+    of what it waits for, the read of its source too; listen kills it after 5 seconds of grace, and once it has ended
+    record() reads its row and writes the reason. Windows cannot send SIGINT to a process (Python's documentation): it kills at once."""
     claim["reason"], claim["deadline"] = reason, time.monotonic() + 5
     p.kill() if os.name == "nt" else p.send_signal(signal.SIGINT)
 
@@ -298,58 +308,63 @@ def end_lost(conn, runs):
     come after a long read of its source, and it can never publish. One that already answered is left to end."""
     waiting = {c["run"]: p for p, c in runs.items() if c and "answer" not in c and "reason" not in c}
     for (run,) in ask(sql, conn, LOST, [",".join(map(str, waiting))]) if waiting else []:
-        interrupt(waiting[run], runs[waiting[run]], "connection to the target lost")  # said once its output ends
+        interrupt(waiting[run], runs[waiting[run]], "connection to the target lost")  # said once it has ended
 
 
 def record(conn, claim):
-    """The reason of a run the worker ended (after max_seconds, or with its target connection lost), on the run, unless
-    it published, and on its table, unless a later claim owns it: the reason the run wrote when asked, or the `worker
-    lost` of a claim that found its lock free, gives way to the one the worker knows."""
-    ask(sql, conn, """WITH r AS (UPDATE _rowvioli.runs SET status = 'failed', reason = $2,
-                                   finished_at = coalesce(finished_at, clock_timestamp())
-                             WHERE run = $1 AND status <> 'ok' RETURNING "table")
-                 UPDATE _rowvioli.tables t SET reason = $2 FROM r
-                  WHERE t.id = r."table" AND NOT EXISTS (SELECT FROM _rowvioli.runs n WHERE n."table" = t.id AND n.run > $1)""",
-        [claim["run"], claim["reason"]])
+    """The answer and line of a run the worker did not hear finish (it ended it, lost it, or saw it die): its row is the
+    truth, since the publishing transaction writes the `ok`. The worker's reason goes on the run, unless it published,
+    and on its table, unless a later claim owns it: the reason the run wrote when asked, or the `worker lost` of a claim
+    that found its lock free, gives way to it. A run that died without one keeps `worker lost` from the view."""
+    if "reason" in claim:  # waits for a publish still committing, then leaves its `ok`
+        ask(sql, conn, """WITH r AS (UPDATE _rowvioli.runs SET status = 'failed', reason = $2,
+                                       finished_at = coalesce(finished_at, clock_timestamp())
+                                 WHERE run = $1 AND status <> 'ok' RETURNING "table")
+                     UPDATE _rowvioli.tables t SET reason = $2 FROM r
+                      WHERE t.id = r."table" AND NOT EXISTS (SELECT FROM _rowvioli.runs n WHERE n."table" = t.id AND n.run > $1)""",
+            [claim["run"], claim["reason"]])
+    [(status, *counts)] = ask(sql, conn, "SELECT status, inserted, updated, deleted FROM _rowvioli.runs WHERE run = $1",
+                              [claim["run"]])
+    answer = ({"status": "ok"} | dict(zip(("inserted", "updated", "deleted"), counts)) if status == "ok"
+              else {"status": "failed", "reason": claim.get("reason", "worker lost")})
+    say_answer(claim, answer)
+    return answer
 
 
 def run(source, table, slots):
-    """`rowvioli run [<source> [<table>]]`: naming something requests it, then loads until nothing in scope is
-    due or loading. Returns ({target table: answer}, crashed)."""
-    if source:
-        conn = target.connect()
-        requested = sql(conn, f"""UPDATE _rowvioli.tables SET requested_at = now()
-                                   WHERE id IN (SELECT id FROM _rowvioli.status WHERE {SCOPE}) RETURNING id""",
-                        [source, table])
-        like = [] if requested or not table else sql(
-            conn, "SELECT source_table FROM _rowvioli.status WHERE source = $1 AND right(source_table, $3::int) = $2::text",
-            [source, "." + table, len(table) + 1])
-        # a first name that is no source: the person may have given the table, so look for the source that holds it
-        is_source = requested or sql(conn, "SELECT 1 FROM _rowvioli.status WHERE source = $1", [source])
-        sources = [] if is_source else [r[0] for r in sql(
-            conn, "SELECT DISTINCT source FROM _rowvioli.status WHERE right(source_table, $2::int) = $1::text",
-            ["." + source, len(source) + 1])]
-        row = [] if is_source else sql(conn, "SELECT enabled FROM _rowvioli.sources WHERE name = $1", [source])
-        conn.close()
-        if row:  # a source of the definition's past or without tables yet: not a mistake in the name
-            raise SystemExit(f"{source} has no tables; `rowvioli list {source}` prints them" if row[0][0]
-                             else f"{source} is not in the definition any more")
-        if not is_source:
-            raise SystemExit((f"{source} {table}: " if table else "") + f"{source} is no source: the first name of `run` is a source, the second a table"
-                             + (f"; did you mean `rowvioli run {sources[0]} {source}`" if len(sources) == 1 else ""))
-        if not requested:
-            raise SystemExit(f"{source} {table}".strip() + ": no enabled table has this name"
-                             + (f"; did you mean {like[0][0]}" if len(like) == 1 else ""))
+    """`rowvioli run [<source> [<table>]]`: naming something requests it (request), then loads until nothing in scope
+    is due or loading. Returns ({target table: answer}, crashed)."""
     return loop(slots, source, table, once=True)
 
 
-def say_waiting():
-    """`run` without names loaded nothing: if tables wait out the pause after a failure, say so on stderr."""
-    conn = target.connect(versioned=False)
-    [(n, due)] = sql(conn, "SELECT count(*), min(due_at) FROM _rowvioli.status WHERE status = 'failed' AND due_at > now()")
-    conn.close()
-    if n:
-        due = due.astimezone()
-        when = due.strftime("%H:%M:%S" if due.date() == datetime.now().date() else "%Y-%m-%d %H:%M:%S")
-        say(f"{n} table{'s wait out their pause' if n > 1 else ' waits out its pause'} after a failure, the first "
-            f"until {when}; `rowvioli run <source>` loads them now")
+def request(conn, source, table):
+    """The request of `run <source> [<table>]`, asked by the loop (ask), or the message for a name that is none."""
+    requested = sql(conn, f"""UPDATE _rowvioli.tables SET requested_at = now()
+                               WHERE id IN (SELECT id FROM _rowvioli.status WHERE {SCOPE}) RETURNING id""",
+                    [source, table])
+    like = [] if requested or not table else sql(
+        conn, "SELECT source_table FROM _rowvioli.status WHERE source = $1 AND right(source_table, $3::int) = $2::text",
+        [source, "." + table, len(table) + 1])
+    # a first name that is no source: the person may have given the table, so look for the source that holds it
+    is_source = requested or sql(conn, "SELECT 1 FROM _rowvioli.status WHERE source = $1", [source])
+    sources = [] if is_source else [r[0] for r in sql(
+        conn, "SELECT DISTINCT source FROM _rowvioli.status WHERE right(source_table, $2::int) = $1::text",
+        ["." + source, len(source) + 1])]
+    row = [] if is_source else sql(conn, "SELECT enabled FROM _rowvioli.sources WHERE name = $1", [source])
+    if row:  # a source of the definition's past or without tables yet: not a mistake in the name
+        raise SystemExit(f"{source} has no tables; `rowvioli list {source}` prints them" if row[0][0]
+                         else f"{source} is not in the definition any more")
+    if not is_source:
+        raise SystemExit((f"{source} {table}: " if table else "") + f"{source} is no source: the first name of `run` is a source, the second a table"
+                         + (f"; did you mean `rowvioli run {sources[0]} {source}`" if len(sources) == 1 else ""))
+    if not requested:
+        raise SystemExit(f"{source} {table}".strip() + ": no enabled table has this name"
+                         + (f"; did you mean {like[0][0]}" if len(like) == 1 else ""))
+
+
+def say_waiting(n, due):
+    """`run` without names loaded nothing while `n` tables wait out the pause after a failure: says so on stderr."""
+    due = due.astimezone()
+    when = due.strftime("%H:%M:%S" if due.date() == datetime.now().date() else "%Y-%m-%d %H:%M:%S")
+    say(f"{n} table{'s wait out their pause' if n > 1 else ' waits out its pause'} after a failure, the first "
+        f"until {when}; `rowvioli run <source>` loads them now")
