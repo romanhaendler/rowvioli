@@ -1,4 +1,5 @@
 """`rowvioli status`: the view as a table, read as the user reads it."""
+import re
 from datetime import datetime, timedelta, timezone
 
 import psycopg
@@ -24,7 +25,7 @@ def rows(rv, *args):
     r = rv.run("status", *args)
     assert r.returncode == 0, r.stderr
     header, *lines = r.stdout.splitlines()
-    assert header.split() == ["source", "table", "target", "max_age", "age", "due", "status", "reason"]
+    assert header.split() == ["source", "table", "target", "max_age", "age", "due", "kept", "status", "reason"]
     return [line.split() for line in lines]
 
 
@@ -116,6 +117,32 @@ def test_a_role_that_may_only_read_the_status_view_can_run_status(rv, add):
     rv.target("drop schema _rowvioli cascade")
     r = rv.run("status", env={"ROWVIOLI_TARGET_URL": url})
     assert r.returncode != 0 and "rowvioli init" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_kept_is_one_decimal_and_empty_for_a_table_never_published(rv, add):
+    add("erp", "a", max_age="1h")
+    add("erp", "never")
+    rv.target("insert into _rowvioli.runs (\"table\", worker, started_at, finished_at, status) "
+              "select id, 'w', m, m, 'ok' from _rowvioli.tables, "
+              "generate_series(now() - interval '10 days', now() - interval '3 hours', interval '30 minutes') m "
+              "where source_table = 'a'")
+    lines = {line.split()[1]: line for line in rv.run("status").stdout.splitlines()[1:]}
+    assert re.search(r"\b\d\d\.\d %", lines["a"]), lines["a"]  # late for the last two of 240 hours: 99.2
+    assert "%" not in lines["never"]
+
+
+def test_a_role_that_may_only_read_the_status_view_gets_an_empty_kept(rv, add):
+    add("erp", "t")
+    role = f"viewer_{rv.target_url.rsplit('/', 1)[1]}"
+    rv.target(f"create role {role} login password 'v'")
+    try:
+        rv.target(f"grant usage on schema _rowvioli to {role}")
+        rv.target(f"grant select on _rowvioli.status to {role}")
+        r = rv.run("status", env={"ROWVIOLI_TARGET_URL": rv.target_url.replace("postgres:harness-pw-7@", f"{role}:v@")})
+        assert r.returncode == 0 and r.stderr == "" and "%" not in r.stdout and "erp" in r.stdout, r.stderr
+    finally:
+        rv.target(f"drop owned by {role}")
+        rv.target(f"drop role {role}")
 
 
 def test_a_reason_with_control_characters_is_printed_with_question_marks(rv, add):

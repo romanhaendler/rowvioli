@@ -33,11 +33,11 @@ rowvioli status             # whenever you want to look
 
 ```
 $ rowvioli status
-source  table             target             max_age  age     due        status   reason
-crm     contacts          raw_crm.contacts   1d       3h      in 50s     failed   62 % of the rows would be deleted, more than max_delete_share = 0.5 allows: the source table may have been replaced or emptied; if so, max_delete_share = 1.0 on the table lets one run through
-erp     public.customers  raw_erp.customers  1h       1h 3m   now        loading  485,000 of about 1,000,000 rows
-erp     public.items      raw_erp.items      1h       40m     in 20m     ok
-erp     public.orders     raw_erp.orders     5m       2m 14s  in 2m 46s  ok
+source  table             target             max_age  age     due        kept    status   reason
+crm     contacts          raw_crm.contacts   1d       3h      in 50s     71.4 %  failed   62 % of the rows would be deleted, more than max_delete_share = 0.5 allows: the source table may have been replaced or emptied; if so, max_delete_share = 1.0 on the table lets one run through
+erp     public.customers  raw_erp.customers  1h       1h 3m   now        93.0 %  loading  485,000 of about 1,000,000 rows
+erp     public.items      raw_erp.items      1h       40m     in 20m     99.6 %  ok
+erp     public.orders     raw_erp.orders     5m       2m 14s  in 2m 46s  99.1 %  ok
 ```
 
 That is the whole usage. `docker compose up` in [examples/quickstart](https://github.com/romanhaendler/rowvioli/tree/main/examples/quickstart) plays it with a source and a target. There is no schedule, no queue and no job. One table in the target is work list, state and monitoring at once.
@@ -85,8 +85,8 @@ the schema _rowvioli is ready in the target
 applied 1 sources with 1 tables
 2026-11-17 21:02:39 ▶ raw_try.customers started           run 1
 2026-11-17 21:02:39 ✔ raw_try.customers ok          0.5s           +3          ~0          -0
-source  table          target             max_age  age  due    status  reason
-try     customers.csv  raw_try.customers  1h       1s   in 1h  ok
+source  table          target             max_age  age  due    kept     status  reason
+try     customers.csv  raw_try.customers  1h       1s   in 1h  100.0 %  ok
  customer_no | name  | city
 -------------+-------+-------
  1           | Anna  | Bonn

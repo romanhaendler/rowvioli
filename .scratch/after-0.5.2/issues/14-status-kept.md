@@ -16,8 +16,8 @@ Spec stories 45 and 46, the point "`rowvioli status` gets the column `kept`", th
 
 ## Acceptance criteria
 
-- [ ] `kept` stands between `due` and `status`, one decimal, in the form of the spec's example.
-- [ ] A role that may read only the status view gets an empty cell and no error.
+- [x] `kept` stands between `due` and `status`, one decimal, in the form of the spec's example.
+- [x] A role that may read only the status view gets an empty cell and no error.
 - [ ] The examples of `status` in README and `docs/` are copied from real output.
 - [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
