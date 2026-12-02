@@ -532,7 +532,7 @@ def test_say_writes_a_reason_with_control_characters_as_question_marks(capsys):
 
 
 def test_plain_replaces_exactly_the_c0_del_and_c1_characters_and_the_two_line_separators():
-    for code in (0x00, 0x1f, 0x7f, 0x9f, 0x2028, 0x2029):
+    for code in (0x00, 0x1f, 0x7f, 0x9f, 0x2028, 0x2029, 0x200b, 0x202e, 0xfeff):  # the last three: format characters
         assert work.plain(chr(code)) == "?", hex(code)
     for code in (0x20, 0x7e, 0xa0):
         assert work.plain(chr(code)) == chr(code), hex(code)

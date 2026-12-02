@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.3 (unreleased)
+
+Changed:
+
+- `apply` refuses a control character in the name of a connector option and in `type`, and a format character (U+202E, zero width, U+FEFF) in a source name, `target_schema` and `target_table`, showing it as an escape. Every line and cell the program prints shows a format character as `?`, as it does a control character, so a name from a source (a CSV header) cannot show reversed. Option values are untouched: `sep = "\t"` works.
+- A `max_age` with a digit that is not 0 to 9 (`1٣h`) gets a message that says the digits 0 to 9.
+
 ## 0.5.2 (2026-11-25)
 
 Changed:
