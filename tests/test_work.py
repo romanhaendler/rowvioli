@@ -201,6 +201,20 @@ def test_ctrl_c_ends_the_worker_with_one_line_130_and_no_run_process_left(ready,
     assert ready.target("select status, reason from _rowvioli.runs") == [("running", None)]  # nothing recorded
 
 
+def test_sigterm_ends_run_with_one_line_143_and_no_run_process_left(ready):
+    slow(ready, "hanging", 60, 1)
+    apply(ready, source(ready, "erp", "", '"public.hanging" = { key = ["id"] }'))
+    worker = ready.start("run")
+    until(lambda: ready.target("select status from _rowvioli.status") == [("loading",)])
+    [run] = [int(x) for x in subprocess.run(["pgrep", "-P", str(worker.pid)], capture_output=True, text=True).stdout.split()]
+    worker.send_signal(signal.SIGTERM)
+    assert worker.wait(timeout=10) == 143
+    err = worker.stderr.read()
+    assert re.search(r"stopped by SIGTERM, 1 run ended$", err.strip()) and "Traceback" not in err, err
+    assert not alive(run)
+    until(lambda: ready.target("select reason from _rowvioli.status") == [("worker lost",)], timeout=20)
+
+
 def test_with_the_limits_full_the_targets_connections_stay_at_the_running_tables_plus_one_per_worker(ready):
     tables = "\n".join(f'"public.slow{i}" = {{ key = ["id"] }}' for i in range(4))
     for i in range(4):

@@ -1,6 +1,6 @@
 # Open points
 
-What is undecided, unverified or unbuilt at the release of 0.2.0 on 2026-11-18, after load times, visibility, target names, history, three shakedowns and the first mirror out of the box.
+What is undecided, unverified or unbuilt at the release of 0.5.2 on 2026-11-25.
 
 ## Decisions for the owner
 
@@ -9,9 +9,6 @@ None at the moment.
 Decided after the prototype and no longer open: percent-encoding a password in a URL, stopping `work`, asking what is claimable, and one `target_schema` per source (decisions 32 to 35; the rule about names is replaced by decision 39).
 
 Decided in the second round and no longer open: new tables of the source do not arrive by themselves (decision 21), one key pair for all workers (decision 26), no second Postgres driver (decision 28), the address of the target comes from the worker's environment (decision 30), and the smaller points collected in decision 31.
-
-## Left open
-
 
 ## Not verified
 
@@ -83,7 +80,7 @@ Unchanged from the first round:
 
 - The web UI.
 - The command `request`, reading only rows from a timestamp on, patterns for table names, and workers that serve only some sources.
-- Migrating the schema from a version older than 3. `init` has one step, version 3 to 4 (decision 54); a target older than 3 is refused.
+- Migrating the schema from a version older than 3. `init` has one step per version from 3 on (decision 54); a target older than 3 is refused.
 
 The prototype's code is on branch `prototype-impl`.
 

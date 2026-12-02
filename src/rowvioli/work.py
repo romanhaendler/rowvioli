@@ -88,7 +88,7 @@ def loop(slots, source="", table="", once=False):
     nothing in scope is due or loading. `crashed`: a run process died before it claimed anything; `once` then
     starts no more, so it cannot start processes forever. Without `once`, SIGTERM (Ctrl+Break on Windows) makes it
     start nothing new and return once its runs have ended (decision 33). SIGINT (Ctrl+C), with or without `once`,
-    kills the run processes, says so in one line and exits with 130; nothing is recorded, the tables close as `worker
+    and SIGTERM with `once`, kill the run processes, says so in one line and exits with 130; nothing is recorded, the tables close as `worker
     lost` (decision 7)."""
     global WIDTH
     worker = f"{socket.gethostname()}:{os.getpid()}"
@@ -96,9 +96,11 @@ def loop(slots, source="", table="", once=False):
     said_crash = None
     ended = []  # runs killed after max_seconds whose reason is not yet recorded
     stopping, interrupted = [], []
-    signal.signal(signal.SIGINT, lambda *_: interrupted.append(True))  # seen within two seconds, not mid-statement
+    signal.signal(signal.SIGINT, lambda *_: interrupted.append(("Ctrl+C", 130)))  # seen within two seconds, not mid-statement
     lines = queue.Queue()  # what the run processes say, from one reader thread each
-    if not once:
+    if once:  # `run` answers SIGTERM as Ctrl+C
+        signal.signal(signal.SIGTERM, lambda *_: interrupted.append(("SIGTERM", 143)))
+    else:
         for name in ("SIGTERM", "SIGBREAK"):  # Windows never delivers SIGTERM; Ctrl+Break is its stop signal
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), lambda *_: stopping.append(True))
@@ -136,8 +138,8 @@ def loop(slots, source="", table="", once=False):
             for p in runs:
                 p.kill()
                 p.wait()
-            say(f"stopped by Ctrl+C, {len(runs)} run{'' if len(runs) == 1 else 's'} ended")
-            raise SystemExit(130)
+            say(f"stopped by {interrupted[0][0]}, {len(runs)} run{'' if len(runs) == 1 else 's'} ended")
+            raise SystemExit(interrupted[0][1])
         if stopping and not stopped:
             stopped = True
             say(f"stopping, {len(runs)} run{' finishes' if len(runs) == 1 else 's finish'}")

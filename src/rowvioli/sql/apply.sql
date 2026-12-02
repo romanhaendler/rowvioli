@@ -14,7 +14,7 @@ SELECT name, type, parallel, options, decode(connection, 'base64'), key_id, true
        parallel = excluded.parallel, options = excluded.options, connection = excluded.connection,
        key_id = excluded.key_id, enabled = true;
 
-UPDATE _rowvioli.sources SET enabled = false
+UPDATE _rowvioli.sources SET enabled = false, connection = NULL, key_id = NULL
  WHERE name NOT IN (SELECT x ->> 'name' FROM jsonb_array_elements($1::jsonb -> 'sources') x);
 
 -- before the upsert, which overwrites the names it compares with. A table loading under the old name publishes
