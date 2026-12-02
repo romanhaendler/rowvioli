@@ -75,6 +75,7 @@ def test_a_csv_and_a_parquet_object_and_a_pattern_are_mirrored(files, bucket):
     put(bucket, "daily/c.csv", "SELECT * FROM (VALUES (1, 'Anna'), (2, 'Ben')) t(id, name)")
     put(bucket, "daily/orders_1.csv", "SELECT * FROM (VALUES (1), (2)) t(n)")
     put(bucket, "daily/orders_2.csv", "SELECT 3 AS n")
+    put(bucket, "daily/orders_10.csv", "SELECT 10 AS n")  # `*` finds it, `?` does not
     put(bucket, "daily/p.parquet", "SELECT 3 AS id, 'c' AS name")
     put(bucket, "daily2/leak.csv", "SELECT 9 AS n")
     code, answer = go(files, '"c.csv" = { key = ["id"] }\n"p.parquet" = {}\n'
@@ -82,7 +83,7 @@ def test_a_csv_and_a_parquet_object_and_a_pattern_are_mirrored(files, bucket):
     assert code == 0, answer
     assert files.target("select * from raw_files.c order by 1") == [("1", "Anna"), ("2", "Ben")]
     assert files.target("select * from raw_files.p") == [(3, "c")]
-    assert files.target("select n from raw_files.orders order by 1") == [("1",), ("2",), ("3",)]
+    assert files.target("select n from raw_files.orders order by 1") == [("1",), ("10",), ("2",), ("3",)]
     assert files.target("select count(*) from raw_files.o2") == [(3,)]
 
 

@@ -390,7 +390,8 @@ def test_a_column_a_person_added_to_the_mirror_of_a_file_is_not_emptied_and_stop
     assert files.target("select distinct memo from raw_files.orders") == [("mine",)]
 
 
-def test_a_pattern_without_target_table_fails_apply(files):
+@pytest.mark.parametrize("pattern", ["orders_*.csv", "orders_?.csv"])
+def test_a_pattern_without_target_table_fails_apply(files, pattern):
     files.definition({"files.toml": f"""
 [files]
 type = "file"
@@ -398,11 +399,11 @@ max_age = "1h"
 [files.connection]
 path = "{files.dir / 'files'}"
 [files.tables]
-"orders_*.csv" = {{}}
+"{pattern}" = {{}}
 """})
     r = files.run("apply", "sources")
     assert r.returncode == 1
-    assert "orders_*.csv: a pattern needs target_table" in r.stderr
+    assert f"{pattern}: a pattern needs target_table" in r.stderr
 
 
 # DuckDB read the first as one column `id,name`, and the second as the last line alone, its header dropped

@@ -245,6 +245,14 @@ def test_a_gap_across_the_start_of_the_measure_counts_only_its_part_within_the_3
     assert float(measured[id][1]) == pytest.approx(100 * (1 - 24 / 720))
 
 
+def test_disabled_tables_and_the_tables_of_a_disabled_source_are_not_in_the_freshness(rv, table):
+    shown, _ = table("a"), table("b", enabled=False)
+    rv.target("insert into _rowvioli.sources (name, type, enabled) values ('crm', 'postgres', false)")
+    rv.target("insert into _rowvioli.tables (source, source_table, target_schema, target_table, max_age)"
+              " values ('crm', 'c', 'raw_crm', 'c', '1h')")
+    assert rv.target("select id from _rowvioli.freshness") == [(shown,)]
+
+
 def test_the_right_to_read_the_freshness_view_is_all_a_consumer_needs(rv, table):  # docs/operation.md "The target"
     id = table(max_age="1h")
     freshness(rv, [(id, "ok", "select now() - interval '10 minutes'")])

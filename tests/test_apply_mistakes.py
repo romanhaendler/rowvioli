@@ -243,12 +243,19 @@ def test_a_tab_as_an_option_value_passes(rv):
     assert r.returncode == 0, r.stderr
 
 
+def test_a_format_character_in_a_source_table_passes(rv):  # the source's own name; the target table's is checked
+    r = check(rv, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', '"dbo.No\\u200btes" = { target_table = "notes" }')})
+    assert r.returncode == 0, r.stderr
+
+
 @pytest.mark.parametrize("old, new, said", [
     ('"dbo.Notes"     = {}', '"dbo.Notes"     = { log_keep = "365d" }',
      "dbo.Notes: log_keep has no effect: the table keeps no change log, since it has no key"),
     ('"dbo.Customers" = { key = ["customer_no"] }', '"dbo.Customers" = { key = ["customer_no"], log = false, '
      'log_keep = "365d" }', "dbo.Customers: log_keep has no effect: the table keeps no change log, since log = false"),
     ("parallel = 4", 'parallel = 4\nlog_keep = "365d"', "dbo.Notes: log_keep has no effect"),  # the source's too
+    ("parallel = 4", 'parallel = 4\nlog = false\nlog_keep = "365d"',
+     "dbo.Customers: log_keep has no effect: the table keeps no change log, since log = false"),  # the source's log
     ('"dbo.Customers" = { key = ["customer_no"] }', '"dbo.Customers" = { key = ["customer_no"], log_keep = "1y" }',
      "log_keep '1y' is not a whole number"),
     ('"dbo.Customers" = { key = ["customer_no"] }', '"dbo.Customers" = { key = ["customer_no"], log_keep = "0d" }',

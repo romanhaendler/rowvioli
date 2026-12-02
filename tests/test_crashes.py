@@ -277,6 +277,26 @@ def test_a_run_whose_target_connection_is_lost_ends_its_read_in_the_source(sleep
     assert status(sleeping) == ("failed", "connection to the target lost")
 
 
+LATER = """update _rowvioli.runs set status = 'failed', finished_at = now(), reason = 'worker lost' where status = 'running';
+           insert into _rowvioli.runs ("table", worker, finished_at, status) select id, 'w', now(), 'ok' from _rowvioli.tables;
+           update _rowvioli.tables set loaded_at = now(), attempts = 0"""  # what a later claim and its publish write
+
+
+def test_a_lost_run_that_a_later_claim_closed_is_ended_and_leaves_the_table_to_that_claim(slow):
+    """Its connection to the target is lost while it reads the source, and a later claim has closed its row as
+    `worker lost` and published before the worker looks: the worker still ends it, and its reason stays off the table."""
+    slow.source("update delay set seconds = 60, after = 0")
+    worker = slow.start("run")
+    until(lambda: reading(slow))
+    slow.target(LATER)
+    slow.target("""select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objsubid = 2
+                     and classid <> 0 and database = (select oid from pg_database where datname = current_database())""")
+    out, _ = worker.communicate(timeout=20)
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "connection to the target lost"}}
+    until(lambda: not reading(slow), timeout=3)
+    assert status(slow) == ("ok", None)
+
+
 def test_a_run_that_does_not_end_when_asked_is_killed_after_the_grace(slow):  # story 10
     """Inside the target's ingest, with batches staged and the source stalled, the request is not seen (ticket 01)."""
     apply(slow, definition(slow, SLOW.replace("] }", '], max_seconds = 10 }')))
