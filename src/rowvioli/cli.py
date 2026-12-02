@@ -37,11 +37,17 @@ def main():
     sp.add_argument("source", nargs="?")
     sp.add_argument("table", nargs="?")
     sp.add_argument("--check", action="store_true", help="print only the tables that break the promise; exit 1 if any")
-    sp.add_argument("--grace", default="5m", help="with --check: how long a table may be due without loading (default 5m)")
+    sp.add_argument("--grace", help="with --check: how long a table may be due without loading, a whole number with "
+                                    "s, m, h or d (default 5m)")
     sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4)
     a = p.parse_args()
-    if a.command == "status" and not re.fullmatch(r"[1-9][0-9]*[smhd]", a.grace):
-        p.error(f"--grace {a.grace!r} is not a whole number of the digits 0 to 9 with s, m, h or d")
+    if a.command == "status" and a.grace is not None:
+        if not a.check:
+            sp.error("--grace needs --check")
+        if not re.fullmatch(r"(0|[1-9][0-9]*)[smhd]", a.grace):
+            sp.error(f"--grace {a.grace!r} is not a whole number of the digits 0 to 9 with s, m, h or d")
+        if len(a.grace) > 7:  # 999999d is 2,700 years; far more and now() minus it is before any timestamp
+            sp.error(f"--grace {a.grace!r} is too long: at most 6 digits")
     if getattr(a, "slots", 1) < 1:  # with no slot `run` would wait forever for what is due
         p.error("--slots must be at least 1")
     try:
@@ -105,7 +111,7 @@ def command(a):
     elif a.command == "list":
         print_tables(None if from_target else a.definition or "sources", a.source)
     elif a.command == "status":
-        sys.exit(print_status(a.source or "", a.table or "", a.grace if a.check else None))
+        sys.exit(print_status(a.source or "", a.table or "", (a.grace or "5m") if a.check else None))
     elif a.command in ("run", "work"):
         if a.command == "work":
             work.loop(a.slots)
@@ -122,7 +128,7 @@ STATUS = f"""SELECT id, source, source_table, target_table, extract(epoch FROM m
        status, reason, rows_written, rows_last_run
   FROM _rowvioli.status
  WHERE {work.SCOPE}
-   AND ($3::text = '' OR status = 'failed' OR (status <> 'loading' AND due_at <= now() - $3::interval))
+   AND ($3::text = '' OR status = 'failed' OR (status <> 'loading' AND due_at < now() - $3::interval))
  ORDER BY source, source_table"""
 
 
@@ -132,7 +138,8 @@ def print_status(source, table, grace=None):
     conn = target.connect(versioned=False)
     lines = [["source", "table", "target", "max_age", "age", "due", "kept", "status", "reason"]]
     try:
-        kept = dict(target.sql(conn, "SELECT id, round(kept, 1) FROM _rowvioli.freshness"))
+        # cut, not rounded: a table late for a minute in 30 days must not read 100.0
+        kept = dict(target.sql(conn, "SELECT id, trunc(kept, 1) FROM _rowvioli.freshness"))
     except adbc.Error as e:  # a role that may read only the status view: no `kept`, no error
         if e.sqlstate not in ("42501", "42P01"):  # insufficient_privilege; undefined_table: a target of version 4
             raise
@@ -148,6 +155,9 @@ def print_status(source, table, grace=None):
                       "" if kept.get(id) is None else f"{kept[id]} %", status, reason or "")])
     widths = [max(len(line[i]) for line in lines) for i in range(8)]
     if grace and len(lines) == 1:
+        # a probe with a mistyped name would say "all well" for ever
+        if source and not target.sql(conn, f"SELECT 1 FROM _rowvioli.status WHERE {work.SCOPE}", [source, table]):
+            raise SystemExit(f"{source} {table}".strip() + " names no enabled table")
         return 0
     for line in lines:
         print(("  ".join(c.ljust(w) for c, w in zip(line, widths)) + "  " + line[8]).rstrip())
