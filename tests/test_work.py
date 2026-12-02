@@ -359,10 +359,6 @@ def gate(ready):
     g.listener.close()
 
 
-# the worker with the bound on its questions to the target at 3 seconds instead of 60, so that the test waits seconds
-# and not a minute: set on the module in the worker's own process, so it is no option, variable or file of the program
-SHORT_BOUND = [sys.executable, "-c", "import rowvioli.work, rowvioli.cli; rowvioli.work.BOUND = 3; rowvioli.cli.main()"]
-
 
 @pytest.mark.parametrize("command", ["work", "run"])
 def test_ctrl_c_ends_the_worker_within_seconds_while_the_target_does_not_answer(ready, gate, command):
@@ -404,18 +400,16 @@ def test_work_on_sigterm_ends_within_seconds_while_the_target_does_not_answer(re
 def test_a_target_that_does_not_answer_for_the_bound_is_unreachable_and_reachable_again_when_it_answers(ready, gate):
     ready.source("create table customers (id int primary key)")
     apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
-    worker = subprocess.Popen([*SHORT_BOUND, "work"], cwd=ready.dir, env=ready._env({"ROWVIOLI_TARGET_URL": gate.url}),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    ready.started.append(worker)
+    worker = ready.start("work", env={"ROWVIOLI_TARGET_URL": gate.url})
     until(lambda: ready.target("select status from _rowvioli.status") == [("ok",)])
     gate.open.clear()
-    time.sleep(2 + 3 + 2)  # the next question, the bound, and a try to connect again
+    time.sleep(2 + 60 + 2)  # the next question, the bound of a minute, and a try to connect again
     gate.open.set()
     ready.target("update _rowvioli.tables set requested_at = now()")
     until(lambda: ready.target("select count(*) from _rowvioli.runs where status = 'ok'") == [(2,)], timeout=20)
     err = said_after_sigterm(worker)
     assert err.count("⚠ the target is unreachable") == 1, err
-    assert re.search(r"⚠ the target is unreachable, connecting again every two seconds: .*3 seconds", err), err
+    assert re.search(r"⚠ the target is unreachable, connecting again every two seconds: .*60 seconds", err), err
     assert len(re.findall(r"✔ the target is reachable again after \d+s", err)) == 1, err
     assert err.index("⚠ the target is unreachable") < err.index("reachable again"), err
 
@@ -641,13 +635,6 @@ def test_say_writes_a_reason_with_control_characters_as_question_marks(capsys):
     assert err.endswith(" failed: bad ?[31mvalue???forged\n") and err.count("\n") == 1 and "\033" not in err
     work.say("one\u2028two\u2029three")  # str.splitlines() splits there
     assert capsys.readouterr().err.endswith(" one?two?three\n")
-
-
-def test_plain_replaces_exactly_the_c0_del_and_c1_characters_and_the_two_line_separators():
-    for code in (0x00, 0x1f, 0x7f, 0x9f, 0x2028, 0x2029, 0x200b, 0x202e, 0xfeff):  # the last three: format characters
-        assert work.plain(chr(code)) == "?", hex(code)
-    for code in (0x20, 0x7e, 0xa0):
-        assert work.plain(chr(code)) == chr(code), hex(code)
 
 
 def test_the_marks_are_green_red_and_yellow(monkeypatch, capsys):

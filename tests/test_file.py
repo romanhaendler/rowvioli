@@ -347,6 +347,19 @@ def test_without_a_change_log_a_column_missing_from_the_files_stops_and_says_how
     assert files.target("select * from raw_files.orders order by 1") == [("1",), ("2",)]
 
 
+def test_a_name_from_a_csv_header_with_a_format_character_is_shown_with_a_question_mark(files):  # story 22
+    (files.dir / "files" / "odd.csv").write_text("id;a‮b\n1;x\n")
+    assert load(files, '"odd.csv" = { sep = ";" }\n')[0] == 0
+    (files.dir / "files" / "odd.csv").write_text("id\n1\n")
+    r = files.run("run", "files")
+    assert r.returncode == 1
+    assert "‮" not in r.stderr and "column a?b is missing in the source" in r.stderr, r.stderr
+    status = files.run("status").stdout
+    assert "‮" not in status and "column a?b is missing in the source" in status, status
+    # what is stored keeps the name, and the JSON answer writes it as the escape json.dumps makes
+    assert "column a\\u202eb is missing" in r.stdout
+
+
 def test_a_column_a_person_added_to_the_mirror_of_a_file_is_not_emptied_and_stops_the_run(files):  # story 8, G1
     orders(files, 1, 2)
     code, answer = load(files, '"orders_*.csv" = { key = ["order_no"], sep = ";", target_table = "orders" }\n')
