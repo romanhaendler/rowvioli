@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.3 (unreleased)
+
+Changed:
+
+- A worker can be stopped while its target does not answer, behind a paused host or a firewall that drops packets: Ctrl+C ends `work` and `run`, and SIGTERM an idle `work`, within seconds, where before they waited for the target. A question of the worker that has had no answer for 60 seconds counts as an unreachable target: `work` writes `the target is unreachable, connecting again every two seconds: it gave no answer for 60 seconds` and later `the target is reachable again`, `run` ends with `the target gave no answer for 60 seconds`. A Ctrl+C no longer cancels the query the worker is asking at that instant, which made `work` write `canceling statement due to user request` and `run` end with it.
+
 ## 0.5.2 (2026-11-25)
 
 Changed:
