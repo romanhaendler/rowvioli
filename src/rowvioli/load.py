@@ -1263,18 +1263,20 @@ def prune(conn, t):
     if not (due := sql(conn, """SELECT (now() - log_keep)::text FROM _rowvioli.tables WHERE id = $1 AND log_keep IS
                                 NOT NULL AND (pruned_at IS NULL OR pruned_at < now() - interval '1 day')""", [t["id"]])):
         return
-    for key, cut in stretched(conn, t):
-        try:
-            sql(conn, f"""DELETE FROM ONLY {t['log_table']} WHERE ctid IN (SELECT ctid FROM (
-                              SELECT ctid, _op, _loaded_at, lead(_loaded_at) OVER (PARTITION BY {key} ORDER BY
-                                     _loaded_at) AS ended FROM ONLY {t['log_table']}{cut}) h
-                           WHERE ended < $1::timestamptz OR _op = 'D' AND _loaded_at < $1::timestamptz)""", due[0])
-        except Exception as e:
-            if getattr(e, "sqlstate", None) != "42501":  # insufficient_privilege
-                raise
-            raise Exception(f"the change log {t['name']}__log is to be pruned under log_keep, which needs the right to "
-                            f"DELETE from it, and the worker's role lacks it: GRANT DELETE ON {t['log_table']} TO <the "
-                            "worker's role>, or take log_keep away; nothing was published") from None
+    with long(f"pruning the change log {t['name']}__log under log_keep; raise max_seconds once, until a run has "
+              "pruned it"):  # decision 54: named, so that a run it outlasts says why every next one fails alike
+        for key, cut in stretched(conn, t):
+            try:
+                sql(conn, f"""DELETE FROM ONLY {t['log_table']} WHERE ctid IN (SELECT ctid FROM (
+                                  SELECT ctid, _op, _loaded_at, lead(_loaded_at) OVER (PARTITION BY {key} ORDER BY
+                                         _loaded_at) AS ended FROM ONLY {t['log_table']}{cut}) h
+                               WHERE ended < $1::timestamptz OR _op = 'D' AND _loaded_at < $1::timestamptz)""", due[0])
+            except Exception as e:
+                if getattr(e, "sqlstate", None) != "42501":  # insufficient_privilege
+                    raise
+                raise Exception(f"the change log {t['name']}__log is to be pruned under log_keep, which needs the right "
+                                f"to DELETE from it, and the worker's role lacks it: GRANT DELETE ON {t['log_table']} TO "
+                                "<the worker's role>, or take log_keep away; nothing was published") from None
     sql(conn, "UPDATE _rowvioli.tables SET pruned_at = now() WHERE id = $1", [t["id"]])
 
 

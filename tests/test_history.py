@@ -492,6 +492,22 @@ def test_log_keep_removes_what_ended_before_it_and_the_history_within_it_stays_t
     assert erp.target(LOG + " where customer_no = 6") == []
 
 
+def test_a_pruning_that_outlasts_max_seconds_is_named_in_the_reason(erp):  # decision 57
+    ok(erp)
+    erp.target("update raw_erp.customers__log set _loaded_at = now() - interval '800 days'")
+    written(erp, (500, "U", 1, "Anna", "Köln"))
+    erp.target("""create function slowly() returns trigger language plpgsql as $$ begin perform pg_sleep(30);
+                  return null; end $$""")
+    erp.target("create trigger slowly before delete on raw_erp.customers__log execute function slowly()")
+    apply(erp, definition(erp, KEEP.replace(" }", ", max_seconds = 2 }")))
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert run(erp)[0] == 1
+    assert erp.target("select reason from _rowvioli.runs order by run desc limit 1")[0][0] == (
+        "ended after max_seconds = 2 while pruning the change log raw_erp.customers__log under log_keep; raise "
+        "max_seconds once, until a run has pruned it")
+    assert erp.target("select pruned_at from _rowvioli.tables") == [(None,)]
+
+
 def test_a_pruning_the_workers_role_has_no_right_for_fails_the_run_naming_the_log_and_the_right(erp):  # story 36
     ok(erp)  # mirror and change log are the superuser's
     db = erp.target("select current_database()")[0][0]
