@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.3 (unreleased)
+
+Changed:
+
+- `rowvioli run` ends on SIGTERM as it ends on Ctrl+C: it kills its run processes, writes `stopped by SIGTERM, 2 runs ended` and exits with 143. Before, cron or CI cancelling it left no line. `work` still lets its runs finish.
+
 ## 0.5.2 (2026-11-25)
 
 Changed:
