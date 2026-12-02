@@ -14,6 +14,8 @@ Spec: `.scratch/after-0.5.2/spec.md`. Behaviour reference: `README.md`, `GLOSSAR
 
 Spec stories 69 and 70, the point "Claim". Build on the answer of ticket 19.
 
+Recut after ticket 19: the process that claims a group loads all its tables, one after the other, and publishes each in its own transaction as today. The one publishing transaction is ticket 22.
+
 ## Acceptance criteria
 
 - [ ] A request for one table of a group (`rowvioli run erp public.orders`, `requested_at`) claims the group.

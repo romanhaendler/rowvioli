@@ -1,6 +1,6 @@
 # 22: Groups: one run, one publishing transaction
 
-**Blocked by:** 12, 15, 21
+**Blocked by:** 12, 15, 21, 24
 
 **Status:** ready-for-agent
 
