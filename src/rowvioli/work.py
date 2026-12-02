@@ -310,7 +310,9 @@ def end_lost(conn, runs):
     come after a long read of its source, and it can never publish. One that already answered is left to end."""
     waiting = {c["run"]: p for p, c in runs.items() if c and "answer" not in c and "reason" not in c}
     for (run,) in ask(sql, conn, LOST, [",".join(map(str, waiting))]) if waiting else []:
-        interrupt(waiting[run], runs[waiting[run]], "connection to the target lost")  # said once it has ended
+        # polled after the question: a process that died (kill -9) let go of its lock only by dying, and is `worker lost`
+        if waiting[run].poll() is None:
+            interrupt(waiting[run], runs[waiting[run]], "connection to the target lost")  # said once it has ended
 
 
 def record(conn, claim):
