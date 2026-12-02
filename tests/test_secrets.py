@@ -148,3 +148,17 @@ def test_an_error_of_the_target_shows_user_and_host_and_hides_only_the_password(
     r = rv.run(command, env={"ROWVIOLI_TARGET_URL": url}, timeout=20)
     assert r.returncode == 1
     assert 'user "postgres"' in r.stderr, r.stderr
+
+
+def test_a_source_removed_from_the_definition_keeps_no_connection_and_loads_again_when_applied(erp):
+    lab(erp, "rows = [7]")
+    (erp.dir / "sources" / "lab.toml").unlink()
+    assert erp.run("apply", "sources").returncode == 0
+    assert erp.target("select enabled, connection is null, key_id is null from _rowvioli.sources where name = 'lab'") == [
+        (False, True, True)]
+    (erp.dir / "worker").mkdir()  # no sources/ here, so `list` reads the target
+    r = erp.run("list", "lab", cwd=erp.dir / "worker", env={"ROWVIOLI_KEY_FILE": str(erp.dir / "worker.key")})
+    assert r.returncode != 0 and "not in the definition" in r.stderr
+    lab(erp, "rows = [7]")
+    ok(erp, "lab")
+    assert rows(erp.target, "select * from raw_lab.numbers") == [(7,)]

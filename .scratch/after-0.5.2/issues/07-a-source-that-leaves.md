@@ -16,8 +16,8 @@ Spec stories 18 and 19, implementation decision "`apply` empties the connection 
 
 ## Acceptance criteria
 
-- [ ] Testing decision 6 passes: after the `apply` that drops the source its sealed connection and key id are empty in the target; applied again it loads.
-- [ ] The pages that describe what `apply` does to a removed source say it.
-- [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
+- [x] Testing decision 6 passes: after the `apply` that drops the source its sealed connection and key id are empty in the target; applied again it loads.
+- [x] The pages that describe what `apply` does to a removed source say it.
+- [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments

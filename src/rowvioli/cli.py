@@ -148,6 +148,8 @@ def print_tables(directory, name):
         if not row:
             raise SystemExit(f"the target has no source {name}; `rowvioli apply` puts it there "
                              "(a source may be applied with an empty tables block first)")
+        if row[0][1] is None:  # `apply` emptied it when the source left the definition
+            raise SystemExit(f"{name} is not in the definition any more; `rowvioli apply` with it puts it back")
         try:
             s = {"type": row[0][0], "connection": seal.unseal(os.environ["ROWVIOLI_KEY_FILE"], row[0][2], name, row[0][1])}
         except Exception as e:

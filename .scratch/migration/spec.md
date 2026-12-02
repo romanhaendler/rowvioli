@@ -1,6 +1,6 @@
 # Migration: `init` brings the bookkeeping schema to the program's version
 
-Status: needs-triage (the owner answered the five questions on 2026-11-17, see the end; not yet cut into tickets)
+Status: resolved except one step (the mechanism is built: `init` steps one version at a time, version 3 to 4 in 0.5.0, decision 54, `.scratch/schema-changes/issues/01-bookkeeping-version-4.md`; not built is the first step the owner chose, reading only rows from a timestamp on)
 
 From `docs/open-points.md`, "Not built": migrating the schema from one version to the next. Written
 2026-11-17, after 0.1.0, whose schema is version 3.

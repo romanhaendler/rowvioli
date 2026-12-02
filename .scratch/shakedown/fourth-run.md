@@ -1,6 +1,6 @@
 # Shakedown 2026-11-18: `list` from the target, before 0.3.0
 
-Status: needs-triage (what was fixed before the release is marked; what stays is listed below)
+Status: resolved (fixed before 0.3.0, pull request #8; what stays is listed below)
 
 One wave of three Sonnet agents on the wheel 0.3.0 built from the branch `worktree-list-from-target`, narrowed
 to what the release changes: `rowvioli list` reads the source from the target where there is no `sources/`.
