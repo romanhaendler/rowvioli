@@ -243,3 +243,20 @@ def test_a_gap_across_the_start_of_the_measure_counts_only_its_part_within_the_3
                                          + every_half_hour("29 days", "10 minutes"))])
     assert measured[id][::2] == (timedelta(days=30), timedelta(days=2))
     assert float(measured[id][1]) == pytest.approx(100 * (1 - 24 / 720))
+
+
+def test_the_right_to_read_the_freshness_view_is_all_a_consumer_needs(rv, table):  # docs/operation.md "The target"
+    id = table(max_age="1h")
+    freshness(rv, [(id, "ok", "select now() - interval '10 minutes'")])
+    role = f"consumer_{rv.target_url.rsplit('/', 1)[1]}"  # roles belong to the cluster: its own name
+    rv.target(f"create role {role} login password 'c'")
+    try:
+        rv.target(f"grant usage on schema _rowvioli to {role}")
+        rv.target(f"grant select on _rowvioli.freshness to {role}")
+        with psycopg.connect(rv.target_url.replace("postgres:harness-pw-7@", f"{role}:c@")) as c:
+            assert c.execute("select target_table, kept from _rowvioli.freshness").fetchall() == [("raw_erp.t", 100)]
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                c.execute("select from _rowvioli.runs")
+    finally:
+        rv.target(f"drop owned by {role}")
+        rv.target(f"drop role {role}")
