@@ -157,3 +157,51 @@ def test_names_with_control_characters_are_printed_with_question_marks(rv, add):
     out = rv.run("status").stdout
     assert "e?rp" in out and "a?[2J?b?c" in out and "raw_e?rp.a?[2J?b?c" in out, out
     assert "\033" not in out and "\r" not in out, repr(out)
+
+
+def test_check_prints_exactly_the_tables_that_break_it_and_exits_1(rv, add):
+    recent = datetime.now(timezone.utc) - timedelta(minutes=1)
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    add("erp", "ok", max_age="1d", loaded_at=recent, attempted_at=recent, attempts=0)
+    add("erp", "failed", attempted_at=recent, attempts=1, reason="zero rows")
+    add("erp", "stale", loaded_at=old, attempted_at=old, attempts=0)  # due since 1h, nobody took it
+    add("erp", "new")  # due now, which is within the grace time
+    r = rv.run("status", "--check")
+    assert r.returncode == 1 and r.stderr == "", r.stderr
+    header, *lines = r.stdout.splitlines()
+    assert header.split()[:2] == ["source", "table"]
+    assert sorted(line.split()[1] for line in lines) == ["failed", "stale"]
+    assert rv.run("status").returncode == 0  # on the same target
+
+
+def test_check_prints_nothing_and_exits_0_when_all_is_well(rv, add):
+    recent = datetime.now(timezone.utc) - timedelta(minutes=1)
+    add("erp", "ok", max_age="1d", loaded_at=recent, attempted_at=recent, attempts=0)
+    r = rv.run("status", "--check")
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
+
+
+def test_grace_moves_the_line_and_a_loading_table_does_not_break_the_check(rv, add):
+    old = datetime.now(timezone.utc) - timedelta(minutes=70)  # due for 10 minutes
+    add("erp", "late", loaded_at=old, attempted_at=old, attempts=0)
+    assert rv.run("status", "--check", "--grace", "30m").returncode == 0
+    assert rv.run("status", "--check", "--grace", "5m").returncode == 1
+    [(source_id, id)] = rv.target("select source_id, id from _rowvioli.status")
+    with psycopg.connect(rv.target_url, autocommit=True) as holder:
+        holder.execute("select pg_advisory_lock(%s, %s)", [source_id, id])
+        assert rv.run("status", "--check").returncode == 0
+
+
+def test_check_takes_a_source_and_a_table_and_refuses_a_bad_grace(rv, add):
+    add("erp", "a", attempted_at="2026-01-01 00:00Z", attempts=1, reason="x")
+    add("crm", "b", attempted_at="2026-01-01 00:00Z", attempts=1, reason="x")
+    out = rv.run("status", "--check", "crm").stdout.splitlines()
+    assert [line.split()[1] for line in out[1:]] == ["b"]
+    assert rv.run("status", "--check", "erp", "b").stdout == ""
+    r = rv.run("status", "--check", "--grace", "soon")
+    assert r.returncode != 0 and "--grace" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_check_with_an_unreachable_target_exits_1_with_the_message_on_stderr(rv, add):
+    r = rv.run("status", "--check", env={"ROWVIOLI_TARGET_URL": "postgresql://x:y@127.0.0.1:1/postgres"})
+    assert r.returncode == 1 and r.stdout == "" and r.stderr.strip() and "Traceback" not in r.stderr
