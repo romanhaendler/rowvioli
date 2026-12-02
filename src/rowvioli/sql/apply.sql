@@ -26,18 +26,18 @@ UPDATE _rowvioli.tables t SET attempted_at = NULL, attempts = 0, reason = NULL, 
    AND (t.target_schema, t.target_table) IS DISTINCT FROM (x.target_schema, x.target_table);
 
 INSERT INTO _rowvioli.tables AS t (source, source_table, target_schema, target_table, key, max_age, at, timezone,
-                                   log, max_delete_share, max_seconds, options, enabled)
+                                   log, max_delete_share, max_seconds, options, log_keep, enabled)
 SELECT source, source_table, target_schema, target_table, key, max_age::interval, at, timezone, log, max_delete_share,
-       max_seconds, options, true
+       max_seconds, options, log_keep::interval, true
   FROM jsonb_to_recordset($1::jsonb -> 'tables') AS x(source text, source_table text, target_schema text,
                                                      target_table text, key text[], max_age text, at time[],
                                                      timezone text, log boolean, max_delete_share numeric,
-                                                     max_seconds int, options jsonb)
+                                                     max_seconds int, options jsonb, log_keep text)
     ON CONFLICT (source, source_table) DO UPDATE SET target_schema = excluded.target_schema,
        target_table = excluded.target_table, key = excluded.key,
        max_age = excluded.max_age, at = excluded.at, timezone = excluded.timezone, log = excluded.log,
        max_delete_share = excluded.max_delete_share, max_seconds = excluded.max_seconds, options = excluded.options,
-       enabled = true;
+       log_keep = excluded.log_keep, enabled = true;
 
 UPDATE _rowvioli.tables SET enabled = false
  WHERE (source, source_table) NOT IN (SELECT x ->> 'source', x ->> 'source_table'

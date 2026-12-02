@@ -14,7 +14,7 @@ from .target import check_address
 UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 # a table may override these; its row carries them with the source's filled in
 TABLE_SETTINGS = {"max_age": str, "log": bool, "max_delete_share": (int, float), "max_seconds": int, "at": list,
-                  "timezone": str, "target_schema": str}
+                  "timezone": str, "target_schema": str, "log_keep": str}
 # settings of a table only, not of the source and not a connector option; `renamed` travels with the options
 TABLE_ONLY = {"key": list, "target_table": str, "renamed": dict}
 # the columns a change log and its history view carry beside the table's (decision 54)
@@ -137,11 +137,15 @@ def read(directory, env=None, only=None):
                 times = {k: t.get(k, s.get(k)) for k in ("at", "timezone")}
                 if times["at"] and not times["timezone"]:
                     raise SystemExit(f"{spot}: at needs a timezone, from the table or the source")
+                keep = t.get("log_keep", s.get("log_keep"))  # story 37: a setting without effect is a mistake
+                if keep is not None and not (key and t.get("log", s.get("log", DEFAULTS["log"]))):
+                    raise SystemExit(f"{spot}: log_keep has no effect: the table keeps no change log, since "
+                                     + ("it has no key" if not key else "log = false"))
                 tables.append({"source": name, "source_table": table, "target_schema": schema,
                                "target_table": target, "key": key,
                                "max_age": interval(t.get("max_age", s["max_age"]), spot),
                                **{k: t.get(k, s.get(k, DEFAULTS[k])) for k in DEFAULTS},
-                               **times,
+                               **times, "log_keep": keep if keep is None else interval(keep, spot, "log_keep"),
                                "options": ordered({k: v for k, v in t.items() if k not in TABLE_SETTINGS
                                                    and (k not in TABLE_ONLY or k == "renamed")})})
     # of the text as written: placeholders stay unfilled, so the hash says nothing about a secret
@@ -208,10 +212,10 @@ def type_slip(type, where):
                              f"your own passes once it is installed where apply runs")
 
 
-def interval(value, where):
+def interval(value, where, setting="max_age"):
     m = re.fullmatch(r"([1-9][0-9]*)([smhd])", value)
     if not m:
-        raise SystemExit(f"{where}: max_age {value!r} is not a whole number of the digits 0 to 9 with s, m, h or d")
+        raise SystemExit(f"{where}: {setting} {value!r} is not a whole number of the digits 0 to 9 with s, m, h or d")
     return f"{m[1]} {UNITS[m[2]]}"
 
 

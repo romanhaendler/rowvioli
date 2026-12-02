@@ -448,6 +448,83 @@ def test_a_name_of_the_change_log_the_source_brings_is_never_answered_by_renamin
     assert "RENAME" not in reason
 
 
+KEEP = '"public.customers" = { key = ["customer_no"], log_keep = "365d" }\n'
+LOG = "select _op, customer_no, city from raw_erp.customers__log"
+
+
+def written(rv, *rows):
+    """Rows of the change log written by the test: (days ago, _op, customer_no, name, city)."""
+    for days, op, no, name, city in rows:
+        rv.target("insert into raw_erp.customers__log (_run, _op, _loaded_at, customer_no, name, city) "
+                  "values (0, %s, now() - make_interval(days => %s), %s, %s, %s)", [op, days, no, name, city])
+
+
+def history_within(rv, days=(364, 200, 100, 50, 0)):
+    """The table at moments within a log_keep of 365 days, as the history view gives it."""
+    return [at(rv, moment) for (moment,) in (rv.target("select now() - make_interval(days => %s)", [d]) for d in days)]
+
+
+def test_log_keep_removes_what_ended_before_it_and_the_history_within_it_stays_the_same(erp):  # spec test 9
+    ok(erp)  # the first run's I rows are 800 days old; 1 moved and came back, 4 left long ago, 5 left 100 days ago
+    erp.target("update raw_erp.customers__log set _loaded_at = now() - interval '800 days'")
+    written(erp, (500, "U", 1, "Anna", "Köln"), (100, "U", 1, "Anna", "Bonn"), (800, "I", 4, "Dora", "Ulm"),
+            (400, "D", 4, "Dora", "Ulm"), (800, "I", 5, "Eve", "Hof"), (100, "D", 5, "Eve", "Hof"))
+    whole = rows(erp.target, LOG)
+    within = history_within(erp)
+    again(erp)  # without log_keep nothing goes
+    assert rows(erp.target, LOG) == whole
+    assert erp.target("select pruned_at from _rowvioli.tables") == [(None,)]
+    apply(erp, definition(erp, KEEP))
+    again(erp)
+    # a version that is current or ended within log_keep stays however old its beginning; an old D goes
+    assert rows(erp.target, LOG) == sorted([("I", 2, "Essen"), ("I", 3, None), ("U", 1, "Köln"), ("U", 1, "Bonn"),
+                                            ("I", 5, "Hof"), ("D", 5, "Hof")], key=repr)
+    assert history_within(erp) == within
+    from test_columns_go_and_come import log_replays  # which imports this module
+    log_replays(erp)
+    [(pruned_at, loaded_at)] = erp.target("select pruned_at, loaded_at from _rowvioli.tables")
+    assert pruned_at == loaded_at  # in the publishing transaction
+    written(erp, (800, "I", 6, "Fred", "Kiel"), (700, "D", 6, "Fred", "Kiel"))
+    again(erp)  # no second pruning within a day
+    assert erp.target(LOG + " where customer_no = 6") == [("I", 6, "Kiel"), ("D", 6, "Kiel")]
+    erp.target("update _rowvioli.tables set pruned_at = now() - interval '1 day 1 second'")
+    again(erp)
+    assert erp.target(LOG + " where customer_no = 6") == []
+
+
+def test_a_pruning_the_workers_role_has_no_right_for_fails_the_run_naming_the_log_and_the_right(erp):  # story 36
+    ok(erp)  # mirror and change log are the superuser's
+    db = erp.target("select current_database()")[0][0]
+    worker = f"worker_{db}"
+    try:
+        erp.target(f"create role {worker} login password 'w'; grant usage on schema raw_erp to {worker}; grant select, "
+                   f"insert, update, delete on raw_erp.customers to {worker}; grant select, insert on "
+                   f"raw_erp.customers__log to {worker}")
+        for statement in WORKER.format(worker, db).split(";\n"):
+            erp.target(statement)
+        env = {"ROWVIOLI_TARGET_URL": erp.target_url.replace("postgres:harness-pw-7@", f"{worker}:w@")}
+        erp.target("update raw_erp.customers__log set _loaded_at = now() - interval '800 days'")
+        written(erp, (500, "U", 1, "Anna", "Köln"))
+        apply(erp, definition(erp, KEEP))
+        erp.source("update customers set city = 'Kiel' where customer_no = 2")
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        loaded_at, log = erp.target(LOADED_AT), rows(erp.target, LOG)
+        assert erp.run("run", env=env).returncode == 1
+        assert erp.target("select reason from _rowvioli.runs order by run desc limit 1")[0][0] == (
+            "the change log raw_erp.customers__log is to be pruned under log_keep, which needs the right to DELETE from "
+            "it, and the worker's role lacks it: GRANT DELETE ON \"raw_erp\".\"customers__log\" TO <the worker's "
+            "role>, or take log_keep away; nothing was published")
+        # nothing published: neither the mirror, nor the change log, nor loaded_at
+        assert erp.target(LOADED_AT) == loaded_at and rows(erp.target, LOG) == log
+        assert erp.target("select city from raw_erp.customers where customer_no = 2") == [("Essen",)]
+        erp.target(f"grant delete on raw_erp.customers__log to {worker}")
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        assert erp.run("run", env=env).returncode == 0
+        assert erp.target(LOG + " where customer_no = 1") == [("U", 1, "Köln")]
+    finally:
+        erp.target(f"drop owned by {worker} cascade; drop role {worker}")
+
+
 def test_the_name_op_is_said_not_to_be_free_to_take(erp):
     erp.source("alter table customers add column _op text")
     assert failed(erp) == ("column _op is a name of the change log or the history view, so a table with a key cannot "

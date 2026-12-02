@@ -820,6 +820,7 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     if t["key"] and t["log"]:  # the change log's columns under the names the plan gave them
         write_log(conn, t, staged, [(moved.get(n, n), type) for n, type in log_columns], logged,
                   [moved.get(n, n) for n in plan.get("closed", [])])
+        prune(conn, t)
     if t["long"]:
         say(long=None)
     record_columns(conn, t, delivered, mirror, log_columns, changes)
@@ -1204,22 +1205,15 @@ def write_log(conn, t, staged, log_columns, names, closed=None):
         return
     columns = ", ".join(quote(c) for c, _ in sql(conn, COLUMNS, [t["log_table"]])
                         if c not in ("_run", "_op", "_loaded_at"))
-    # decision 54: a branch per key, over its stretch of the change log: from its I rows at the moment it began, up to
-    # the D rows at the moment the next began
-    keys = stretches(conn, t) or [{"key": t["key"]}]
-    moments = [f"{literal(k['from'])}::timestamptz" for k in keys[1:]]
     branches = []
-    for i, k in enumerate(keys):
-        cut = ([f"(_loaded_at > {moments[i - 1]} OR _loaded_at = {moments[i - 1]} AND _op = 'I')"] if i else []) + \
-              ([f"(_loaded_at < {moments[i]} OR _loaded_at = {moments[i]} AND _op = 'D')"] if i < len(moments) else [])
+    for key, cut in stretched(conn, t):
         # _valid_to is the next version's moment, computed before the D rows are left out; the table's columns come
         # last so that a new one can be appended by replacing the view
         branches.append(f"""
         SELECT _valid_from, _valid_to, {columns} FROM (
             SELECT _op, _loaded_at AS _valid_from,
-                   lead(_loaded_at) OVER (PARTITION BY {', '.join(quote(c) for c in k['key'])} ORDER BY _loaded_at)
-                   AS _valid_to, {columns}
-              FROM ONLY {t['log_table']}{' WHERE ' + ' AND '.join(cut) if cut else ''}) h
+                   lead(_loaded_at) OVER (PARTITION BY {key} ORDER BY _loaded_at) AS _valid_to, {columns}
+              FROM ONLY {t['log_table']}{cut}) h
          WHERE _op <> 'D'""")
     # decision 54: the options a person gave it, which a view created or replaced without them loses
     [(options,)] = t.pop("view_options", None) or sql(conn, OPTIONS, [t["history"]]) or [(None,)]
@@ -1249,6 +1243,41 @@ def write_log(conn, t, staged, log_columns, names, closed=None):
         sql(conn, grant)
     for statement in t.pop("kept", []):  # those carry_out found before the drop
         sql(conn, statement)
+
+
+def stretched(conn, t):
+    """Decision 54: the change log's stretches of one key, as (the key's columns, the WHERE clause that cuts the
+    stretch out of the change log): from its I rows at the moment it began, up to the D rows at the moment the next
+    began."""
+    keys = stretches(conn, t) or [{"key": t["key"]}]
+    moments = [f"{literal(k['from'])}::timestamptz" for k in keys[1:]]
+    for i, k in enumerate(keys):
+        cut = ([f"(_loaded_at > {moments[i - 1]} OR _loaded_at = {moments[i - 1]} AND _op = 'I')"] if i else []) + \
+              ([f"(_loaded_at < {moments[i]} OR _loaded_at = {moments[i]} AND _op = 'D')"] if i < len(moments) else [])
+        yield ", ".join(quote(c) for c in k["key"]), " WHERE " + " AND ".join(cut) if cut else ""
+
+
+def prune(conn, t):
+    """Decision 57, in the publishing transaction after the change log got its rows, when the table has log_keep and
+    its last pruning is older than a day: within each stretch of one key (cases J10), a row goes whose version ended
+    more than log_keep ago, as the history view's branch computes its end, and a D row older than that. The history
+    view answers for every moment within log_keep as before, and the newest row of every key still gives the mirror."""
+    if not (due := sql(conn, """SELECT (now() - log_keep)::text FROM _rowvioli.tables WHERE id = $1 AND log_keep IS
+                                NOT NULL AND (pruned_at IS NULL OR pruned_at < now() - interval '1 day')""", [t["id"]])):
+        return
+    for key, cut in stretched(conn, t):
+        try:
+            sql(conn, f"""DELETE FROM ONLY {t['log_table']} WHERE ctid IN (SELECT ctid FROM (
+                              SELECT ctid, _op, _loaded_at, lead(_loaded_at) OVER (PARTITION BY {key} ORDER BY
+                                     _loaded_at) AS ended FROM ONLY {t['log_table']}{cut}) h
+                           WHERE ended < $1::timestamptz OR _op = 'D' AND _loaded_at < $1::timestamptz)""", due[0])
+        except Exception as e:
+            if getattr(e, "sqlstate", None) != "42501":  # insufficient_privilege
+                raise
+            raise Exception(f"the change log {t['name']}__log is to be pruned under log_keep, which needs the right to "
+                            f"DELETE from it, and the worker's role lacks it: GRANT DELETE ON {t['log_table']} TO <the "
+                            "worker's role>, or take log_keep away; nothing was published") from None
+    sql(conn, "UPDATE _rowvioli.tables SET pruned_at = now() WHERE id = $1", [t["id"]])
 
 
 def record_columns(conn, t, delivered, mirror, log_columns, changes):

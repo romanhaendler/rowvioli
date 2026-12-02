@@ -48,6 +48,7 @@ What follows from it:
 | `parallel` | source | 2 | Maximum number of tables of this source loading at the same time. |
 | `key` | table | none | Columns that identify a row. Without a key the table is replaced as a whole. |
 | `log` | source or table | on | Keep a change log. `log = false` switches it off. Tables without a key never have one. |
+| `log_keep` | source or table | forever | How long the change log keeps what ended, for example `365d`, written as `max_age`. A row goes once the version it began ended longer ago, a `D` row once it is older; the history within that time stays the same ([History](target.md#history)). Refused for a table without a key or with `log = false`. |
 | `renamed` | table | none | Columns the source renamed, as `{ new = "old" }`, for a rename the data cannot prove. See below. |
 | `max_delete_share` | source or table | 0.5 | The run aborts if a larger share of the rows would disappear. Without a key: if the table would shrink by more. |
 | `max_seconds` | source or table | 3600 | A hanging run is ended after this time. It is the one bound of a run: no connector sets a timeout of its own. |
