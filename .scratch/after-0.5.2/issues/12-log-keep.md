@@ -1,0 +1,24 @@
+# 12: A change log may forget: `log_keep`
+
+**Blocked by:** 10, 11
+
+**Status:** ready-for-agent
+
+**Model:** Opus
+
+**Release:** 0.6.0
+
+Spec: `.scratch/after-0.5.2/spec.md`. Behaviour reference: `README.md`, `GLOSSARY.md`, `docs/decisions.md`. Tests: the existing seam (`tests/conftest.py`), real processes against PostgreSQL in Docker, no import of the program. Every text in the repository is English. The benchmarks in `bench/` are not run.
+
+## What to build
+
+Spec stories 29 to 41, section "A change log may forget", testing decisions 9 and 10. The cases of ticket 11 are tests.
+
+## Acceptance criteria
+
+- [ ] Testing decisions 9 and 10 pass.
+- [ ] A pruning that fails fails the run with a reason that names the log and the right; nothing is published.
+- [ ] A new decision in `docs/decisions.md` replaces "nothing is ever removed"; `GLOSSARY.md` ("Change log"), `docs/target.md` (story 39), `docs/definition.md` and `CHANGELOG.md` say the rule.
+- [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
+
+## Comments
