@@ -36,3 +36,9 @@ def test_version_prints_the_installed_version(rv):
 def test_key_new_help_names_new_and_what_it_writes(rv):
     r = rv.run("key", "new", "--help")
     assert r.returncode == 0 and "new" in r.stdout and "worker.key" in r.stdout and "worker.pub" in r.stdout
+
+
+def test_key_new_says_that_the_private_key_is_not_to_be_committed_and_writes_no_gitignore(rv):
+    r = rv.run("key", "new")
+    assert "not to be committed" in r.stdout and "worker.key" in r.stdout, r.stdout
+    assert not (rv.dir / ".gitignore").exists()

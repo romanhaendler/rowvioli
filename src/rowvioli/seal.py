@@ -36,11 +36,24 @@ def seal(public_key, source, connection):
     return SealedBox(public_key).encrypt(json.dumps({"source": source, "connection": connection}).encode())
 
 
+def private_keys(key_file):
+    """The private keys of a key file, one per line; a file that holds none, or a line that is none, is a ValueError."""
+    keys = []
+    try:
+        for line in Path(key_file).read_bytes().split():
+            keys.append(PrivateKey(line, Base64Encoder))
+    except Exception:  # bad base64 and a wrong length come as different errors
+        keys = []
+    if not keys:
+        raise ValueError(f"the key file {key_file} holds no private key: it is not what `rowvioli key new` writes; "
+                         "copy worker.key from where `rowvioli key new` was run")
+    return keys
+
+
 def unseal(key_file, key_id_, source, ciphertext):
     """Decrypts a source's connection with the private key in key_file whose key_id matches. The file holds one
     private key per line, so old and new key can be held side by side while the key pair is rotated."""
-    for line in Path(key_file).read_bytes().split():
-        private = PrivateKey(line, Base64Encoder)
+    for private in private_keys(key_file):
         if key_id(private.public_key) == key_id_:
             sealed = json.loads(SealedBox(private).decrypt(ciphertext))
             if sealed["source"] != source:

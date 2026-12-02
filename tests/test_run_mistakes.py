@@ -353,3 +353,15 @@ def test_a_latin1_source_delivers_its_text(rv, servers):
     apply(rv, definition(rv))
     ok(rv)
     assert rv.target("select name from raw_erp.customers") == [("Müller",)]
+
+
+@pytest.mark.parametrize("content", ["garbage!!\n", "c2hvcnQ=\n", ""], ids=["garbage", "wrong length", "empty"])
+@pytest.mark.parametrize("command", ["run", "work", "list"])
+def test_a_key_file_that_holds_no_key_is_named_with_its_path_at_the_start(rv, command, content):
+    assert rv.run("init").returncode == 0
+    (rv.dir / "bad.key").write_text(content)
+    args = ["list", "erp"] if command == "list" else [command]  # no sources/ here: list reads the target
+    r = rv.run(*args, env={"ROWVIOLI_KEY_FILE": str(rv.dir / "bad.key")}, timeout=10)
+    assert r.returncode != 0 and str(rv.dir / "bad.key") in r.stderr, r.stderr
+    assert "holds no private key" in r.stderr and "copy worker.key" in r.stderr, r.stderr
+    assert "padding" not in r.stderr and "Traceback" not in r.stderr, r.stderr

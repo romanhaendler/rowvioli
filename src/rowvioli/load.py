@@ -1600,7 +1600,7 @@ def orphaned():
     """Decision 33: a worker killed hard takes its runs with it. Stdin is a pipe from the worker that it never
     writes to; it ends with the worker on every platform (a parent id does not change on Windows), and the run
     process ends with it; its connection and lock go too. On POSIX it first asks itself as the worker asks a run
-    (work.ask), so that its driver cancels what it waits for and it records `worker lost`, and ends after 5 seconds."""
+    (work.interrupt), so that its driver cancels what it waits for and it records `worker lost`, and ends after 5 seconds."""
     while os.read(0, 4096):  # not sys.stdin.buffer.read(): its lock aborts the interpreter if it exits meanwhile
         pass
     if os.name != "nt":

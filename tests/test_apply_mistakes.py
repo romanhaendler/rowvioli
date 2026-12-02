@@ -214,7 +214,7 @@ def test_source_files_in_subfolders_belong_to_the_definition_and_errors_name_the
 @pytest.mark.parametrize("digit", ["٣", "３"])  # Arabic-Indic, full-width
 def test_a_digit_that_is_not_ascii_fails_max_age_and_at_with_the_usual_message(rv, digit):
     r = check(rv, {"erp.toml": ERP.replace('max_age = "1h"', f'max_age = "1{digit}h"')})
-    assert r.returncode != 0 and "is not a whole number with s, m, h or d" in r.stderr, r.stderr
+    assert r.returncode != 0 and "digits 0 to 9" in r.stderr, r.stderr
     r = check(rv, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', f'"dbo.Notes"     = {{ at = ["1{digit}:30"] }}')})
     assert r.returncode != 0 and "is not a time HH:MM" in r.stderr, r.stderr
 
@@ -223,3 +223,21 @@ def test_a_message_a_command_stops_with_has_no_control_character_from_a_file_nam
     r = check(rv, {"a\x1b[2Jb.toml": "[t2]\ntype = \"file\"\n[t2.connection]\n[t2.tables]\n"})
     assert r.returncode == 1 and "\033" not in r.stderr, repr(r.stderr)
     assert "a?[2Jb.toml" in r.stderr, repr(r.stderr)
+
+
+@pytest.mark.parametrize("old, new, said", [
+    ("parallel = 4", 'parallel = 4\n"s\\u0007ep" = 1', "option s\\x07ep holds a control character"),
+    ('"dbo.Notes"     = {}', '"dbo.Notes"     = { "s\\u001bep" = 1 }', "option s\\x1bep holds a control character"),
+    ("[erp", '["er\\u202ep"', "source name er\\u202ep holds a format character"),
+    ('"dbo.Notes"     = {}', '"dbo.Notes"     = { target_table = "n\\u200bt" }', "target_table n\\u200bt holds a format"),
+    ("parallel = 4", 'parallel = 4\ntarget_schema = "a\\ufeffb"', "target_schema a\\ufeffb holds a format"),
+    ('type = "postgres"', 'type = "post\\tgres"', "type post\\x09gres holds a control character"),
+])
+def test_a_control_or_format_character_in_a_name_is_refused_with_its_escape(rv, old, new, said):
+    r = check(rv, {"erp.toml": ERP.replace(old, new)})
+    assert r.returncode != 0 and said in r.stderr, r.stderr
+
+
+def test_a_tab_as_an_option_value_passes(rv):
+    r = check(rv, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', '"dbo.Notes"     = { sep = "\\t" }')})
+    assert r.returncode == 0, r.stderr

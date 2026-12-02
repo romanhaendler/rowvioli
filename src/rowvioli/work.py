@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime
 
 import adbc_driver_postgresql.dbapi as adbc
@@ -37,6 +38,40 @@ MASCOT = """\
 
 COLOURS = {"✔": "32", "✘": "31", "⚠": "33"}
 WIDTH = 0  # the longest target table name in scope, so every run line's columns stand under each other; it only grows
+BOUND = 60  # seconds a question of the worker to the target may wait for its answer (the keepalive's minute)
+# the signals the loop has heard, (name, exit code) or None for SIGTERM to `work`: a question to the target stops
+# waiting at a new one
+HEARD = []
+
+
+class Silent(Exception):
+    """A question to the target ended without its answer: with a text past BOUND, without one at a signal."""
+
+
+def ask(call, *args):
+    """call(*args) in a thread of its own, so that the main thread sees signals while the driver waits inside C, and
+    its result or its error. Past BOUND seconds, or at a signal, raises Silent and leaves the thread to the driver, with
+    the connection it holds: the caller asks no more on that connection."""
+    answer, heard = [], len(HEARD)
+
+    def asking():
+        try:
+            answer.append((call(*args), None))
+        except BaseException as e:
+            answer.append((None, e))
+    asker = threading.Thread(target=asking, daemon=True)
+    asker.start()
+    end = time.monotonic() + BOUND
+    while asker.is_alive():
+        asker.join(0.1)  # a signal is handled within this tenth
+        if len(HEARD) > heard and not answer:
+            raise Silent()
+        if time.monotonic() > end and not answer:
+            raise Silent(f"no answer for {BOUND} seconds")
+    result, error = answer[0]
+    if error:
+        raise error
+    return result
 
 
 def colour():
@@ -68,9 +103,10 @@ def out(text):
 
 
 def plain(text):
-    """The text with every control character (C0, DEL, C1) as `?`: a table name or a reason quoting source data
-    cannot clear the screen, set the title or forge a line."""
-    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "?", text)  # 2028, 2029: splitlines() splits there
+    """The text with every control character (C0, DEL, C1) and format character (Cf: U+202E, zero width) as `?`: a
+    table name or a reason quoting source data cannot clear the screen, set the title, forge a line or read reversed."""
+    # 2028, 2029: splitlines() splits there
+    return "".join("?" if c in "\u2028\u2029" or unicodedata.category(c) in ("Cc", "Cf") else c for c in text)
 
 
 def say(text, mark=""):
@@ -88,52 +124,62 @@ def loop(slots, source="", table="", once=False):
     nothing in scope is due or loading. `crashed`: a run process died before it claimed anything; `once` then
     starts no more, so it cannot start processes forever. Without `once`, SIGTERM (Ctrl+Break on Windows) makes it
     start nothing new and return once its runs have ended (decision 33). SIGINT (Ctrl+C), with or without `once`,
-    and SIGTERM with `once`, kill the run processes, says so in one line and exits with 130; nothing is recorded, the tables close as `worker
-    lost` (decision 7)."""
+    and SIGTERM with `once`, kill the run processes, say so in one line and exit with 130 (143 for SIGTERM); nothing
+    is recorded, the tables close as `worker lost` (decision 7). A question to the target waits at most BOUND seconds,
+    and not past a signal (ask)."""
     global WIDTH
     worker = f"{socket.gethostname()}:{os.getpid()}"
     answers, runs, crashed = {}, {}, False  # runs: process -> what it said after its claim, None until then
     said_crash = None
     ended = []  # runs killed after max_seconds whose reason is not yet recorded
-    stopping, interrupted = [], []
-    signal.signal(signal.SIGINT, lambda *_: interrupted.append(("Ctrl+C", 130)))  # seen within two seconds, not mid-statement
+    signal.signal(signal.SIGINT, lambda *_: HEARD.append(("Ctrl+C", 130)))
     lines = queue.Queue()  # what the run processes say, from one reader thread each
     if once:  # `run` answers SIGTERM as Ctrl+C
-        signal.signal(signal.SIGTERM, lambda *_: interrupted.append(("SIGTERM", 143)))
+        signal.signal(signal.SIGTERM, lambda *_: HEARD.append(("SIGTERM", 143)))
     else:
         for name in ("SIGTERM", "SIGBREAK"):  # Windows never delivers SIGTERM; Ctrl+Break is its stop signal
             if hasattr(signal, name):
-                signal.signal(getattr(signal, name), lambda *_: stopping.append(True))
-    conn = target.connect()
+                signal.signal(getattr(signal, name), lambda *_: HEARD.append(None))
+    conn, started = None, once
     stopped, down = False, None  # down: when the target became unreachable
-    if not once:
-        if sys.stderr and sys.stderr.isatty():
-            out(MASCOT + "\n")
-        say(f"worker {worker} started with {slots} slots on {sql(conn, 'SELECT current_database()')[0][0]}")
     while True:
         try:
-            conn = conn or target.connect()
+            conn = conn or ask(target.connect)
+            if not started:
+                if sys.stderr and sys.stderr.isatty():
+                    out(MASCOT + "\n")
+                say(f"worker {worker} started with {slots} slots on "
+                    f"{ask(sql, conn, 'SELECT current_database()')[0][0]}")
+                started = True
             while ended:
                 record(conn, ended[0])
                 ended.pop(0)
-            claimable, busy, width = sql(conn, CLAIMABLE_AND_BUSY, [source, table])[0]
+            claimable, busy, width = ask(sql, conn, CLAIMABLE_AND_BUSY, [source, table])[0]
             WIDTH = max(WIDTH, width)
             end_lost(conn, runs)
             if down:
                 say(f"the target is reachable again after {time.monotonic() - down:.0f}s", "✔")
                 down = None
-        except adbc.Error as e:  # the target is unreachable: try again in two seconds (open point E11)
-            if once:
+        except (adbc.Error, Silent) as e:  # the target is unreachable: try again in two seconds (open point E11)
+            if isinstance(e, Silent) and not e.args:  # a signal, handled below; the connection is left to its asker
+                conn, claimable = None, 0
+            elif isinstance(e, Silent) and (once or not started):
+                raise SystemExit(f"the target gave {e.args[0]}") from None
+            elif once or not started:  # at the start the target's message, as every command gives it
                 try:  # a connection that still answers had another failure, said as the target says it
-                    sql(conn, "SELECT 1")
-                except adbc.Error:  # the driver says it in Postgres's words, `FATAL:  terminating connection ...`
+                    if conn:
+                        ask(sql, conn, "SELECT 1")
+                except (adbc.Error, Silent):  # the driver says it in Postgres's words, `FATAL:  terminating ...`
                     raise SystemExit("connection to the target lost") from None
                 raise
-            if conn:
-                down = time.monotonic()
-                say("the target is unreachable, connecting again every two seconds: "
-                    + load.reason_line(load.target_secrets(), e, "asking the target"), "⚠")
-            conn, claimable = None, 0
+            else:
+                if conn:
+                    down = time.monotonic()
+                    say("the target is unreachable, connecting again every two seconds: " + (
+                        f"it gave {e.args[0]}" if isinstance(e, Silent)
+                        else load.reason_line(load.target_secrets(), e, "asking the target")), "⚠")
+                conn, claimable = None, 0
+        stopping, interrupted = None in HEARD, [h for h in HEARD if h]  # None: SIGTERM to `work`
         if interrupted:
             for p in runs:
                 p.kill()
@@ -196,7 +242,7 @@ def listen(runs, answers, ended, seconds, lines):
                     p.kill()
                     claim["deadline"] = math.inf
                     continue
-                ask(p, claim, f"ended after max_seconds = {claim['max_seconds']}" + (
+                interrupt(p, claim, f"ended after max_seconds = {claim['max_seconds']}" + (
                     f" while {claim['long']}" if claim.get("long") else ""))
                 say_run(claim, "failed", claim["reason"])
                 answers[claim["claimed"]] = claim["answer"] = {"status": "failed", "reason": claim["reason"]}
@@ -239,7 +285,7 @@ def listen(runs, answers, ended, seconds, lines):
     return None
 
 
-def ask(p, claim, reason):
+def interrupt(p, claim, reason):
     """docs/target.md "Order when finishing": asks a run to end, as SIGINT does, which its driver turns into a cancel
     of what it waits for, the read of its source too; listen kills it after 5 seconds of grace, and the reason is
     written once it has ended. Windows cannot send SIGINT to a process (Python's documentation): it kills at once."""
@@ -251,15 +297,15 @@ def end_lost(conn, runs):
     """Asks a run whose connection to the target is gone to end: it notices only at its next statement, which may
     come after a long read of its source, and it can never publish. One that already answered is left to end."""
     waiting = {c["run"]: p for p, c in runs.items() if c and "answer" not in c and "reason" not in c}
-    for (run,) in sql(conn, LOST, [",".join(map(str, waiting))]) if waiting else []:
-        ask(waiting[run], runs[waiting[run]], "connection to the target lost")  # said once its output ends
+    for (run,) in ask(sql, conn, LOST, [",".join(map(str, waiting))]) if waiting else []:
+        interrupt(waiting[run], runs[waiting[run]], "connection to the target lost")  # said once its output ends
 
 
 def record(conn, claim):
     """The reason of a run the worker ended (after max_seconds, or with its target connection lost), on the run, unless
     it published, and on its table, unless a later claim owns it: the reason the run wrote when asked, or the `worker
     lost` of a claim that found its lock free, gives way to the one the worker knows."""
-    sql(conn, """WITH r AS (UPDATE _rowvioli.runs SET status = 'failed', reason = $2,
+    ask(sql, conn, """WITH r AS (UPDATE _rowvioli.runs SET status = 'failed', reason = $2,
                                    finished_at = coalesce(finished_at, clock_timestamp())
                              WHERE run = $1 AND status <> 'ok' RETURNING "table")
                  UPDATE _rowvioli.tables t SET reason = $2 FROM r
