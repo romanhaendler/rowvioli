@@ -215,7 +215,8 @@ def type_slip(type, where):
 def interval(value, where, setting="max_age"):
     m = re.fullmatch(r"([1-9][0-9]*)([smhd])", value)
     if not m:
-        raise SystemExit(f"{where}: {setting} {value!r} is not a whole number of the digits 0 to 9 with s, m, h or d")
+        raise SystemExit(f"{where}: {setting} {value!r} is not a whole number above 0 of the digits 0 to 9 with s, m, "
+                         "h or d")
     return f"{m[1]} {UNITS[m[2]]}"
 
 

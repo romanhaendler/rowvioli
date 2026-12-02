@@ -131,6 +131,16 @@ def test_kept_is_one_decimal_and_empty_for_a_table_never_published(rv, add):
     assert "%" not in lines["never"]
 
 
+def test_kept_of_a_table_that_was_late_never_reads_100(rv, add):
+    add("erp", "a", max_age="1h")
+    # a publish every hour and a second for 30 days: late for 720 seconds, 99.97 %
+    rv.target("insert into _rowvioli.runs (\"table\", worker, started_at, finished_at, status) "
+              "select id, 'w', m, m, 'ok' from _rowvioli.tables, "
+              "generate_series(now() - interval '31 days', now(), interval '1 hour 1 second') m")
+    line = rv.run("status").stdout.splitlines()[1]
+    assert "99.9 %" in line, line
+
+
 def test_a_role_that_may_only_read_the_status_view_gets_an_empty_kept(rv, add):
     add("erp", "t")
     role = f"viewer_{rv.target_url.rsplit('/', 1)[1]}"
@@ -200,6 +210,36 @@ def test_check_takes_a_source_and_a_table_and_refuses_a_bad_grace(rv, add):
     assert rv.run("status", "--check", "erp", "b").stdout == ""
     r = rv.run("status", "--check", "--grace", "soon")
     assert r.returncode != 0 and "--grace" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_check_with_a_name_of_no_table_exits_1_and_says_so(rv, add):
+    add("erp", "a")
+    for names in (["nosuch"], ["erp", "nosuch"]):
+        r = rv.run("status", "--check", *names)
+        assert r.returncode == 1 and r.stdout == "" and f"{' '.join(names)} names no enabled table" in r.stderr, r.stderr
+    assert rv.run("status", "nosuch").returncode == 0  # plain status still answers 0
+
+
+def test_grace_0s_counts_every_due_table_and_a_grace_the_target_cannot_hold_is_refused_at_the_argument(rv, add):
+    add("erp", "new")  # due now, which no grace time is over
+    assert rv.run("status", "--check", "--grace", "0s").returncode == 0
+    old = datetime.now(timezone.utc) - timedelta(minutes=61)  # due for a minute
+    add("erp", "late", loaded_at=old, attempted_at=old, attempts=0)
+    assert rv.run("status", "--check").returncode == 0
+    r = rv.run("status", "--check", "--grace", "0s")
+    assert r.returncode == 1 and [line.split()[1] for line in r.stdout.splitlines()[1:]] == ["late"], r.stdout
+    assert rv.run("status", "--check", "--grace", "999999d").returncode == 0
+    r = rv.run("status", "--check", "--grace", "999999999999d")
+    assert r.returncode == 2 and "--grace '999999999999d'" in r.stderr and "SQLSTATE" not in r.stderr, r.stderr
+
+
+def test_grace_without_check_is_refused_and_the_help_gives_its_form(rv, add):
+    r = rv.run("status", "--grace", "5m")
+    assert r.returncode == 2 and "--grace needs --check" in r.stderr and "usage: rowvioli status" in r.stderr, r.stderr
+    r = rv.run("status", "--check", "--grace", "soon")
+    assert "usage: rowvioli status" in r.stderr, r.stderr
+    assert re.search(r"--grace GRACE +with --check: .*whole number.*s, m, h or d", " ".join(
+        rv.run("status", "--help").stdout.split())), rv.run("status", "--help").stdout
 
 
 def test_check_with_an_unreachable_target_exits_1_with_the_message_on_stderr(rv, add):

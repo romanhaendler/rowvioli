@@ -251,6 +251,9 @@ def test_a_tab_as_an_option_value_passes(rv):
     ("parallel = 4", 'parallel = 4\nlog_keep = "365d"', "dbo.Notes: log_keep has no effect"),  # the source's too
     ('"dbo.Customers" = { key = ["customer_no"] }', '"dbo.Customers" = { key = ["customer_no"], log_keep = "1y" }',
      "log_keep '1y' is not a whole number"),
+    ('"dbo.Customers" = { key = ["customer_no"] }', '"dbo.Customers" = { key = ["customer_no"], log_keep = "0d" }',
+     "log_keep '0d' is not a whole number above 0"),
+    ('max_age = "1h"', 'max_age = "0s"', "max_age '0s' is not a whole number above 0"),
 ])
 def test_log_keep_where_no_change_log_is_kept_or_not_a_duration_fails_apply(rv, old, new, said):  # spec test 10
     r = check(rv, {"erp.toml": ERP.replace(old, new)})

@@ -13,7 +13,9 @@ def new_key():
     Overwrites neither."""
     for path in ("worker.key", "worker.pub"):
         if os.path.exists(path):
-            raise SystemExit(f"{path} exists, not overwriting it")
+            raise SystemExit(f"{path} exists, not overwriting it" + (  # reached only without worker.key
+                "; if worker.key is lost, remove worker.pub, run `rowvioli key new` again and then `rowvioli apply`, "
+                "which seals every connection anew" if path == "worker.pub" else ""))
     key = PrivateKey.generate()
     # O_EXCL: a file created meanwhile is not overwritten either
     with os.fdopen(os.open("worker.key", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:

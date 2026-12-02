@@ -14,7 +14,7 @@ def apply(directory, key_file, init=False):
     try:
         public = seal.public_key(key_file)
     except OSError as e:
-        raise SystemExit(f"public key {key_file}: {e.strerror}; `rowvioli key new` creates it")
+        raise SystemExit(f"public key {key_file}: {e.strerror}; `rowvioli key new` creates it, or pass --key <file>")
     except Exception:
         raise SystemExit(f"{key_file} holds no public key")
     for s in sources:
@@ -28,14 +28,23 @@ def apply(directory, key_file, init=False):
         conn = target.connect(init=True)
         print("the schema _rowvioli is ready in the target")
     # a changed target name moves nothing: say so, so that no stale mirror is left behind unknowingly
-    old = {(src, tbl): f"{schema}.{name}" for src, tbl, schema, name in target.sql(
-        conn, "SELECT source, source_table, target_schema, target_table FROM _rowvioli.tables")}
+    rows = target.sql(conn, "SELECT source, source_table, target_schema, target_table, enabled FROM _rowvioli.tables")
+    old = {(src, tbl): f"{schema}.{name}" for src, tbl, schema, name, _ in rows}
     changed = []
     for t in tables:
         was, now = old.get((t["source"], t["source_table"])), f"{t['target_schema']}.{t['target_table']}"
         if was not in (None, now):
             changed.append(f"{t['source']}: {t['source_table']}: target name changes from {was} to {now}; the old "
                            f"tables ({was}, its __log and __history) stay where they are")
+    # a wrong or partial directory disables the rest and empties its connections: say what goes, names if few
+    gone = [sorted({n for (n,) in target.sql(conn, "SELECT name FROM _rowvioli.sources WHERE enabled")}
+                   - {s["name"] for s in sources}),
+            sorted({f"{src}: {tbl}" for src, tbl, _, _, enabled in rows if enabled}
+                   - {f"{t['source']}: {t['source_table']}" for t in tables})]
+    if any(gone):
+        changed.append("disabled, since no longer in the definition: " + " and ".join(
+            f"{len(names)} {kind}" + (f" ({', '.join(names)})" if len(names) <= 5 else "")
+            for kind, names in zip(("sources", "tables"), gone) if names))
     payload = json.dumps({"sources": sources, "tables": tables, "definition": digest}, default=str)
     try:
         target.transaction(conn, files(__package__).joinpath("sql/apply.sql").read_text(), [payload])

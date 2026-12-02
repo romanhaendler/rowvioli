@@ -127,6 +127,16 @@ def test_a_removed_table_is_disabled_and_nothing_is_deleted(ready):
     assert ready.target("select * from raw_erp.notes") == [(1,)]
 
 
+def test_apply_says_what_it_disables_and_nothing_when_nothing_left(ready):
+    assert apply(ready, {"erp.toml": ERP, "crm.toml": CRM}).returncode == 0
+    (ready.dir / "sources" / "crm.toml").unlink()
+    r = apply(ready, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', "")})
+    assert r.stdout.splitlines() == ["disabled, since no longer in the definition: 1 sources (crm) and 2 tables "
+                                     "(crm: public.contacts, erp: dbo.Notes)", "applied 1 sources with 2 tables"]
+    assert apply(ready, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', "")}).stdout == "applied 1 sources with 2 tables\n"
+    assert check(ready, {"erp.toml": ERP}).stdout == "the definition is valid\n"  # --check says nothing new
+
+
 def test_a_table_that_comes_back_is_enabled_again_and_keeps_its_id(ready):
     assert apply(ready, {"erp.toml": ERP}).returncode == 0
     id = ready.target("select id from _rowvioli.tables where source_table = 'dbo.Notes'")
@@ -167,7 +177,7 @@ def test_dollar_dollar_is_a_literal_dollar_and_needs_no_variable(ready):
 def test_apply_without_the_public_key_fails_and_changes_nothing(ready):
     (ready.dir / "worker.pub").unlink()
     r = apply(ready, {"erp.toml": ERP})
-    assert r.returncode != 0
+    assert r.returncode != 0 and "`rowvioli key new` creates it, or pass --key <file>" in r.stderr, r.stderr
     assert ready.target("select count(*) from _rowvioli.sources") == [(0,)]
 
 

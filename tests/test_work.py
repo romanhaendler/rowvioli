@@ -397,6 +397,39 @@ def test_work_on_sigterm_ends_within_seconds_while_the_target_does_not_answer(re
     assert "stopping, 0 runs finish" in worker.stderr.read()
 
 
+def said(worker):
+    """The lines a worker says on stderr, as it says them."""
+    lines = []
+
+    def read():
+        for line in worker.stderr:
+            lines.append(line)
+    threading.Thread(target=read, daemon=True).start()
+    return lines
+
+
+def test_work_on_sigterm_between_two_questions_says_stopping_at_once_while_the_target_does_not_answer(ready, gate):
+    slow(ready, "hanging", 60, 1)
+    apply(ready, source(ready, "erp", "", '"public.hanging" = { key = ["id"] }'))
+    worker = ready.start("work", env={"ROWVIOLI_TARGET_URL": gate.url})
+    lines = said(worker)
+    until(lambda: ready.target("select status from _rowvioli.status") == [("loading",)])
+    gate.open.clear()
+    worker.send_signal(signal.SIGTERM)  # while it listens to its run: its next question waits a minute
+    until(lambda: any("stopping, 1 run finishes" in line for line in lines), timeout=4)
+
+
+def test_work_stopping_without_a_run_or_a_connection_ends_without_asking_the_target_again(ready, gate):
+    worker = ready.start("work", env={"ROWVIOLI_TARGET_URL": gate.url})
+    lines = said(worker)
+    until(lambda: any(" started with " in line for line in lines))
+    gate.open.clear()
+    until(lambda: any("the target is unreachable" in line for line in lines), timeout=2 + 60 + 5)
+    worker.send_signal(signal.SIGTERM)  # while it waits two seconds to connect again
+    assert worker.wait(timeout=5) == 0
+    assert any("stopping, 0 runs finish" in line for line in lines), lines
+
+
 def test_a_target_that_does_not_answer_for_the_bound_is_unreachable_and_reachable_again_when_it_answers(ready, gate):
     ready.source("create table customers (id int primary key)")
     apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))

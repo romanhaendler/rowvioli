@@ -148,6 +148,19 @@ def loop(slots, source="", table="", once=False):
     conn, started, requesting = None, once, bool(source)
     stopped, down = False, None  # down: when the target became unreachable
     while True:
+        # signals first: the next question may wait a minute for a silent target
+        stopping, interrupted = None in HEARD, [h for h in HEARD if h]  # None: SIGTERM to `work`
+        if interrupted:
+            for p in runs:
+                p.kill()
+                p.wait()
+            say(f"stopped by {interrupted[0][0]}, {len(runs)} run{'' if len(runs) == 1 else 's'} ended")
+            raise SystemExit(interrupted[0][1])
+        if stopping and not stopped:
+            stopped = True
+            say(f"stopping, {len(runs)} run{' finishes' if len(runs) == 1 else 's finish'}")
+        if stopping and not runs and not conn:  # the target was lost: nothing is left to ask it
+            return answers, crashed
         try:
             conn = conn or ask(target.connect)
             if requesting:  # `run <source>`, before anything is claimed
@@ -169,8 +182,9 @@ def loop(slots, source="", table="", once=False):
                 say(f"the target is reachable again after {time.monotonic() - down:.0f}s", "✔")
                 down = None
         except (adbc.Error, Silent) as e:  # the target is unreachable: try again in two seconds (open point E11)
-            if isinstance(e, Silent) and not e.args:  # a signal, handled below; the connection is left to its asker
-                conn, claimable = None, 0
+            if isinstance(e, Silent) and not e.args:  # a signal, handled above; the connection is left to its asker
+                conn = None
+                continue
             elif isinstance(e, Silent) and (once or not started):
                 raise SystemExit(f"the target gave {e.args[0]}") from None
             elif once or not started:  # at the start the target's message, as every command gives it
@@ -187,23 +201,14 @@ def loop(slots, source="", table="", once=False):
                         f"it gave {e.args[0]}" if isinstance(e, Silent)
                         else load.reason_line(load.target_secrets(), e, "asking the target")), "⚠")
                 conn, claimable = None, 0
-        stopping, interrupted = None in HEARD, [h for h in HEARD if h]  # None: SIGTERM to `work`
-        if interrupted:
-            for p in runs:
-                p.kill()
-                p.wait()
-            say(f"stopped by {interrupted[0][0]}, {len(runs)} run{'' if len(runs) == 1 else 's'} ended")
-            raise SystemExit(interrupted[0][1])
-        if stopping and not stopped:
-            stopped = True
-            say(f"stopping, {len(runs)} run{' finishes' if len(runs) == 1 else 's finish'}")
         if (once and not runs and (crashed or not busy)) or (stopping and not runs):
             if conn:
                 conn.close()
             if once and not source and not answers and pausing:
                 say_waiting(pausing, first)
             return answers, crashed
-        for _ in range(0 if stopping or (once and crashed) else min(claimable, slots - len(runs))):
+        # a signal heard since the top, between two questions, starts nothing new either
+        for _ in range(0 if HEARD or (once and crashed) else min(claimable, slots - len(runs))):
             p = subprocess.Popen([sys.executable, "-m", "rowvioli.load", worker, source, table],
                                  # nothing unscrubbed on stderr: a driver may print a connection value there
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
