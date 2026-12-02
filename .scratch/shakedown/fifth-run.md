@@ -1,6 +1,6 @@
 # Shakedown 2026-11-23: the lines, before 0.4.0
 
-Status: needs-triage (what was fixed before the release is marked; what stays is listed below)
+Status: resolved (fixed before 0.4.0, pull request #11; what stays is listed below)
 
 One wave of three Sonnet agents on the wheel 0.4.0 built from the branch `worker-lines`, narrowed to what the
 release changes: the lines of `run` and `work` on stderr and the status line at a terminal (decision 52).

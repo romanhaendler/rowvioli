@@ -1,12 +1,12 @@
 # Schema changes: every case
 
-Status: needs-triage (belongs to `strategy.md`; a proposal, nothing is implemented)
+Status: resolved (the cases are built and tested: tickets 01 to 19 of `.scratch/schema-changes/`, merged by pull request #13 and released in 0.5.0, decision 54)
 
 Every way the shape of a source table, of its definition or of its target can change, what happens today and what is proposed. The list is meant to become the list of tests.
 
 **Basis** says how sure a line is:
 
-- `PG`: tried against Postgres 16 on 2026-11-24 with `facts.sql` in this directory.
+- `PG`: tried against Postgres 16 on 2026-11-24 with `facts.sql` in this directory; section J on 2026-12-02 with `log-keep.sql`.
 - `code`: read in `src/rowvioli/load.py`.
 - `desk`: reasoned, not run.
 - `open`: not known. Somebody has to try it before the line counts.
@@ -179,6 +179,25 @@ Said plainly, because a list that claims everything is not believed.
 - Two changes between two runs that cancel each other.
 - Names that are swapped (A29), or a name reused in the same run a column was renamed (A28).
 - Who changed the source. That is in the source's own audit.
+
+## J. `log_keep` and changes of key
+
+`log_keep` of `.scratch/after-0.5.2/spec.md`, "A change log may forget". The rule, within each stretch of one key: a row goes when the version it began ended before the cut-off (now less `log_keep`), and a `D` row when it is older than the cut-off. "Ended" is the row's `_valid_to` as the history view's branch for its stretch computes it: over the rows between the stretch's two moments (the `I` rows at its first, the `D` rows at its last), by the stretch's key, before the `D` rows are left out. The stretches are those the comment on `_op` names, and pruning leaves the comment alone.
+
+Every case below: now is 2026-12-01, `log_keep = "365d"`, so the cut-off is 2025-12-01. "Same" means the history view gives the same rows at every moment from the cut-off on, and the newest row of every key of the last stretch, `D` rows left out (ties at one moment `I` first), is the mirror before and after. Today nothing is pruned, so "Today" is left out. The rows are those of `log-keep.sql`.
+
+| # | Case | Proposed | Basis |
+|---|---|---|---|
+| J1 | Key changed once, `id` to `code` on 2025-06-01, older than `log_keep`. Before it: `I` 1 Bonn and `I` 2 Ulm on 2024-01-01, `U` 1 Kiel on 2024-05-01; at the change a `D` per old row and an `I` per new one; after it `U` 1 Hof on 2026-02-01 | the whole first stretch goes: its versions ended at the change, its `D` rows are older. Left: the two `I` rows of the change (1 Kiel ended 2026-02-01, 2 Ulm is current) and the `U`. Same | PG |
+| J2 | Key changed once, on 2026-06-01, younger than `log_keep`; `code` came with the key, so the old rows have none (C14). Before it: `I` 1 Bonn and `I` 2 Ulm on 2024-01-01, `U` 1 Kiel on 2025-03-01, `I` 3 on 2025-04-01 and its `D` on 2025-05-01 | goes: 1 Bonn (ended 2025-03-01), the `I` of 3 and its old `D`. Stays: 2 Ulm of 2024-01-01, which ended only at the change, 1 Kiel, and both halves of the change. Same | PG |
+| J3 | Key changed twice, `id` to `code` on 2025-06-01 (older) and back to `id` on 2026-06-01 (younger). 1 Bonn from 2024-01-01; `U` 1 Kiel on 2025-09-01; `I` 2 Ulm on 2026-01-01 | the first stretch goes whole; in the middle one the `I` of 1 Bonn at the first change goes (ended 2025-09-01), 1 Kiel, 2 Ulm and the `D` rows of the second change stay; the last stretch is untouched. Same | PG |
+| J4 | Key changed twice, both older: on 2025-01-01 and 2025-06-01, 1 Bonn unchanged from 2024-01-01 | everything but the `I` of the second change goes: it is current, however old. The first two stretches are empty and keep their branches, since the comment on `_op` still names them. Same | PG |
+| J5 | The `D`/`I` pair of a change of key, older than `log_keep` (J1, J4) | the `D` rows go with their stretch; an `I` stays while its version is current or ended after the cut-off, and goes otherwise (J3) | PG |
+| J6 | The `D`/`I` pair of a change of key, younger than `log_keep` (J2, J3) | both stay, and so does every version of the old stretch that ended only at the change, however old its beginning | PG |
+| J7 | The value of a key changes (C13, 7 becomes 8) on 2025-03-01 | the `D` of 7 is old and goes with the version it ended; the `I` of 8 stays while current. Same | PG |
+| J8 | The first key: the stretch that begins with the log, where every row of the mirror was an `I` | pruned by the same rule, with no lower moment; a log of 0.4.1 without a comment on `_op` is one such stretch under the definition's key. When the first change of key is older than `log_keep`, nothing of it is left (J1) and its key is still named | PG, code |
+| J9 | A column retired (`city` to `city__9`) on 2025-03-01 in the first stretch, which a change of key ended on 2025-06-01 | every row that held a value of `city__9` goes: they ended when the column was retired, the `U` of retiring has it empty. The column stays in the change log, in the history view and in `columns__log`, empty from the cut-off on as it was before. Same. A retired key column of an emptied stretch has to stay too: the comment on `_op` names it, and a comment naming a column the log lacks is read as no comment, which would put the whole log under one key | PG, code |
+| J10 | The rule over the whole log under the last key alone, no stretches (what not to build) | wrong: the old rows of J2 have no `code`, so they fall into one partition, and 2 Ulm, which ended only at the change, is taken to have ended by 2025-03-01 and goes. The history at the cut-off loses it | PG |
 
 ## Open lines
 

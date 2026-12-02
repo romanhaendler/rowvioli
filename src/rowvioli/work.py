@@ -38,7 +38,9 @@ MASCOT = """\
 COLOURS = {"✔": "32", "✘": "31", "⚠": "33"}
 WIDTH = 0  # the longest target table name in scope, so every run line's columns stand under each other; it only grows
 BOUND = 60  # seconds a question of the worker to the target may wait for its answer (the keepalive's minute)
-HEARD = []  # the signals the loop has heard: a question to the target stops waiting at a new one
+# the signals the loop has heard, (name, exit code) or None for SIGTERM to `work`: a question to the target stops
+# waiting at a new one
+HEARD = []
 
 
 class Silent(Exception):
@@ -120,19 +122,22 @@ def loop(slots, source="", table="", once=False):
     nothing in scope is due or loading. `crashed`: a run process died before it claimed anything; `once` then
     starts no more, so it cannot start processes forever. Without `once`, SIGTERM (Ctrl+Break on Windows) makes it
     start nothing new and return once its runs have ended (decision 33). SIGINT (Ctrl+C), with or without `once`,
-    kills the run processes, says so in one line and exits with 130; nothing is recorded, the tables close as `worker
-    lost` (decision 7). A question to the target waits at most BOUND seconds, and not past a signal (ask)."""
+    and SIGTERM with `once`, kill the run processes, say so in one line and exit with 130 (143 for SIGTERM); nothing
+    is recorded, the tables close as `worker lost` (decision 7). A question to the target waits at most BOUND seconds,
+    and not past a signal (ask)."""
     global WIDTH
     worker = f"{socket.gethostname()}:{os.getpid()}"
     answers, runs, crashed = {}, {}, False  # runs: process -> what it said after its claim, None until then
     said_crash = None
     ended = []  # runs killed after max_seconds whose reason is not yet recorded
-    signal.signal(signal.SIGINT, lambda *_: HEARD.append("SIGINT"))
+    signal.signal(signal.SIGINT, lambda *_: HEARD.append(("Ctrl+C", 130)))
     lines = queue.Queue()  # what the run processes say, from one reader thread each
-    if not once:
+    if once:  # `run` answers SIGTERM as Ctrl+C
+        signal.signal(signal.SIGTERM, lambda *_: HEARD.append(("SIGTERM", 143)))
+    else:
         for name in ("SIGTERM", "SIGBREAK"):  # Windows never delivers SIGTERM; Ctrl+Break is its stop signal
             if hasattr(signal, name):
-                signal.signal(getattr(signal, name), lambda *_: HEARD.append("SIGTERM"))
+                signal.signal(getattr(signal, name), lambda *_: HEARD.append(None))
     conn, started = None, once
     stopped, down = False, None  # down: when the target became unreachable
     while True:
@@ -172,13 +177,13 @@ def loop(slots, source="", table="", once=False):
                         f"it gave {e.args[0]}" if isinstance(e, Silent)
                         else load.reason_line(load.target_secrets(), e, "asking the target")), "⚠")
                 conn, claimable = None, 0
-        stopping, interrupted = "SIGTERM" in HEARD, "SIGINT" in HEARD
+        stopping, interrupted = None in HEARD, [h for h in HEARD if h]  # None: SIGTERM to `work`
         if interrupted:
             for p in runs:
                 p.kill()
                 p.wait()
-            say(f"stopped by Ctrl+C, {len(runs)} run{'' if len(runs) == 1 else 's'} ended")
-            raise SystemExit(130)
+            say(f"stopped by {interrupted[0][0]}, {len(runs)} run{'' if len(runs) == 1 else 's'} ended")
+            raise SystemExit(interrupted[0][1])
         if stopping and not stopped:
             stopped = True
             say(f"stopping, {len(runs)} run{' finishes' if len(runs) == 1 else 's finish'}")
