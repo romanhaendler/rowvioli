@@ -389,6 +389,9 @@ def test_a_target_of_the_released_0_5_2_is_brought_to_version_5_by_init_and_a_se
     assert r.returncode == 0 and "GRANT" not in r.stdout, r.stdout + r.stderr
     assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]
     assert shown(rv.run("status").stdout) == shown(status.stdout) != []
+    # the freshness view measures from the run of 0.5.2 on
+    assert rv.target("select target_table, since = finished_at from _rowvioli.freshness, _rowvioli.runs "
+                     "where status = 'ok'") == [("raw_erp.customers", True)]
     rv.source("update customers set city = 'Bonn' where id = 1")
     rv.target("update _rowvioli.tables set requested_at = now()")
     assert rv.run("run").returncode == 0, reasons(rv)

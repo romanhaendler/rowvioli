@@ -47,7 +47,9 @@ Two points:
 | `arrow-odbc` | extra `odbc` | MIT |
 | `httpx` | extra `rest` | BSD-3-Clause |
 
-All are compatible with an MIT project. The core does everything on the control connection through ADBC: advisory lock, TEMP tables, COPY and the publishing transaction. Experiment 8 played a complete run through it, so no second Postgres driver is needed (decision 28).
+All are compatible with an MIT project.
+
+DuckDB's extension `httpfs`, which reads `s3://` addresses of the `file` connector, is no dependency: DuckDB fetches it (19.7 MB on `osx_arm64`, 1 to 2 seconds) at the first read, from `extensions.duckdb.org` into `~/.duckdb/extensions/v<duckdb version>/<platform>/`, and with no key in the connection, `aws` as well (51.8 MB). A worker without internet access fails the first run with `Failed to download extension "httpfs"`. Bring it along: on a machine of the same platform and DuckDB version run `python -c "import duckdb; duckdb.sql('INSTALL httpfs'); duckdb.sql('INSTALL aws')"` and copy that directory into the home of the worker's user, which must be writable or hold the files already. A new DuckDB version is a new directory, so an upgrade brings it again (decision 56). The core does everything on the control connection through ADBC: advisory lock, TEMP tables, COPY and the publishing transaction. Experiment 8 played a complete run through it, so no second Postgres driver is needed (decision 28).
 
 ## In short
 
