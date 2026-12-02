@@ -1,6 +1,6 @@
 # Out of the box: the first mirror needs nothing but the target's address
 
-Status: ready-for-agent
+Status: resolved (built by tickets 01 to 17 of this directory: pull request #2, released in 0.2.0)
 
 From `docs/open-points.md` and `.scratch/shakedown/second-run.md` ("Left as it is"), 2026-11-17, after 0.1.0.
 
