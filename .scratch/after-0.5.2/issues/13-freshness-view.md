@@ -2,7 +2,7 @@
 
 **Blocked by:** 10
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Opus
 
@@ -22,3 +22,5 @@ Spec stories 42 to 44, 47 and 48, section "The promise measured" without the col
 - [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
+
+Resolved on branch `after-0.5.2`, from t-13 (fbe4644); in 0.6.0.

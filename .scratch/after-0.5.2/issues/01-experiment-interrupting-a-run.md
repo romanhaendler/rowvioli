@@ -2,7 +2,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Opus
 
@@ -96,3 +96,5 @@ SIGINT from the worker, where the 5 s and `os._exit` end it.
   line to the worker must tolerate a closed pipe.
 
 ## Comments
+
+Resolved on branch `after-0.5.2`, from t-01 (e640d51); in 0.6.0.

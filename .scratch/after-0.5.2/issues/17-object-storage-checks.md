@@ -2,7 +2,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Opus
 
@@ -166,3 +166,5 @@ above.
 Not tried: S3 itself, R2, GCS; a store other than MinIO for `..`; a key with a literal `?`; Linux.
 
 ## Comments
+
+Resolved on branch `after-0.5.2`, from t-17 (6591665); in 0.6.0.

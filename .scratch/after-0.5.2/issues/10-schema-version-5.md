@@ -2,7 +2,7 @@
 
 **Blocked by:** 02, 03, 04, 05, 06, 07, 08, 09
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Sonnet
 
@@ -24,3 +24,5 @@ Blocked by every ticket of 0.5.3 only so that the branch has a commit where 0.5.
 - [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
+
+Resolved on branch `after-0.5.2`, from t-10 (3f511e7); in 0.6.0.
