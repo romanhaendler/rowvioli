@@ -18,9 +18,9 @@ Blocked by every ticket of 0.5.3 only so that the branch has a commit where 0.5.
 
 ## Acceptance criteria
 
-- [ ] Testing decision 8 passes with the released 0.5.2 as the fixture: `status` before and after `init` shows the same tables, a run loads, a second `init` changes nothing.
-- [ ] `_rowvioli.tables` has the three columns, `_rowvioli.runs` the index by table and run, and the search for a dead run uses it; `init` prints the grants the step needs.
-- [ ] `docs/open-points.md` no longer lists the index as blocked; `CHANGELOG.md` says every worker is updated with this release.
-- [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
+- [x] Testing decision 8 passes with the released 0.5.2 as the fixture: `status` before and after `init` shows the same tables, a run loads, a second `init` changes nothing.
+- [x] `_rowvioli.tables` has the three columns, `_rowvioli.runs` the index by table and run, and the search for a dead run uses it; `init` prints the grants the step needs.
+- [x] `docs/open-points.md` no longer lists the index as blocked; `CHANGELOG.md` says every worker is updated with this release.
+- [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments

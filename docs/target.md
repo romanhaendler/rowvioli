@@ -60,7 +60,7 @@ columns   the columns of every mirror and change log: see "The columns table"
 columns__log, columns__history   its change log and history view
 ```
 
-`schema_version` is 4. `rowvioli init` brings a target of version 3 to 4 and changes nothing else; a worker of 0.4.1 or older refuses version 4, and every command of this program but `init` and `status` refuses version 3 until `init` has run.
+`schema_version` is 5. `rowvioli init` brings a target of version 3 or 4 to 5 and changes nothing else; a worker of 0.5.2 or older refuses version 5, and every command of this program but `init` and `status` refuses an older version until `init` has run. Version 5 adds three columns to `_rowvioli.tables` (`log_keep`, `pruned_at`, `group`, empty for now) and an index on `_rowvioli.runs` by table and run, which bounds the claim's search for a dead run.
 
 - `sources` and the first line of `tables` are the definition. Only `apply` writes them. A table row carries the settings a table may override, with the source's filled in.
 - The second line of `tables` is what the workers experienced, plus `requested_at`.
