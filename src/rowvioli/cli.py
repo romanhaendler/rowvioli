@@ -4,6 +4,7 @@ import errno
 import importlib.metadata
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -35,8 +36,12 @@ def main():
     sp = sub.add_parser("status", help="print the state of the enabled tables")
     sp.add_argument("source", nargs="?")
     sp.add_argument("table", nargs="?")
+    sp.add_argument("--check", action="store_true", help="print only the tables that break the promise; exit 1 if any")
+    sp.add_argument("--grace", default="5m", help="with --check: how long a table may be due without loading (default 5m)")
     sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4)
     a = p.parse_args()
+    if a.command == "status" and not re.fullmatch(r"[1-9][0-9]*[smhd]", a.grace):
+        p.error(f"--grace {a.grace!r} is not a whole number of the digits 0 to 9 with s, m, h or d")
     if getattr(a, "slots", 1) < 1:  # with no slot `run` would wait forever for what is due
         p.error("--slots must be at least 1")
     try:
@@ -100,7 +105,7 @@ def command(a):
     elif a.command == "list":
         print_tables(None if from_target else a.definition or "sources", a.source)
     elif a.command == "status":
-        print_status(a.source or "", a.table or "")
+        sys.exit(print_status(a.source or "", a.table or "", a.grace if a.check else None))
     elif a.command in ("run", "work"):
         if a.command == "work":
             work.loop(a.slots)
@@ -117,11 +122,13 @@ STATUS = f"""SELECT id, source, source_table, target_table, extract(epoch FROM m
        status, reason, rows_written, rows_last_run
   FROM _rowvioli.status
  WHERE {work.SCOPE}
+   AND ($3::text = '' OR status = 'failed' OR (status <> 'loading' AND due_at <= now() - $3::interval))
  ORDER BY source, source_table"""
 
 
-def print_status(source, table):
-    """The status view as an aligned table. It formats; status, due time and progress are the view's."""
+def print_status(source, table, grace=None):
+    """The status view as an aligned table. It formats; status, due time and progress are the view's. With a grace
+    time (--check) only the tables that are failed or due for longer than it are printed; the exit code is 1 if any."""
     conn = target.connect(versioned=False)
     lines = [["source", "table", "target", "max_age", "age", "due", "kept", "status", "reason"]]
     try:
@@ -131,7 +138,7 @@ def print_status(source, table):
             raise
         kept = {}
     for id, src, name, target_name, max_age, age, wait, status, reason, written, last in target.sql(
-            conn, STATUS, [source, table]):
+            conn, STATUS, [source, table, grace and grace[:-1] + " " + definition.UNITS[grace[-1]] or ""]):
         if status == "loading":  # progress in place of a reason, none yet: no reason
             reason = "" if written is None else f"{written:,} of about {last:,} rows" if last else f"{written:,} rows"
         # every cell: a name applied by an older version may hold a control character too
@@ -140,8 +147,11 @@ def print_status(source, table):
                       "now" if wait is None else "in " + definition.duration(wait),
                       "" if kept.get(id) is None else f"{kept[id]} %", status, reason or "")])
     widths = [max(len(line[i]) for line in lines) for i in range(8)]
+    if grace and len(lines) == 1:
+        return 0
     for line in lines:
         print(("  ".join(c.ljust(w) for c, w in zip(line, widths)) + "  " + line[8]).rstrip())
+    return 1 if grace else 0
 
 
 def shown(text):
