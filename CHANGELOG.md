@@ -5,6 +5,7 @@
 Changed:
 
 - `apply` empties the sealed connection and key id of a source that is no longer in the definition, so a removed source leaves no connection in the target; applying it again writes them anew. `rowvioli list <source>` from the target says that such a source is not in the definition any more.
+- The tests run on Python 3.14 too, which every dependency ships wheels for, and the package names it among its classifiers.
 
 ## 0.5.2 (2026-11-25)
 

@@ -18,9 +18,9 @@ For story 28, find which released CPython versions all dependencies (with the ex
 
 ## Acceptance criteria
 
-- [ ] `docs/open-points.md`: the first line names the release, no empty section, the migration described as built.
-- [ ] Each `.scratch` file the spec names says `resolved` and where its work went (find the commit or branch in `git log`); `migration/spec.md` keeps what is truly not built.
-- [ ] `.github/workflows/tests.yml` and the classifiers in `pyproject.toml` agree; `uv lock` still resolves.
+- [x] `docs/open-points.md`: the first line names the release, no empty section, the migration described as built.
+- [x] Each `.scratch` file the spec names says `resolved` and where its work went (find the commit or branch in `git log`); `migration/spec.md` keeps what is truly not built.
+- [x] `.github/workflows/tests.yml` and the classifiers in `pyproject.toml` agree; `uv lock` still resolves.
 - [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
