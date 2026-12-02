@@ -29,6 +29,8 @@ rowvioli work               # on any number of machines, each with a copy of wor
 rowvioli status             # whenever you want to look
 ```
 
+`worker.key` is the private key: do not commit it. Put the line `worker.key` in `.gitignore`; `key new` writes no `.gitignore` itself. `worker.pub` may be committed.
+
 ```
 $ rowvioli status
 source  table             target             max_age  age     due        status   reason

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.3 (unreleased)
+
+Changed:
+
+- A key file that holds no private key (garbage, a wrong length, an empty file) stops `run`, `work` and `list` at the start with its path and where the right file comes from, in place of `Incorrect padding` at the first run.
+- `rowvioli key new` says that `worker.key` is not to be committed and that `.gitignore` is yours to write; the README says the same where `key new` is introduced.
+
 ## 0.5.2 (2026-11-25)
 
 Changed:

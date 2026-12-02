@@ -79,13 +79,17 @@ def command(a):
             raise SystemExit(f"the key file {key}: {e.strerror}" + (
                 "; copy worker.key from where `rowvioli key new` was run (only for a new target does "
                 "`rowvioli key new` create it)" if e.errno == errno.ENOENT else ""))
+        try:
+            seal.private_keys(key)
+        except ValueError as e:
+            raise SystemExit(str(e))
         os.environ["ROWVIOLI_KEY_FILE"] = key
     if a.command == "init":
         target.connect(init=True)
         print("the schema _rowvioli is ready in the target")
     elif a.command == "key":
         seal.new_key()
-        print("created worker.key (keep it secret) and worker.pub")
+        print("created worker.key (keep it secret, it is not to be committed: add `worker.key` to .gitignore) and worker.pub")
     elif a.command == "apply" and a.directory == "sources" and not Path("sources").is_dir():
         raise SystemExit(f"{Path('sources').resolve()} does not exist; `rowvioli apply <directory>` takes another")
     elif a.command == "apply" and a.check:

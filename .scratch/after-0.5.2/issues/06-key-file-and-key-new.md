@@ -16,8 +16,8 @@ Spec stories 15 to 17, implementation decisions "The key file is read at the sta
 
 ## Acceptance criteria
 
-- [ ] Testing decision 5 passes for garbage, a wrong length and an empty file, each for `run`, `work` and `list`: the path, what is wrong, where the right file comes from; no `Incorrect padding`.
-- [ ] `key new` names that `worker.key` is not to be committed and writes no `.gitignore`; the README says the same where `key new` is introduced, with the `.gitignore` line.
-- [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
+- [x] Testing decision 5 passes for garbage, a wrong length and an empty file, each for `run`, `work` and `list`: the path, what is wrong, where the right file comes from; no `Incorrect padding`.
+- [x] `key new` names that `worker.key` is not to be committed and writes no `.gitignore`; the README says the same where `key new` is introduced, with the `.gitignore` line.
+- [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
