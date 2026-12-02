@@ -1,6 +1,6 @@
 # Shakedown 2026-11-23: after 0.4.0, the entries that had not run
 
-Status: needs-triage (the tickets are in `.scratch/after-0.4.0/issues/`; what has no ticket is listed below with what the owner has to decide)
+Status: resolved (the tickets are in `.scratch/after-0.4.0/issues/`, merged by pull request #12 and released in 0.4.1; what has no ticket is listed below with what the owner has to decide)
 
 One wave of five Sonnet agents on the released wheel 0.4.0 and, at the owner's wish, one bounded read of the
 whole program on Fable. H4 operation in full, P1 Lena, P3 Dr. Brandt (first run), P20 consumer (first run), P24

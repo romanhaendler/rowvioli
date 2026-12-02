@@ -2,7 +2,7 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** resolved (done in the branch `out-of-the-box`, merged by pull request #2, released in 0.2.0)
 
 **Model:** Opus (review), Sonnet (personas)
 

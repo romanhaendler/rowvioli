@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.3 (unreleased)
+
+Changed:
+
+- The tests run on Python 3.14 too, which every dependency ships wheels for, and the package names it among its classifiers.
+
 ## 0.5.2 (2026-11-25)
 
 Changed:
