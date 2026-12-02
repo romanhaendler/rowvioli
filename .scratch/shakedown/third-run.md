@@ -1,6 +1,6 @@
 # Shakedown 2026-11-17: the entries that had not run, and P1 and P4 again
 
-Status: needs-triage (taken up in `.scratch/out-of-the-box/`, tickets 09 to 14; what stays is listed below)
+Status: resolved (taken up in `.scratch/out-of-the-box/`, tickets 09 to 14, merged by pull request #2 and released in 0.2.0; what stays is listed below)
 
 Two waves on the wheel built from the branch `out-of-the-box`, all on Sonnet. First P1 and P4 again, beside
 the review on Opus. Then the entries that had never run: H4, P3, P16, P20, P22, P23. Not run: P24. Not run

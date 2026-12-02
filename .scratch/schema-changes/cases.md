@@ -1,6 +1,6 @@
 # Schema changes: every case
 
-Status: needs-triage (belongs to `strategy.md`; a proposal, nothing is implemented)
+Status: resolved (the cases are built and tested: tickets 01 to 19 of `.scratch/schema-changes/`, merged by pull request #13 and released in 0.5.0, decision 54)
 
 Every way the shape of a source table, of its definition or of its target can change, what happens today and what is proposed. The list is meant to become the list of tests.
 
