@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime
 
 import adbc_driver_postgresql.dbapi as adbc
@@ -102,9 +103,10 @@ def out(text):
 
 
 def plain(text):
-    """The text with every control character (C0, DEL, C1) as `?`: a table name or a reason quoting source data
-    cannot clear the screen, set the title or forge a line."""
-    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "?", text)  # 2028, 2029: splitlines() splits there
+    """The text with every control character (C0, DEL, C1) and format character (Cf: U+202E, zero width) as `?`: a
+    table name or a reason quoting source data cannot clear the screen, set the title, forge a line or read reversed."""
+    # 2028, 2029: splitlines() splits there
+    return "".join("?" if c in "\u2028\u2029" or unicodedata.category(c) in ("Cc", "Cf") else c for c in text)
 
 
 def say(text, mark=""):

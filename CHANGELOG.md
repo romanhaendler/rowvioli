@@ -4,6 +4,8 @@
 
 Changed:
 
+- `apply` refuses a control character in the name of a connector option and in `type`, and a format character (U+202E, zero width, U+FEFF) in a source name, `target_schema` and `target_table`, showing it as an escape. Every line and cell the program prints shows a format character as `?`, as it does a control character, so a name from a source (a CSV header) cannot show reversed. Option values are untouched: `sep = "\t"` works.
+- A `max_age` with a digit that is not 0 to 9 (`1٣h`) gets a message that says the digits 0 to 9.
 - A worker can be stopped while its target does not answer, behind a paused host or a firewall that drops packets: Ctrl+C ends `work` and `run`, and SIGTERM an idle `work`, within seconds, where before they waited for the target. A question of the worker that has had no answer for 60 seconds counts as an unreachable target: `work` writes `the target is unreachable, connecting again every two seconds: it gave no answer for 60 seconds` and later `the target is reachable again`, `run` ends with `the target gave no answer for 60 seconds`. A Ctrl+C no longer cancels the query the worker is asking at that instant, which made `work` write `canceling statement due to user request` and `run` end with it.
 - `rowvioli run` ends on SIGTERM as it ends on Ctrl+C: it kills its run processes, writes `stopped by SIGTERM, 2 runs ended` and exits with 143. Before, cron or CI cancelling it left no line. `work` still lets its runs finish.
 - `apply` empties the sealed connection and key id of a source that is no longer in the definition, so a removed source leaves no connection in the target; applying it again writes them anew. `rowvioli list <source>` from the target says that such a source is not in the definition any more.

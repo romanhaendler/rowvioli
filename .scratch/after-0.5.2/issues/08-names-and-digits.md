@@ -16,9 +16,9 @@ Spec stories 20 to 24, implementation decision "Names", testing decision 7.
 
 ## Acceptance criteria
 
-- [ ] Testing decision 7 passes: a control character in a connector option's name and in `type`, and a format character (category Cf) in a source name, `target_schema` and `target_table` are refused by `apply` with the character as an escape; `sep = "\t"` keeps working.
-- [ ] Every line and cell the program prints shows a format character as `?` (a CSV header that carries U+202E is the test).
-- [ ] `max_age = "1٣h"` gets a message that says the digits 0 to 9.
-- [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
+- [x] Testing decision 7 passes: a control character in a connector option's name and in `type`, and a format character (category Cf) in a source name, `target_schema` and `target_table` are refused by `apply` with the character as an escape; `sep = "\t"` keeps working.
+- [x] Every line and cell the program prints shows a format character as `?` (a CSV header that carries U+202E is the test).
+- [x] `max_age = "1٣h"` gets a message that says the digits 0 to 9.
+- [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
