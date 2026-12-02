@@ -222,6 +222,14 @@ The notification is not sent for a first fill where every column is `found`: a t
 LISTEN rowvioli_schema;
 ```
 
+**The publication.** Every run that publishes notifies the channel `rowvioli_published` in the publishing transaction, so a listener hears it at the COMMIT, never for a run that failed or was rolled back, and a run that changed no row notifies too, with zeros. The payload is `{"schema" : "raw_erp", "table" : "customers", "run" : 812, "inserted" : 3, "updated" : 0, "deleted" : 1}`, the counts of the row of the run in `_rowvioli.runs`.
+
+```sql
+LISTEN rowvioli_published;
+```
+
+Every role of the database can listen on a channel, on this one and on `rowvioli_schema`, and so sees the names of tables and their counts.
+
 ## Comparing in the target
 
 Staging table and mirror sit next to each other in the target. One query finds the differences and writes them into a small TEMP table. Publishing then touches only these rows.

@@ -16,8 +16,8 @@ Spec stories 49, 50, 52 and 53, section "A publish says so", testing decision 12
 
 ## Acceptance criteria
 
-- [ ] Testing decision 12 passes: one message per publish with the counts of `runs`, also for a run that changed nothing, none for a run that failed.
-- [ ] `docs/target.md` has the channel beside `rowvioli_schema` with a `LISTEN` example and the sentence on who can listen.
-- [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
+- [x] Testing decision 12 passes: one message per publish with the counts of `runs`, also for a run that changed nothing, none for a run that failed.
+- [x] `docs/target.md` has the channel beside `rowvioli_schema` with a `LISTEN` example and the sentence on who can listen.
+- [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments

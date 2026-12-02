@@ -843,6 +843,9 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     sql(conn, """UPDATE _rowvioli.runs SET status = 'ok', finished_at = clock_timestamp(), rows_read = $2,
                         inserted = $3, updated = $4, deleted = $5 WHERE run = $1""",
         [t["run"], rows_read, counts["inserted"], counts["updated"], counts["deleted"]])
+    sql(conn, "SELECT pg_notify('rowvioli_published', json_build_object('schema', $1::text, 'table', $2::text,"
+              " 'run', $3::bigint, 'inserted', $4::int, 'updated', $5::int, 'deleted', $6::int)::text)",
+        [t["schema"], t["table"], t["run"], counts["inserted"], counts["updated"], counts["deleted"]])
     sql(conn, "COMMIT")
     return {"status": "ok", **counts}
 
