@@ -325,8 +325,9 @@ def record(conn, claim):
                      UPDATE _rowvioli.tables t SET reason = $2 FROM r
                       WHERE t.id = r."table" AND NOT EXISTS (SELECT FROM _rowvioli.runs n WHERE n."table" = t.id AND n.run > $1)""",
             [claim["run"], claim["reason"]])
-    [(status, *counts)] = ask(sql, conn, "SELECT status, inserted, updated, deleted FROM _rowvioli.runs WHERE run = $1",
-                              [claim["run"]])
+    # FOR SHARE waits for a publish still committing (a run killed at COMMIT), as the UPDATE above does
+    [(status, *counts)] = ask(sql, conn, "SELECT status, inserted, updated, deleted FROM _rowvioli.runs WHERE run = $1"
+                                         " FOR SHARE", [claim["run"]])
     answer = ({"status": "ok"} | dict(zip(("inserted", "updated", "deleted"), counts)) if status == "ok"
               else {"status": "failed", "reason": claim.get("reason", "worker lost")})
     say_answer(claim, answer)

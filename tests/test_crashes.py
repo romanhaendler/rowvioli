@@ -305,6 +305,23 @@ def test_a_run_whose_row_says_ok_while_the_worker_lost_it_is_ok(slow):  # spec t
     assert re.search(r"✔ raw_erp\.slow +ok ", err) and "failed" not in err, err
 
 
+def test_a_run_killed_while_its_publish_commits_is_ok(slow):  # stories 12 and 13
+    with psycopg.connect(slow.target_url) as holder:
+        holder.execute("lock table raw_erp.slow in access exclusive mode")
+        worker = slow.start("run")
+        until(lambda: waiting_on(slow, "raw_erp.slow"))
+        holder.execute(PUBLISHED)  # its publishing transaction, at COMMIT when the run is killed
+        slow.kill_runs(worker)
+        until(lambda: worker.poll() is not None or slow.target(
+            """select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+                 and query ilike '%from _rowvioli.runs%'""")[0][0])
+        holder.commit()
+        out, err = worker.communicate(timeout=20)
+    assert worker.returncode == 0, err
+    assert json.loads(out)["tables"]["raw_erp.slow"]["status"] == "ok"
+    assert "failed" not in err, err
+
+
 def test_a_run_that_publishes_as_it_is_ended_keeps_its_ok(slow):  # story 14
     """The publish commits only after the worker has ended the run: `ended after max_seconds` waits for it, and gives way."""
     apply(slow, definition(slow, SLOW.replace("] }", '], max_seconds = 2 }')))
