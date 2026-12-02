@@ -588,6 +588,8 @@ On 2026-11-13 the owner asked for ways to set the name and the schema of a table
 ## 40. A change log says when, is complete or absent, and history is a view
 
 > **Changed by decision 54.** A change log is complete from its last change of key: replaying it from there gives the mirror. The history view has one branch per key, and a run drops it and creates it again whenever it carries out more than the adding of columns.
+>
+> **Changed by decision 57.** With `log_keep` a change log forgets what ended longer ago; the history holds within `log_keep`.
 
 **Decision.** Every row of a change log carries `_loaded_at`, the `now()` of the publishing transaction, the same value as `tables.loaded_at`. A change log that exists is complete: a log that is created begins with every row of the mirror as `I`, and a run that would publish without writing to a log that exists, or build a new mirror beside it, fails and names the log. The view `<target table>__history` reads nothing but the log: `_valid_from` is a row's `_loaded_at`, `_valid_to` that of the next row with the same key, ordered by `_loaded_at`, rows with `D` left out afterwards; an open period is null. The table at a moment is one condition on the view. A run creates the view when it is missing and replaces it when the log got a column, and touches it never otherwise. No index is built.
 
@@ -854,6 +856,16 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 **Price.** A pattern over many objects is a listing and a size per object, and one request per object for its shape before the read. A refused bucket is DuckDB's `HTTP 403 Forbidden` naming the bucket, not a reason of the connector's own. Tried: MinIO only.
 
 **Evidence.** `tests/test_file_s3.py`; `.scratch/after-0.5.2/issues/17-object-storage-checks.md`.
+
+## 57. A change log may forget what ended longer ago than `log_keep`
+
+**Decision.** `log_keep`, a duration in the notation of `max_age` on a source or a table, absent by default, which means forever. With it a run removes from the change log every row whose version ended more than `log_keep` ago, and every `D` row older than that. "Ended" is the row's `_valid_to` as the history view's branch for its stretch computes it: within each stretch of one key that the comment on `_op` names, by that stretch's key, before the `D` rows are left out. So every key keeps its newest row unless that is an old `D`, a version that is current or ended within `log_keep` stays however old its beginning, the history view needs no change and answers for every moment within `log_keep` as before, and the newest row of every key still gives the mirror. Complete now means that: replaying the change log from its last change of key gives the mirror, and the history holds within `log_keep`. This replaces "nothing is ever removed" of decisions 40 and 54. The pruning is part of the publishing transaction, after the change log got the run's rows, when the table's last pruning (`pruned_at` in `_rowvioli.tables`) is older than a day. A pruning that fails fails the run like any statement of the publish; for a missing `DELETE` on a change log somebody else owns the reason names the log and the right, and nothing is published. `apply` refuses `log_keep` on a table without a key or with `log = false`. The comment on `_op` is left alone, also when a stretch is emptied, and no column is dropped, so a retired column stays, also a retired key column the comment names. `_rowvioli.runs` and `_rowvioli.columns__log` are never pruned. A shorter `log_keep` acts at the next pruning, a longer one keeps from then on; what was pruned does not come back.
+
+**Why.** A change log of a table that changes much grows without end, and the `DELETE` a person writes for it breaks it: rows removed by their `_loaded_at` cut the beginning off versions that are still current, and the history then says the row was not there. The rule in the words of the history keeps every answer within `log_keep`. Within each stretch, since over the whole log under the last key the rows of an older stretch may lack the new key's columns, fall into one partition and lose a version still within `log_keep` (cases J10 of `.scratch/schema-changes/cases.md`). Once a day and in the run: no second process, no schedule, no setting for it.
+
+**Price.** A moment before `log_keep` is answered no more. The disk stops growing, but shrinks only by `VACUUM FULL` of the change log, which locks it. A pruning reads the whole change log. "Older than a day" counts from the last pruning, so a table loaded at the same time each day may be pruned every second day.
+
+**Evidence.** `tests/test_history.py`, `tests/test_keys.py`, `tests/test_apply_mistakes.py`; cases J of `.scratch/schema-changes/cases.md`, tried in `.scratch/schema-changes/log-keep.sql`.
 
 ## Corrections after the prototype
 

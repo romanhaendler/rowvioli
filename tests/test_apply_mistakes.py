@@ -241,3 +241,23 @@ def test_a_control_or_format_character_in_a_name_is_refused_with_its_escape(rv, 
 def test_a_tab_as_an_option_value_passes(rv):
     r = check(rv, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', '"dbo.Notes"     = { sep = "\\t" }')})
     assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("old, new, said", [
+    ('"dbo.Notes"     = {}', '"dbo.Notes"     = { log_keep = "365d" }',
+     "dbo.Notes: log_keep has no effect: the table keeps no change log, since it has no key"),
+    ('"dbo.Customers" = { key = ["customer_no"] }', '"dbo.Customers" = { key = ["customer_no"], log = false, '
+     'log_keep = "365d" }', "dbo.Customers: log_keep has no effect: the table keeps no change log, since log = false"),
+    ("parallel = 4", 'parallel = 4\nlog_keep = "365d"', "dbo.Notes: log_keep has no effect"),  # the source's too
+    ('"dbo.Customers" = { key = ["customer_no"] }', '"dbo.Customers" = { key = ["customer_no"], log_keep = "1y" }',
+     "log_keep '1y' is not a whole number"),
+])
+def test_log_keep_where_no_change_log_is_kept_or_not_a_duration_fails_apply(rv, old, new, said):  # spec test 10
+    r = check(rv, {"erp.toml": ERP.replace(old, new)})
+    assert r.returncode != 0 and said in r.stderr, r.stderr
+
+
+def test_log_keep_on_a_source_whose_tables_keep_change_logs_passes(rv):
+    r = check(rv, {"erp.toml": ERP.replace("parallel = 4", 'parallel = 4\nlog_keep = "365d"').replace(
+        '"dbo.Notes"     = {}', '"dbo.Notes"     = { key = ["id"] }')})
+    assert r.returncode == 0, r.stderr
