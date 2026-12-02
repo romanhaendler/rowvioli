@@ -84,7 +84,10 @@ def test_init_brings_a_version_4_target_to_5_and_changes_nothing_else(rv):
     version_4(rv)
     assert rv.target(SHAPE) != shape
     r = rv.run("init")
-    assert r.returncode == 0 and "GRANT" not in r.stdout, r.stdout + r.stderr  # the step needs no right of its own
+    assert r.returncode == 0, r.stdout + r.stderr
+    # status under the worker's role shows kept with it (story 45)
+    assert [line for line in r.stdout.splitlines() if "GRANT" in line] == [
+        "GRANT SELECT ON _rowvioli.freshness TO worker;"], r.stdout
     assert rv.target(SHAPE) == shape
     assert sorted(rv.target("select indexdef from pg_indexes where schemaname = '_rowvioli'")) == sorted(indexes)
     assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]

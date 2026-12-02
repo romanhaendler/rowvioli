@@ -10,7 +10,8 @@ SCHEMA_VERSION = 5
 # role needs on the objects it creates: the program grants nothing, so init prints it
 MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _rowvioli.columns TO worker;\n"
                                       "GRANT SELECT, INSERT ON _rowvioli.columns__log TO worker;"),
-              ("sql/migrate_4_5.sql", "")]  # the new columns of tables and the index need no right of their own
+              # the new columns of tables and the index need no right of their own; status shows kept with this one
+              ("sql/migrate_4_5.sql", "GRANT SELECT ON _rowvioli.freshness TO worker;")]
 
 # docs/target.md "Failures": a dead client or network is noticed by Postgres within seconds to a minute. The URL's
 # keepalive is libpq's, so the worker notices a dead server; SESSION is the server's, so Postgres notices a dead worker

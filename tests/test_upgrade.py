@@ -386,7 +386,7 @@ def test_a_target_of_the_released_0_5_2_is_brought_to_version_5_by_init_and_a_se
     assert status.returncode == 0 and "customers" in status.stdout, status.stdout + status.stderr
     shown = lambda out: re.findall(r"public\.customers\s+raw_erp\.customers", out)  # noqa: E731 (the due time moves)
     r = rv.run("init")
-    assert r.returncode == 0 and "GRANT" not in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and "GRANT SELECT ON _rowvioli.freshness TO worker;" in r.stdout, r.stdout + r.stderr
     assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]
     assert shown(rv.run("status").stdout) == shown(status.stdout) != []
     # the freshness view measures from the run of 0.5.2 on

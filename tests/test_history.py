@@ -141,6 +141,7 @@ GRANT SELECT, INSERT, UPDATE ON _rowvioli.runs TO {0};
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA _rowvioli TO {0};
 GRANT SELECT, INSERT, UPDATE, DELETE ON _rowvioli.columns TO {0};
 GRANT SELECT, INSERT ON _rowvioli.columns__log TO {0};
+GRANT SELECT ON _rowvioli.freshness TO {0};
 GRANT CREATE ON DATABASE {1} TO {0}"""  # docs/operation.md "The target"
 
 
