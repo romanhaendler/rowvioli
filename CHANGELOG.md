@@ -11,7 +11,7 @@ Added:
 
 Changed:
 
-- The schema of the target is version 5. `rowvioli init` brings a target of version 4 to 5 (and one of version 3 to 5), as the role that owns `_rowvioli.runs` or a superuser: it adds the columns `log_keep`, `pruned_at` and `group` to `_rowvioli.tables`, empty for now, and an index on `_rowvioli.runs` by table and run, which bounds the claim's search for a dead run, and the view `_rowvioli.freshness`. The step needs no new right. Every worker is updated with this release: a worker of 0.5.2 or older refuses version 5, and this program refuses version 4 until `init` has run (docs/operation.md "The target").
+- The schema of the target is version 5. `rowvioli init` brings a target of version 4 to 5 (and one of version 3 to 5), as the role that owns `_rowvioli.runs` or a superuser: it adds the columns `log_keep` and `pruned_at` to `_rowvioli.tables`, empty for now, and an index on `_rowvioli.runs` by table and run, which bounds the claim's search for a dead run, and the view `_rowvioli.freshness`. The step needs no new right. Every worker is updated with this release: a worker of 0.5.2 or older refuses version 5, and this program refuses version 4 until `init` has run (docs/operation.md "The target").
 
 - `apply` refuses a control character in the name of a connector option and in `type`, and a format character (U+202E, zero width, U+FEFF) in a source name, `target_schema` and `target_table`, showing it as an escape. Every line and cell the program prints shows a format character as `?`, as it does a control character, so a name from a source (a CSV header) cannot show reversed. Option values are untouched: `sep = "\t"` works.
 - A `max_age` with a digit that is not 0 to 9 (`1٣h`) gets a message that says the digits 0 to 9.

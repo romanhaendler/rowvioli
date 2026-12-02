@@ -2,7 +2,7 @@
 
 **Blocked by:** 20
 
-**Status:** ready-for-agent
+**Status:** wontfix
 
 **Model:** Opus
 
@@ -24,3 +24,5 @@ Recut after ticket 19: the process that claims a group loads all its tables, one
 - [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
+
+Left out of 0.6.0 by the owner on 2026-12-02: as long as only a `postgres` source can give one moment and every other group promises no more than one `_loaded_at`, the risk that a user reads more into `group` than it gives is too high. What was found stays in ticket 19 (`experiments/11_groups.py`).
