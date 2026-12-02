@@ -294,7 +294,7 @@ Patterns can be added later as a second job of the worker without changing the m
 
 **Decision.** `rowvioli apply <directory>` writes the definition into the target: one row per source, one row per table. A worker brings its connectors, the address of the target and the private key, and nothing else. It has no checkout and no file that describes a source.
 
-`apply` is idempotent, never touches what the workers experienced (one exception, decision 46), treats the directory as the whole definition and runs in one transaction. What is no longer in the directory is disabled, never deleted.
+`apply` is idempotent, never touches what the workers experienced (one exception, decision 46), treats the directory as the whole definition and runs in one transaction. What is no longer in the directory is disabled, never deleted; a disabled source's sealed connection and key id are emptied.
 
 **Why.** All workers see the same definition at the same moment. The minutes of different states from decision 14 are gone, and so are the checkout, the `git pull` and the question how a worker notices a new program version. A new program version is an ordinary restart of the service. The pipeline that deploys the definition needs access to the target and nothing else.
 
@@ -725,7 +725,7 @@ On 2026-11-13 the owner asked for ways to set the name and the schema of a table
 
 ## 50. `list` reads the source from the target where there is no definition
 
-**Decision.** `rowvioli list <source>` reads the source from the definition when `--definition <dir>` is given or `sources/` is in the current directory, and otherwise from the target: the type, the sealed connection and the key id in `_rowvioli.sources`, decrypted with the private key (`ROWVIOLI_KEY_FILE`, else `worker.key`), as a run does. Nothing else changes: the connector's `tables` is called as before, the output is the same, the connection's values are scrubbed from a driver error. A new source is applied with an empty `tables` block, listed on a worker's machine, pasted, applied again. From the target `list` stops at the start, like `run` and `work` (decision 44), when the key file cannot be opened. A source removed from the definition keeps its row (`enabled = false`) and `list` still answers for it.
+**Decision.** `rowvioli list <source>` reads the source from the definition when `--definition <dir>` is given or `sources/` is in the current directory, and otherwise from the target: the type, the sealed connection and the key id in `_rowvioli.sources`, decrypted with the private key (`ROWVIOLI_KEY_FILE`, else `worker.key`), as a run does. Nothing else changes: the connector's `tables` is called as before, the output is the same, the connection's values are scrubbed from a driver error. A new source is applied with an empty `tables` block, listed on a worker's machine, pasted, applied again. From the target `list` stops at the start, like `run` and `work` (decision 44), when the key file cannot be opened. A source removed from the definition keeps its row (`enabled = false`) but not its connection and key id, which `apply` empties (0.5.3); `list` says that it is not in the definition any more.
 
 **Why.** The definition lives in its own repository whose pipeline runs `apply`, and that machine has no driver and no route to the source. The workers have both but, by decision 22, no checkout. `list` could run nowhere. The target holds the one thing that joins the two, and the worker holds the key.
 
