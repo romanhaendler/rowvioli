@@ -39,25 +39,45 @@ CONVERSION = (duckdb.ConversionException, OSError)
 
 
 def remote(path):
+    """Whether `path` is in object storage; another scheme would be read as a directory of that name."""
+    if "://" in path and not path.startswith("s3://"):
+        raise Exception(f"path {path}: the file connector reads object storage from s3:// only")
     return path.startswith("s3://")
 
 
 def opened(connection):
     """A DuckDB connection; for an `s3://` path with a secret that lives in it only, from the connection's `key_id`,
-    `secret`, `region` and `endpoint` (decision 56), else from DuckDB's credential chain."""
+    `secret`, `region` and `endpoint` (decision 56), else from DuckDB's credential chain. A connection it would
+    misread, which could end in the machine's credentials, fails."""
     db = duckdb.connect()
     if remote(connection["path"]):
+        for k in connection.keys() - {"path", "key_id", "secret", "region", "endpoint"}:
+            raise Exception(f"the connection value {k} is not one of the file connector's for s3://; it knows path, "
+                            "key_id, secret, region and endpoint")
+        if ("key_id" in connection) != ("secret" in connection):
+            has, lacks = ("key_id", "secret") if "key_id" in connection else ("secret", "key_id")
+            raise Exception(f"the connection has {has} without {lacks}; give both, or neither for the machine's "
+                            "credentials")
+        if not connection.get("endpoint", "http://").startswith(("http://", "https://")):
+            raise Exception("endpoint must start with http:// or https://")
         given = {k: connection[k.lower()] for k in ("KEY_ID", "SECRET", "REGION", "ENDPOINT") if connection.get(k.lower())}
         parts = ["TYPE s3"] + ([] if "KEY_ID" in given else ["PROVIDER credential_chain"]) \
             + [f"{k} ?" for k in given] + (["URL_STYLE 'path'"] if "ENDPOINT" in given else [])
-        db.execute(f"CREATE SECRET ({', '.join(parts)})", list(given.values()))
+        try:
+            db.execute(f"CREATE SECRET ({', '.join(parts)})", list(given.values()))
+        except duckdb.Error as e:  # the chain's own words name a file of ~/.aws, not what is missing
+            if "KEY_ID" in given or "Secret Validation Failure" not in str(e):
+                raise
+            raise Exception("the connection has no key_id and secret, and this machine offers no credentials to "
+                            "DuckDB's credential chain") from None
     return db
 
 
 def objects(db, base, table):
     """The names under the s3 address `base` that `table` (a name or a pattern) means, sorted, and their sizes. DuckDB's
     glob has no `?` and returns a name without a wildcard unchecked, so a pattern is listed with `*` and cut here."""
-    if any(part in ("", ".", "..") for part in table.split("/")):  # a key is a string: nothing resolves a `..`
+    # a key is a string: nothing resolves a `..`; a store may read a backslash as a slash
+    if "\\" in table or any(part in ("", ".", "..") for part in table.split("/")):
         raise Exception(f"{table}: a table must be a file inside {base}")
     if "*" in table or "?" in table:
         found = [f[len(base) + 1:] for (f,) in db.sql("SELECT file FROM glob(?)", params=[
@@ -71,9 +91,11 @@ def objects(db, base, table):
         sizes = dict(db.sql("SELECT filename, size FROM read_blob(?)",
                             params=[[glob.escape(f"{base}/{n}") for n in names]]).fetchall())
     except duckdb.IOException as e:
-        if "404" in str(e) and names == [table]:
-            raise Exception(f"{table}: no such file in {base}") from None
-        raise
+        if "404" not in str(e) or names != [table]:
+            raise
+        sizes = {}
+    if f"{base}/{names[0]}" not in sizes:  # a 404, or a name with [ that DuckDB's glob matched to nothing
+        raise Exception(f"{table}: no such file in {base}")
     return names, {n: sizes[f"{base}/{n}"] for n in names}
 
 

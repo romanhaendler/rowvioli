@@ -520,7 +520,8 @@ path = "https://anna:hunter2pw@host/dir"
 """})
     assert files.run("apply", "sources").returncode == 0
     r = files.run("run")
-    assert "no such file in https://anna:***@host/dir" in r.stdout and "hunter2pw" not in r.stdout
+    assert "path https://anna:***@host/dir: the file connector reads object storage from s3:// only" in r.stdout
+    assert "hunter2pw" not in r.stdout
 
 
 def test_a_nul_byte_in_a_text_value_is_removed_and_a_second_run_changes_nothing(files):
