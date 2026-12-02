@@ -8,7 +8,8 @@
 # B. The claim of a group under the counting lock: claimable.sql with one row per group (a table without a group is a
 #    group of one), tried with 8 concurrent claimers on two sources, `parallel` 3 and 2, `max_running` 4. Two rules for
 #    a group that does not fit yet: "reserve" (the running sum of sizes in rank order, so nothing ranked after it
-#    passes it) and "skip" (any group that fits now). A probe under the counting lock counts the held table locks.
+#    passes it) and "skip" (any group that fits now), and today's claim without groups for comparison. A probe under
+#    the counting lock counts the held table locks.
 #
 #   docker run -d --name rowvioli-exp11 -e POSTGRES_PASSWORD=x -p 54411:5432 postgres:16-alpine
 #   uv run python experiments/11_groups.py [host]      # host of the container, 127.0.0.1 by default
@@ -167,6 +168,8 @@ unit AS (
       FROM _rowvioli.status st JOIN _rowvioli.tables t ON t.id = st.id JOIN _rowvioli.sources src ON src.id = st.source_id
      GROUP BY st.source_id, t."group", CASE WHEN t."group" IS NULL THEN st.id END
     HAVING bool_or(st.due_at <= now()) AND bool_and(st.status <> 'loading')
+       -- max_running is set by hand, not by apply: a group that can never fit must not hold back the others
+       AND count(*) <= (SELECT max_running FROM _rowvioli.meta)
        AND ($1::text = '' OR min(st.source) = $1::text) AND ($2::text = '' OR bool_or(st.source_table = $2::text)))"""
 # today's row_number() and LIMIT, as running sums of the sizes: a group that does not fit holds back what ranks after it
 RESERVE = UNITS + """,
@@ -253,10 +256,19 @@ def experiment_b():
         print(f"  the group's claim died; the next claim took {again[0]} and closed {lost} of its {len(got[1])} runs "
               "as worker lost: " + ("ok" if again[0] == groups["sales"] and lost == 3 else "FAIL"))
         b.execute("SELECT pg_advisory_unlock_all()")
+        # a group larger than max_running is left out and holds back nothing
+        b.execute("UPDATE _rowvioli.meta SET max_running = 2")
+        b.execute("UPDATE _rowvioli.tables SET requested_at = now()")
+        other = claim(b, RESERVE, "small", "erp")
+        print(f"  with max_running 2 the group sales (3 tables) is left out, run erp claims {other[0]}: "
+              + ("ok" if other and other[0][0] not in groups["sales"] else "FAIL"))
+        b.execute("SELECT pg_advisory_unlock_all()")
+        b.execute("UPDATE _rowvioli.meta SET max_running = 4")
 
     whole = {tuple(ids): name for name, ids in groups.items()}
-    for name, claimable in (("reserve", RESERVE), ("skip", SKIP)):
-        q(TARGET, """UPDATE _rowvioli.tables SET max_age = '1 second', loaded_at = NULL, attempted_at = NULL,
+    today = f"SELECT ARRAY[id] AS ids, source_id, overdue FROM ({CLAIMABLE}) c"  # every table on its own, for comparison
+    for name, claimable in (("reserve", RESERVE), ("skip", SKIP), ("today", today)):
+        q(TARGET, """UPDATE _rowvioli.tables SET max_age = '0.1 second', loaded_at = NULL, attempted_at = NULL,
                             attempts = 0, requested_at = NULL;
                      DELETE FROM _rowvioli.runs""")
         stop, claims, waits = threading.Event(), [], []
