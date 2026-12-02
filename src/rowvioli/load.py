@@ -1599,12 +1599,15 @@ def rowcount(conn, query):
 
 def fail(conn, t, reason):
     """The one way a run fails: the reason on the table and the run's row first, then the lock, which goes with
-    the connection."""
+    the connection. A run whose publish committed before the signal that brought it here stays `ok`, as its row says."""
     sql(conn, "ROLLBACK")  # outside a transaction only a warning
-    sql(conn, "UPDATE _rowvioli.tables SET reason = $2 WHERE id = $1", [t["id"], reason])
-    sql(conn, "UPDATE _rowvioli.runs SET status = 'failed', finished_at = clock_timestamp(), reason = $2"
-              " WHERE run = $1", [t["run"], reason])
-    return {"status": "failed", "reason": reason}
+    if sql(conn, """WITH r AS (UPDATE _rowvioli.runs SET status = 'failed', finished_at = clock_timestamp(), reason = $2
+                                WHERE run = $1 AND status <> 'ok' RETURNING "table")
+                    UPDATE _rowvioli.tables t SET reason = $2 FROM r WHERE t.id = r."table" RETURNING 1""",
+           [t["run"], reason]):
+        return {"status": "failed", "reason": reason}
+    [counts] = sql(conn, "SELECT inserted, updated, deleted FROM _rowvioli.runs WHERE run = $1", [t["run"]])
+    return {"status": "ok", **dict(zip(("inserted", "updated", "deleted"), counts))}
 
 
 def say(**line):
