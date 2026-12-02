@@ -2,7 +2,7 @@
 
 **Blocked by:** 10
 
-**Status:** ready-for-agent
+**Status:** wontfix
 
 **Model:** Sonnet
 
@@ -21,3 +21,5 @@ Cut out of ticket 22 after ticket 19 (see its `## Answer`, "how the tickets shou
 - [x] The whole suite passes (`uv run pytest`) unchanged.
 
 ## Comments
+
+Undone after the review of 2026-12-02: the names per table served only groups, which 0.6.0 leaves out, so the run is back to the fixed `_stage` and `_diff` of 0.5.2.
