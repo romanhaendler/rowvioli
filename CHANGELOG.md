@@ -4,6 +4,10 @@
 
 Changed:
 
+- A worker can be stopped while its target does not answer, behind a paused host or a firewall that drops packets: Ctrl+C ends `work` and `run`, and SIGTERM an idle `work`, within seconds, where before they waited for the target. A question of the worker that has had no answer for 60 seconds counts as an unreachable target: `work` writes `the target is unreachable, connecting again every two seconds: it gave no answer for 60 seconds` and later `the target is reachable again`, `run` ends with `the target gave no answer for 60 seconds`. A Ctrl+C no longer cancels the query the worker is asking at that instant, which made `work` write `canceling statement due to user request` and `run` end with it.
+- `rowvioli run` ends on SIGTERM as it ends on Ctrl+C: it kills its run processes, writes `stopped by SIGTERM, 2 runs ended` and exits with 143. Before, cron or CI cancelling it left no line. `work` still lets its runs finish.
+- `apply` empties the sealed connection and key id of a source that is no longer in the definition, so a removed source leaves no connection in the target; applying it again writes them anew. `rowvioli list <source>` from the target says that such a source is not in the definition any more.
+- The tests run on Python 3.14 too, which every dependency ships wheels for, and the package names it among its classifiers.
 - A key file that holds no private key (garbage, a wrong length, an empty file) stops `run`, `work` and `list` at the start with its path and where the right file comes from, in place of `Incorrect padding` at the first run.
 - `rowvioli key new` says that `worker.key` is not to be committed and that `.gitignore` is yours to write; the README says the same where `key new` is introduced.
 

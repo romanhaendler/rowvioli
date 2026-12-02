@@ -16,8 +16,8 @@ Spec stories 5 to 7, implementation decision "`run` handles SIGTERM as the loop 
 
 ## Acceptance criteria
 
-- [ ] Testing decision 2 passes: one line that names the signal and the number of runs ended, exit code 143, no run process left.
-- [ ] `docs/operation.md` describes SIGTERM for `run` (story 7).
-- [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
+- [x] Testing decision 2 passes: one line that names the signal and the number of runs ended, exit code 143, no run process left.
+- [x] `docs/operation.md` describes SIGTERM for `run` (story 7).
+- [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments

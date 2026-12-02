@@ -18,10 +18,10 @@ The bound is 60 seconds, for the worker's own connection only. Past it the conne
 
 ## Acceptance criteria
 
-- [ ] Testing decision 1 passes: behind a forwarding socket of the test that stops forwarding, `work` and `run` end on SIGINT, and `work` on SIGTERM, within seconds; after the bound the worker says the target is unreachable, and `the target is reachable again` when forwarding resumes.
-- [ ] No new setting, no `statement_timeout`.
-- [ ] The test's bound does not make the suite a minute slower than it must be (say how in the test if a shorter bound is injected, and how that stays out of the documented interface).
-- [ ] `docs/operation.md` and `docs/open-points.md` no longer list this as open.
+- [x] Testing decision 1 passes: behind a forwarding socket of the test that stops forwarding, `work` and `run` end on SIGINT, and `work` on SIGTERM, within seconds; after the bound the worker says the target is unreachable, and `the target is reachable again` when forwarding resumes.
+- [x] No new setting, no `statement_timeout`.
+- [x] The test's bound does not make the suite a minute slower than it must be (say how in the test if a shorter bound is injected, and how that stays out of the documented interface).
+- [x] `docs/operation.md` and `docs/open-points.md` no longer list this as open.
 - [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments

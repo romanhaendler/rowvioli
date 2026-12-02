@@ -1,6 +1,6 @@
 # Shakedown 2026-11-24: schema changes, before the release after 0.4.1
 
-Status: needs-triage (what is fixed before the merge is in `.scratch/schema-changes/issues/11-after-the-shakedown.md`; what was marked "left" is fixed or documented by `.scratch/schema-changes/issues/12-what-the-shakedown-left.md`, as each line says)
+Status: resolved (merged by pull request #13 and released in 0.5.0; what is fixed before the merge is in `.scratch/schema-changes/issues/11-after-the-shakedown.md`; what was marked "left" is fixed or documented by `.scratch/schema-changes/issues/12-what-the-shakedown-left.md`, as each line says)
 
 One wave of six Sonnet agents on a wheel built from the branch `schema-changes` (its version set to
 `0.5.0.dev0` for the run), narrowed to what the branch changes: a mirror follows its source's columns, types

@@ -1,6 +1,6 @@
 # Shakedown 2026-11-23: before 0.4.1
 
-Status: needs-triage (what was fixed before the release is marked; what stays is listed below)
+Status: resolved (fixed before 0.4.1, pull request #12; what stays is listed below)
 
 One wave of two Sonnet agents on the wheel 0.4.1 built from the branch `after-0.4.0`, narrowed to what the
 release changes: a run publishes only under a target name it still owns (decision 53), Ctrl+C, a stderr that

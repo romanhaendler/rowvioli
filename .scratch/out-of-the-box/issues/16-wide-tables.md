@@ -2,7 +2,7 @@
 
 **Blocked by:** none
 
-**Status:** needs-triage
+**Status:** resolved (measured in `docs/measurements.md`, section 15; no change to the read was made: 11 s for 100,000 rows of 300 columns is no scale problem, and `docs/open-points.md` lists what was not measured)
 
 **Model:** Opus (the question is whether a different read is possible; Sonnet once it is decided)
 
