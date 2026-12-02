@@ -127,7 +127,7 @@ def print_status(source, table):
     try:
         kept = dict(target.sql(conn, "SELECT id, round(kept, 1) FROM _rowvioli.freshness"))
     except adbc.Error as e:  # a role that may read only the status view: no `kept`, no error
-        if e.sqlstate != "42501":  # insufficient_privilege
+        if e.sqlstate not in ("42501", "42P01"):  # insufficient_privilege; undefined_table: a target of version 4
             raise
         kept = {}
     for id, src, name, target_name, max_age, age, wait, status, reason, written, last in target.sql(
