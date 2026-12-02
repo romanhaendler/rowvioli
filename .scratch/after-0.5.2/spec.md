@@ -9,6 +9,8 @@ publishing, a check for monitoring, groups of tables published together, files f
 Cut into the tickets under `issues/`: 01 to 09 are release 0.5.3, 10 to 23 release 0.6.0, and `Blocked by` gives the
 order. "Order" at the end proposes the two releases.
 
+**Decided by the owner on 2026-12-02, after the spec was written:** everything is one release, 0.6.0, and **groups (part 8, stories 61 to 78, testing decision 14) are left out**: only a `postgres` source can give one moment, every other group would promise no more than one `_loaded_at`, and the risk that a user reads more into `group` is too high. Schema version 5 carries no column for a group. Tickets 20 to 23 are `wontfix`; ticket 19 keeps what the prototype found.
+
 ## Problem Statement
 
 **What the shakedowns left.** Twelve shakedowns found things that were marked "left" or "open" and never closed:
