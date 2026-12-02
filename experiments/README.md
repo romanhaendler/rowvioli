@@ -26,6 +26,14 @@ docker run -d --name rowvioli-exp8 -e POSTGRES_PASSWORD=x -p 54408:5432 postgres
 sleep 6
 uv run --with adbc-driver-postgresql --with pyarrow --with "psycopg[binary]" --with pgpq python 08_drivers.py
 docker rm -f rowvioli-exp8
+
+docker run -d --name rowvioli-exp10 -e POSTGRES_PASSWORD=x -p 54410:5432 postgres:16-alpine
+sleep 6
+uv run python 10_interrupt.py                 # every case; odbc only where unixODBC has psqlODBC
+cd .. && docker build -q -t rowvioli-odbc-test tests/odbc   # the image of tests/odbc/run.sh, which has both
+docker run --rm --add-host=host.docker.internal:host-gateway -v "$PWD:/repo" -w /repo rowvioli-odbc-test \
+  uv run --locked python -u experiments/10_interrupt.py host.docker.internal   # every case, odbc too, on Linux
+docker rm -f rowvioli-exp10
 ```
 
 Several scripts create tables and schemas with the same names. Restart the container or create a fresh database before each script.
@@ -43,6 +51,7 @@ Several scripts create tables and schemas with the same names. Restart the conta
 | `07_secrets.py` | Does sealed-box encryption have the properties the encrypted connections rely on? | yes, all six |
 | `08_drivers.py` | Can ADBC alone carry the control connection, or is a second Postgres driver needed? | ADBC alone can |
 | `09_schema_changes.sql` | Does the design of schema changes (`.scratch/schema-changes/strategy.md`) hold in Postgres 16: column goes and comes, widening, key change, rename proof, locks, `pg_notify`, the ledger? | each claim prints `ok` or `FAIL: ...`; all `ok`, with the caveats in the notes it prints |
+| `10_interrupt.py` | What does a run process do on SIGINT, on SIGTERM and when its worker dies, while it reads each kind of source, waits in the target, or is inside COMMIT? | SIGINT ends it at once where it waits in an ADBC call (a postgres source before its first batch, the diff, COMMIT) or in Python (the first page of an API); not while the target's COPY waits for a slow source, nor inside arrow-odbc. SIGTERM ends it at once and leaves a postgres source's query running. Findings: `.scratch/after-0.5.2/issues/01-experiment-interrupting-a-run.md` |
 
 ## Known quirks
 
@@ -54,3 +63,4 @@ Several scripts create tables and schemas with the same names. Restart the conta
 - `06` ends with an error on purpose: the last query shows that `ROW(b.*)` does not work when the column order differs.
 - `08` connects from the host to port 54408 and takes the number of rows as an optional argument, one million by default.
 - `09` runs in seconds, needs no `--shm-size`, and connects to itself with `dblink` (`host=127.0.0.1`, password `x`) to play a second session in P8 and P9. It prints `ERROR:  division by zero` in P9 on purpose: that is the transaction that fails after `pg_notify`.
+- `10` plays the worker: it starts `python -m rowvioli.load` itself and watches each case for 15 s, then kills what is left. It turns on `synchronous_standby_names = 'nobody'` with `synchronous_commit = 'local'` for the whole server while it runs, so that only the transaction it marks waits after its commit point; it resets both at the end. The file case writes a CSV of 20 million rows (about 400 MB) to a temporary directory; run uninterrupted, that table filled the 23 GB disk of Docker Desktop, interrupted it stages for about 10 s. The password `x` is scrubbed from reasons, so a trigger named `exp_at_commit` reads `e***p_at_commit`.
