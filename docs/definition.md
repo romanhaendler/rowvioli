@@ -33,6 +33,7 @@ What follows from it:
 - At most four tables of this source load at the same time, across all workers.
 - Every table with a key gets a change log, except `dbo.Items`, where it is switched off. A change log lets the run follow the source's columns, types and key by itself ([Columns](loading.md#columns)); a table without one stops at a column that is gone or of another family.
 - The password is not in the file. `$ERP_PASSWORD` is filled in from the environment when `apply` runs. The whole connection block is then encrypted and stored in the target.
+- A `file` source may read from object storage: `path = "s3://acme-exports/daily"` with `key_id = "$S3_KEY_ID"` and `secret = "$S3_SECRET"` in the connection, and `region` or `endpoint` where the store needs them, are filled in and sealed like any other value ([Connectors](connectors.md), decision 56).
 
 | Setting | Where | Default | Meaning |
 |---|---|---|---|

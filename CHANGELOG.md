@@ -5,6 +5,7 @@
 Added:
 
 - The view `_rowvioli.freshness` says for each table which share of the last 30 days (or of the time since its first publish, if later) its mirror was within its `max_age`, and its worst age in that time. It is computed from the successful runs in `_rowvioli.runs` with today's `max_age`, and is strict: a table is due at its `max_age` and published after the wait for a worker and the run, so no table reads 100 %. `docs/definition.md` no longer says a table is "never older than" its `max_age` (docs/target.md "Freshness").
+- A `file` source may lie in object storage: `path = "s3://bucket/prefix"`, with `key_id`, `secret`, `region` and `endpoint` as values of the connection (sealed like every connection; without a key, DuckDB's credential chain). The same files, options, patterns and `rowvioli list` as for a directory, and a table stays inside its `path`. DuckDB fetches its `httpfs` extension at the first read, so a worker without internet access needs it brought along (docs/package.md). Tried against MinIO only. `region` and `endpoint` stay readable in reasons beside `path`; `key_id` and `secret` never show.
 
 Changed:
 
