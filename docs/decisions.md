@@ -640,6 +640,8 @@ On 2026-11-13 the owner asked for ways to set the name and the schema of a table
 
 **Price.** A source that never answers holds its run until `max_seconds`, and that table's slot with it.
 
+> **Changed by decision 58.** A run past `max_seconds` is asked to end and killed 5 seconds later, and a worker's own question to the target is given up after 60 seconds; neither is a setting.
+
 **Rejected.**
 - *A timeout option for `rest`.* A second bound beside the first.
 - *A longer fixed timeout.* It moves the problem.
@@ -866,6 +868,20 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 **Price.** A moment before `log_keep` is answered no more. The disk stops growing, but shrinks only by `VACUUM FULL` of the change log, which locks it. A pruning reads the whole change log, inside the publishing transaction and within `max_seconds`: the first pruning of a long change log can outlast it, and then every run fails alike, the pruning rolled back with the publish, until `max_seconds` is raised once. It is a named step (decision 54), so the reason says `while pruning the change log ...`. "Older than a day" counts from the last pruning, so a table loaded at the same time each day may be pruned every second day.
 
 **Evidence.** `tests/test_history.py`, `tests/test_keys.py`, `tests/test_apply_mistakes.py`; cases J of `.scratch/schema-changes/cases.md`, tried in `.scratch/schema-changes/log-keep.sql`.
+
+## 58. A run is asked before it is killed, and a worker's question to the target waits a minute at most
+
+**Decision.** Where the worker ends a run (past `max_seconds`, or with its target connection lost) it asks first: SIGINT, which the run's driver turns into a cancel of what it waits for, the read of its source too, and a kill only if the run has not ended 5 seconds later; then it reads the run's row and writes its reason, unless the row says `ok`. A run whose worker died asks itself the same way and records `worker lost`. On Windows, which cannot send SIGINT to a process, a run is killed at once as before. The worker asks each of its own questions to the target in a thread of its own and gives it up after 60 seconds, the minute after which the keepalive frees a dead connection: a target that has not answered by then is unreachable as a refusing one is, and Ctrl+C and SIGTERM are heard while it waits. A publish notifies `rowvioli_published` with schema, table, run and counts from its transaction, beside `rowvioli_schema` of decision 54.
+
+**Why.** A worker whose target stopped answering, behind a paused host or a firewall that drops packets, could not be stopped: none of its questions had a bound, and a signal was seen only once the target answered. A run killed outright left a `postgres` source's read computing on for nobody. Both bounds are fixed, so `max_seconds` stays the one bound a person sets.
+
+**Price.** A run ends up to 5 seconds after its `max_seconds`, and one that cannot be interrupted is killed after them (docs/open-points.md). A question of the worker that takes longer than a minute, such as a claim behind a long lock, counts as an unreachable target. A question given up leaves its thread and its connection to the driver until the connection's own timeouts end them.
+
+**Rejected.**
+- *A `statement_timeout` from `max_seconds`.* The server keeps it, so it cannot end a wait for a target that does not answer, and it would be a second bound beside `max_seconds` (the sixth shakedown left this choice open; the spec of 0.6.0 decided it).
+- *The bound as a setting.* A second bound beside `max_seconds`, for what the keepalive already decides.
+
+**Evidence.** `tests/test_work.py`, `tests/test_crashes.py`; `experiments/10_interrupt.py` and its findings in `.scratch/after-0.5.2/issues/01-experiment-interrupting-a-run.md`.
 
 ## Corrections after the prototype
 
