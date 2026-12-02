@@ -79,7 +79,7 @@ columns__log, columns__history   its change log and history view
 
 A publish is a run in `runs` that ended `ok`, at its `finished_at`. From one `max_age` after a publish until the next one the mirror is late. A table never published has none of the three. Nothing is stored: the view reads `runs` on every query, through its index by table and run, with the `max_age` of today ([what it leaves out](operation.md#the-target)).
 
-The measure is strict. A table is due at its `max_age` and published after the wait for a worker and the run, so every cycle is late by that much and no table that is loaded only when due reads 100 %: one of `5m` whose run takes 30 s reads about 91 %. Like `status`, it is a plain view with its owner's rights: `USAGE` on `_rowvioli` and `SELECT` on the view are all a reader needs.
+The measure is strict. A table is due at its `max_age` and published after the wait for a worker and the run, so every cycle is late by that much and a table that is loaded only when due does not stay at 100 % (within the first `max_age` after its first publish it still reads so): one of `5m` whose run takes 30 s reads about 91 %. Like `status`, it is a plain view with its owner's rights: `USAGE` on `_rowvioli` and `SELECT` on the view are all a reader needs.
 
 ## History
 
@@ -224,7 +224,7 @@ The notification is not sent for a first fill where every column is `found`: a t
 LISTEN rowvioli_schema;
 ```
 
-**The publication.** Every run that publishes notifies the channel `rowvioli_published` in the publishing transaction, so a listener hears it at the COMMIT, never for a run that failed or was rolled back, and a run that changed no row notifies too, with zeros. The payload is `{"schema" : "raw_erp", "table" : "customers", "run" : 812, "inserted" : 3, "updated" : 0, "deleted" : 1}`, the counts of the row of the run in `_rowvioli.runs`.
+**The publication.** Every run that publishes notifies the channel `rowvioli_published` in the publishing transaction, so a listener hears it at the COMMIT, never for a run that failed or was rolled back, and a run that changed no row notifies too, with zeros. The payload is `{"schema" : "raw_erp", "table" : "customers", "run" : 812, "inserted" : 3, "updated" : 0, "deleted" : 1}`, the counts of the row of the run in `_rowvioli.runs`. A listener needs a connection that stays with its session, a direct one or one through a pooler in session mode: behind a pooler in transaction mode it hears nothing and cannot tell that from a quiet source. The notification is a signal and no queue: one sent while nobody listens is gone, and after a reconnect the listener reads the runs of `_rowvioli.runs` with `status = 'ok'` and a `finished_at` later than the last one it saw (`run` in the payload is the `run` column there).
 
 ```sql
 LISTEN rowvioli_published;
