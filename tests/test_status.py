@@ -201,3 +201,45 @@ def test_load_times_without_a_time_zone_do_not_break_the_view(rv, table):
     id = table(max_age="1h", at="{14:00}", loaded_at="2026-06-01 11:00Z", attempted_at="2026-06-01 11:00Z",
                attempts=0)
     assert due(rv, id) == "2026-06-01 12:00"
+
+
+def freshness(rv, runs):
+    """Writes runs that finished at moments given as SQL relative to now(), (table, status, moments), and reads
+    _rowvioli.freshness in the same transaction, so that now() is one moment for both. By table: how long ago the
+    measure starts, the share kept in percent and the worst age."""
+    with psycopg.connect(rv.target_url) as c:
+        for id, status, moments in runs:
+            c.execute("insert into _rowvioli.runs (\"table\", worker, started_at, finished_at, status) "
+                      f"select %s, 'w', m, m, %s from ({moments}) s(m) order by m", [id, status])
+        return {r[0]: r[1:] for r in c.execute("select id, now() - since, kept, worst_age from _rowvioli.freshness")}
+
+
+def every_half_hour(since, until):
+    return f"select generate_series(now() - interval '{since}', now() - interval '{until}', interval '30 minutes')"
+
+
+def test_freshness_is_the_share_of_30_days_within_max_age_and_the_worst_age(rv, table):
+    always, gap, young, never = (table(name, max_age="1h") for name in ("always", "gap", "young", "never"))
+    measured = freshness(rv, [
+        (always, "ok", every_half_hour("31 days", "10 minutes")),  # the last publish 30 minutes ago
+        # nothing published from 20 days ago to 18: late for two days less one hour; a failed run is no publish
+        (gap, "ok", f"select m from ({every_half_hour('31 days', '10 minutes')}) g(m)"
+                    " where m <= now() - interval '20 days' or m >= now() - interval '18 days'"),
+        (gap, "failed", "select now() - interval '19 days'"),
+        # first published ten days ago, the last publish three hours ago: late for the last two hours
+        (young, "ok", every_half_hour("10 days", "3 hours")),
+        (never, "failed", "select now() - interval '1 day'")])
+    assert measured[always] == (timedelta(days=30), 100, timedelta(minutes=30))
+    assert measured[gap][::2] == (timedelta(days=30), timedelta(days=2))
+    assert float(measured[gap][1]) == pytest.approx(100 * (1 - 47 / 720))
+    assert measured[young][::2] == (timedelta(days=10), timedelta(hours=3))
+    assert float(measured[young][1]) == pytest.approx(100 * (1 - 2 / 240))
+    assert measured[never] == (None, None, None)
+
+
+def test_a_gap_across_the_start_of_the_measure_counts_only_its_part_within_the_30_days(rv, table):
+    id = table(max_age="1h")
+    measured = freshness(rv, [(id, "ok", "select now() - interval '31 days' union "
+                                         + every_half_hour("29 days", "10 minutes"))])
+    assert measured[id][::2] == (timedelta(days=30), timedelta(days=2))
+    assert float(measured[id][1]) == pytest.approx(100 * (1 - 24 / 720))
