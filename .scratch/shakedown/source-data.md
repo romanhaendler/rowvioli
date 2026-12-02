@@ -40,7 +40,7 @@ Postgres versions, ODBC, more than 300 columns.
 
 ## Before 0.3.1 (2026-11-18): H2 only, narrowed to decision 51
 
-Status: needs-triage
+Status: resolved (fixed or documented before 0.3.1, pull request #10, decision 51)
 
 One host, on the wheel 0.3.1: NUL bytes in text through `file` (Parquet, CSV), `rest` and, for ordinary text, `odbc`.
 
