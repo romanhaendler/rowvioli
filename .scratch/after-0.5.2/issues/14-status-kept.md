@@ -2,7 +2,7 @@
 
 **Blocked by:** 13
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Sonnet
 
@@ -22,3 +22,5 @@ Spec stories 45 and 46, the point "`rowvioli status` gets the column `kept`", th
 - [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
+
+Resolved on branch `after-0.5.2`, from t-14 (f67903a); in 0.6.0.

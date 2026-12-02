@@ -2,7 +2,7 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Opus
 
@@ -48,3 +48,5 @@ Spec stories 12 to 14, implementation decision "For a run it did not hear finish
   `test_a_run_whose_worker_is_killed_ends_its_read_in_the_source` read the status as soon as it left
   `("loading", None)`: the orphaned run writes `worker lost` on its table before its connection lets go of the table, so
   the test waits for the status to leave `loading` instead.
+
+Resolved on branch `after-0.5.2`, from t-04 (9714819); in 0.6.0.

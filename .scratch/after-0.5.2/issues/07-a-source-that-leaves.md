@@ -2,7 +2,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Sonnet
 
@@ -21,3 +21,5 @@ Spec stories 18 and 19, implementation decision "`apply` empties the connection 
 - [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
+
+Resolved on branch `after-0.5.2`, from t-07 (b279a39); in 0.6.0.

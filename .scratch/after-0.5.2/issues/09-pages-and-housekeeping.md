@@ -2,7 +2,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Sonnet
 
@@ -24,3 +24,5 @@ For story 28, find which released CPython versions all dependencies (with the ex
 - [ ] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
+
+Resolved on branch `after-0.5.2`, from t-09 (8f74901); in 0.6.0.

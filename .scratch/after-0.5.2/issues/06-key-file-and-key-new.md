@@ -2,7 +2,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Sonnet
 
@@ -21,3 +21,5 @@ Spec stories 15 to 17, implementation decisions "The key file is read at the sta
 - [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
+
+Resolved on branch `after-0.5.2`, from t-06 (90f5806); in 0.6.0.

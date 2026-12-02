@@ -2,7 +2,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Opus
 
@@ -53,3 +53,5 @@ Differences to the spec, from ticket 01's answer:
   (`test_two_sources_whose_sealed_connections_are_swapped_both_fail`, the upgrade test of 0.4.1, `run` exiting 1).
   The fix is in `LOST`: a run counts as lost only while its row says `running`, or `worker lost` from a claim that
   found its lock free; a row the run closed itself is its answer on the way. `record()` keeps its rule.
+
+Resolved on branch `after-0.5.2`, from t-03 (dd04538); in 0.6.0.

@@ -2,7 +2,7 @@
 
 **Blocked by:** 10, 17
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Sonnet
 
@@ -25,3 +25,5 @@ Spec stories 79 to 87, section "Files from object storage", testing decision 15.
 
 - Deviation from the spec, decided by assumption (the owner was asked and has not objected): `region` and `endpoint` stay readable in reasons beside `path`; `key_id` and `secret` are scrubbed. Ticket 17 found that `endpoint` and `region` would otherwise be cut out of DuckDB's own words (`auto_detect`). Written in decision 56.
 - The decision is number 56; another ticket of the release that adds a decision may need renumbering at the merge.
+
+Resolved on branch `after-0.5.2`, from t-18 (40a7f86); in 0.6.0.

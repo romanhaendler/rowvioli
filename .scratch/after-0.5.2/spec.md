@@ -1,6 +1,6 @@
 # After 0.5.2: what the shakedowns left, and the promise measured, announced and widened
 
-Status: ready-for-agent
+Status: resolved (in 0.6.0 on branch `after-0.5.2`; groups, part 8, left out by the owner)
 
 Written 2026-12-02 from a read of the whole project at 0.5.2 and the owner's choice of that day: every correction the
 shakedowns left open, change logs that may forget (optional), and five extensions: the promise measured, a signal at

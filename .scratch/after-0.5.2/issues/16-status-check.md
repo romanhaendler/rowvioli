@@ -2,7 +2,7 @@
 
 **Blocked by:** 14
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Sonnet
 
@@ -22,3 +22,5 @@ Spec stories 54 to 60, section "The check", testing decision 13.
 - [x] The whole suite passes (`uv run pytest`); `CHANGELOG.md` has the change under its release where a user can notice it.
 
 ## Comments
+
+Resolved on branch `after-0.5.2`, from t-16 (cac1014); in 0.6.0.

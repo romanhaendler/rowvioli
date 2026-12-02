@@ -2,7 +2,7 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Opus
 
@@ -180,3 +180,5 @@ median 9.2 ms, today's 5.4 ms.
 ## Comments
 
 The tickets this prototype prepared (20 to 23) are left out of 0.6.0. Left out of 0.6.0 by the owner on 2026-12-02: as long as only a `postgres` source can give one moment and every other group promises no more than one `_loaded_at`, the risk that a user reads more into `group` than it gives is too high. What was found stays in ticket 19 (`experiments/11_groups.py`).
+
+Resolved on branch `after-0.5.2`, from t-19 (259adb1); in 0.6.0.

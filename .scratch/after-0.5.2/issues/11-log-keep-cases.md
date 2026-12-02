@@ -2,7 +2,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Opus
 
@@ -33,3 +33,5 @@ The spec's rule holds. Only its "ended" needs saying exactly, and ticket 12 buil
 Not covered: the program itself. The cases were tried on a hand-written log and the view as the SQL builds it; ticket 12 turns them into tests through the seam. No changelog entry: nothing a user can notice changed.
 
 ## Comments
+
+Resolved on branch `after-0.5.2`, from t-11 (c03b22f); in 0.6.0.
