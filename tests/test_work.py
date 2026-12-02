@@ -694,17 +694,6 @@ def test_a_run_line_says_the_time_in_tenths_under_a_minute_and_as_a_person_reads
     assert re.search(r" ok +12\.\ds  x$", short) and " ok       30m 40s  x" in long
 
 
-def test_a_run_killed_hard_before_the_worker_reads_its_end_stays_worker_lost(monkeypatch):
-    """Its lock went with its connection, so the target counts it lost before the reader thread sees its end."""
-    monkeypatch.setattr(work, "sql", lambda *_: [(1,)])  # the target: run 1's table is no longer loading
-    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    p.kill()
-    p.wait()
-    claim = {"run": 1}
-    work.end_lost(None, {p: claim})
-    assert "reason" not in claim  # record() then answers `worker lost`
-
-
 def test_two_workers_and_a_run_on_a_table_whose_shape_changes_publish_each_change_once(ready):  # ticket 14, item 4
     from test_columns import replays
     from test_columns_go_and_come import columns, log_replays

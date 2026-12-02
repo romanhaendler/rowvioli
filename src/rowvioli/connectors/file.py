@@ -40,7 +40,7 @@ CONVERSION = (duckdb.ConversionException, OSError)
 
 def remote(path):
     """Whether `path` is in object storage; another scheme would be read as a directory of that name."""
-    if "://" in path and not path.startswith("s3://"):
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", path) and not path.startswith("s3://"):
         raise Exception(f"path {path}: the file connector reads object storage from s3:// only")
     return path.startswith("s3://")
 
@@ -60,7 +60,7 @@ def opened(connection):
                             "credentials")
         if not connection.get("endpoint", "http://").startswith(("http://", "https://")):
             raise Exception("endpoint must start with http:// or https://")
-        given = {k: connection[k.lower()] for k in ("KEY_ID", "SECRET", "REGION", "ENDPOINT") if connection.get(k.lower())}
+        given = {k: connection[k.lower()] for k in ("KEY_ID", "SECRET", "REGION", "ENDPOINT") if k.lower() in connection}
         parts = ["TYPE s3"] + ([] if "KEY_ID" in given else ["PROVIDER credential_chain"]) \
             + [f"{k} ?" for k in given] + (["URL_STYLE 'path'"] if "ENDPOINT" in given else [])
         try:
@@ -94,8 +94,9 @@ def objects(db, base, table):
         if "404" not in str(e) or names != [table]:
             raise
         sizes = {}
-    if f"{base}/{names[0]}" not in sizes:  # a 404, or a name with [ that DuckDB's glob matched to nothing
-        raise Exception(f"{table}: no such file in {base}")
+    for name in names:  # a 404, or a name with [ or \ that DuckDB's glob matched to nothing
+        if f"{base}/{name}" not in sizes:
+            raise Exception(f"{name}: no such file in {base}")
     return names, {n: sizes[f"{base}/{n}"] for n in names}
 
 

@@ -123,6 +123,17 @@ def test_a_missing_file_fails_the_run_with_a_reason(files):
     assert files.target("select status from _rowvioli.status") == [("failed",)]
 
 
+def test_a_directory_with_a_colon_and_two_slashes_inside_its_path_is_read(files):
+    (files.dir / "x:").mkdir()
+    (files.dir / "files").rename(files.dir / "x:" / "files")
+    files.definition({"files.toml": f'[files]\ntype = "file"\nmax_age = "1h"\n[files.connection]\n'
+                                    f'path = "{files.dir}/x://files"\n[files.tables]\n"customers_csv.csv" = {{ sep = ";" }}\n'})
+    assert files.run("apply", "sources").returncode == 0
+    r = files.run("run", "files")
+    assert r.returncode == 0, r.stdout
+    assert files.target("select count(*) from raw_files.customers_csv") == [(3,)]
+
+
 def test_a_column_type_that_is_not_a_type_name_fails_and_reaches_no_query(files):
     code, answer = load(files, '"customers_csv.csv" = { sep = ";", '
                                'columns ={ name = "text) AS name, 1 AS x --" } }\n')

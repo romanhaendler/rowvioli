@@ -120,6 +120,13 @@ def assert_ok(code, answer):
     assert code == 0, answer
 
 
+def test_a_match_of_a_pattern_that_cannot_be_addressed_is_named(files, bucket):
+    files.store.put(bucket, "daily/a.csv", "SELECT 1 AS n")
+    files.store.put(bucket, "daily/b\\1.csv", "SELECT 2 AS n")  # listed, but not found under its own name
+    code, answer = go(files, '"*.csv" = { sep = ",", target_table = "x" }\n')
+    assert code == 1 and answer["raw_files.x"]["reason"] == f"b\\1.csv: no such file in s3://{bucket}/daily", answer
+
+
 def test_files_of_two_kinds_fail(files, bucket):
     files.store.put(bucket, "daily/a.csv", "SELECT 1 AS n")
     files.store.put(bucket, "daily/a.parquet", "SELECT 1 AS n")
@@ -158,3 +165,12 @@ def test_a_connection_without_a_key_on_a_machine_without_credentials_says_so(fil
     r = files.run("list", "files", env=env)
     assert r.returncode == 1 and r.stderr == ("the connection has no key_id and secret, and this machine offers no "
                                               "credentials to DuckDB's credential chain\n"), r.stderr
+
+
+def test_an_empty_key_pair_is_given_and_not_the_machines_credentials(files, bucket):
+    files.store.put(bucket, "daily/a.csv", "SELECT 1 AS n")
+    env = {**source(files, ""), "S3_KEY_ID": "", "S3_SECRET": "", "AWS_ACCESS_KEY_ID": KEY,
+           "AWS_SECRET_ACCESS_KEY": SECRET, "AWS_CONFIG_FILE": str(files.dir / "none"),
+           "AWS_SHARED_CREDENTIALS_FILE": str(files.dir / "none")}
+    r = files.run("list", "files", env=env)
+    assert r.returncode == 1 and r.stdout == "" and "403 Forbidden" in r.stderr, r.stderr

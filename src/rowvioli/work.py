@@ -159,7 +159,7 @@ def loop(slots, source="", table="", once=False):
         if stopping and not stopped:
             stopped = True
             say(f"stopping, {len(runs)} run{' finishes' if len(runs) == 1 else 's finish'}")
-        if stopping and not runs and not conn:  # the target was lost: nothing is left to ask it
+        if stopping and not runs and not ended and not conn:  # the target was lost: nothing is left to ask it
             return answers, crashed
         try:
             conn = conn or ask(target.connect)
