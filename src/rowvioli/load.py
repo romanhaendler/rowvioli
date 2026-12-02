@@ -587,8 +587,7 @@ def stage(conn, t):
         connection = seal.unseal(os.environ["ROWVIOLI_KEY_FILE"], t["key_id"], t["source"], t["connection"])
     except Exception as e:
         raise Exception(f"the connection of source {t['source']} cannot be decrypted on worker {t['worker']}: {e}")
-    # a directory is no secret, and a reason without it is not readable (decision 47)
-    t["values"] = connection_values(connection, ("path", "region", "endpoint") if t["type"] == "file" else ())
+    t["values"] = connection_values(connection, READABLE.get(t["type"], ()))
     options = dict(t["options"])
     options.pop("renamed", None)  # the run's, not the connector's (decision 54)
     batches = stream(connector.read(connection, t["source_table"], options), t["type"])
@@ -1204,7 +1203,7 @@ def write_log(conn, t, staged, log_columns, names, closed=None):
     columns = ", ".join(quote(c) for c, _ in sql(conn, COLUMNS, [t["log_table"]])
                         if c not in ("_run", "_op", "_loaded_at"))
     branches = []
-    for key, cut in stretched(conn, t):
+    for key, cut in keys_and_cuts(conn, t):
         # _valid_to is the next version's moment, computed before the D rows are left out; the table's columns come
         # last so that a new one can be appended by replacing the view
         branches.append(f"""
@@ -1243,7 +1242,7 @@ def write_log(conn, t, staged, log_columns, names, closed=None):
         sql(conn, statement)
 
 
-def stretched(conn, t):
+def keys_and_cuts(conn, t):
     """Decision 54: the change log's stretches of one key, as (the key's columns, the WHERE clause that cuts the
     stretch out of the change log): from its I rows at the moment it began, up to the D rows at the moment the next
     began."""
@@ -1265,7 +1264,7 @@ def prune(conn, t):
         return
     with long(f"pruning the change log {t['name']}__log under log_keep; raise max_seconds once, until a run has "
               "pruned it"):  # decision 54: named, so that a run it outlasts says why every next one fails alike
-        for key, cut in stretched(conn, t):
+        for key, cut in keys_and_cuts(conn, t):
             try:
                 sql(conn, f"""DELETE FROM ONLY {t['log_table']} WHERE ctid IN (SELECT ctid FROM (
                                   SELECT ctid, _op, _loaded_at, lead(_loaded_at) OVER (PARTITION BY {key} ORDER BY
@@ -1391,6 +1390,11 @@ def url_password(url):
     """The password of a URL; urlsplit refuses a `[` in the host part (Invalid IPv6 URL), so the user info is cut by hand."""
     userinfo = re.split(r"[/?#]", url.partition("://")[2])[0].rpartition("@")[0]
     return userinfo.partition(":")[2] or None
+
+
+# the values of a connection that stay readable in a reason: a file source's directory, region and endpoint are no
+# secret, and a reason without them is not readable (decision 47)
+READABLE = {"file": ("path", "region", "endpoint")}
 
 
 def connection_values(value, readable=()):

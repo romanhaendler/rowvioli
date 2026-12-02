@@ -184,8 +184,7 @@ def print_tables(directory, name):
     try:
         tables = connector.tables(s["connection"])
     except Exception as e:  # a driver may quote the connection in its message
-        readable = ("path", "region", "endpoint") if s["type"] == "file" else ()  # a directory is no secret (as in a run)
-        values = load.connection_values(s["connection"], readable)
+        values = load.connection_values(s["connection"], load.READABLE.get(s["type"], ()))
         if isinstance(e, KeyError) and e.args and isinstance(e.args[0], str) and e.args[0] not in s["connection"]:
             raise SystemExit(load.scrub(values, f"the connection of source {name} has no {e.args[0]}"))
         raise SystemExit(load.scrub(values, str(e) or type(e).__name__))
