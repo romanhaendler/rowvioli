@@ -1,6 +1,6 @@
 # Open points
 
-What is undecided, unverified or unbuilt at the release of 0.2.0 on 2026-11-18, after load times, visibility, target names, history, three shakedowns and the first mirror out of the box.
+What is undecided, unverified or unbuilt as of 2026-12-02, before the release of 0.6.0.
 
 ## Decisions for the owner
 
@@ -9,9 +9,6 @@ None at the moment.
 Decided after the prototype and no longer open: percent-encoding a password in a URL, stopping `work`, asking what is claimable, and one `target_schema` per source (decisions 32 to 35; the rule about names is replaced by decision 39).
 
 Decided in the second round and no longer open: new tables of the source do not arrive by themselves (decision 21), one key pair for all workers (decision 26), no second Postgres driver (decision 28), the address of the target comes from the worker's environment (decision 30), and the smaller points collected in decision 31.
-
-## Left open
-
 
 ## Not verified
 
@@ -73,9 +70,9 @@ Unchanged from the first round:
 - **An idle worker keeps one connection to the target open**, with which it asks whether something is claimable.
 - **A process per run costs about 0.18 s.** It matters only for hundreds of tiny tables per minute on one machine.
 - **A worker's restart can take up to `max_seconds`**, because it lets its runs finish (decision 33).
-- **A source can keep computing the read of a run that was ended** (after `max_seconds`, a lost target or a hard kill) until it notices the closed connection. A Postgres source notices when it next sends rows, so a query that computes long before its rows arrive runs to its end, beside the retry.
+- **While the target does not answer, a run's `max_seconds` is checked only between two questions of the worker**, each of which waits up to a minute for the silent target (decision 58): such a run is asked to end up to a minute late and killed up to a minute after its 5 seconds, and a worker that was told to stop ends that much later.
+- **A source can keep computing the read of a run that was killed** until it notices the closed connection. A Postgres or ODBC source notices when it next sends rows, so a query that computes long before its rows arrive runs to its end, beside the retry. A run the worker ends is asked first and its driver cancels the read (ask, kill, then write; docs/target.md), but it is killed without that where it cannot be interrupted: a read that goes on inside the target's ingest, once the first batch is staged (a `postgres` source that stalls after it, a later page of an API, a large file, where the cancel lands only after the current batch, often beyond the 5 seconds), a read through `arrow-odbc`, which waits inside its driver, and a run on Windows, which cannot be sent SIGINT. So are a run process killed with `kill -9` itself, the runs of a machine that fails, and those `run` and `work` end on Ctrl+C, and `run` on SIGTERM (decision 7: nothing is recorded). Tried with `experiments/10_interrupt.py`.
 - **A full disk on the target can read as `connection to the target lost`**. When the write-ahead log cannot grow, Postgres stops with a PANIC and restarts: the run has the message but can no longer store it. Elsewhere a full disk fails the run with Postgres's message, `could not extend file ...: No space left on device`.
-- **A claim finds a dead run by walking `runs` back from the newest row** to the table's own newest, under the lock all claims share: 1.3 ms when 24,000 runs came since, 11 ms at 200,000 (the whole table scanned took 8 ms). An index on the table and the run would bound it; it needs a migration of the schema, which is not built.
 - **The ADBC driver cannot run `SHOW`** and other statements that return rows but cannot be wrapped into `COPY`.
 - **The driver decides the types in the target** (decisions 28 and 49). `varchar(n)` arrives as `text`, so a change from `text` to `varchar(n)` passes unseen, and an existing `varchar(n)` target column is of another family than `text`: with a change log it goes and comes back, without one it stops. A `numeric(p,s)` beyond 38 digits arrives as `numeric` in a new mirror. An unconstrained `numeric` beyond 38 digits, `NaN` or `Infinity` fails the run, and the reason says which. A column widened to plain `numeric` reads without trailing zeros (`3.00` reads `3`). Through ODBC, psqlODBC describes an unconstrained `numeric` as `numeric(28,6)`, and the value arrives cut to six decimals.
 
@@ -83,7 +80,7 @@ Unchanged from the first round:
 
 - The web UI.
 - The command `request`, reading only rows from a timestamp on, patterns for table names, and workers that serve only some sources.
-- Migrating the schema from a version older than 3. `init` has one step, version 3 to 4 (decision 54); a target older than 3 is refused.
+- Migrating the schema from a version older than 3. `init` has one step per version from 3 on (decision 54); a target older than 3 is refused.
 
 The prototype's code is on branch `prototype-impl`.
 

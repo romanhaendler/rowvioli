@@ -55,12 +55,13 @@ tables    id, source, source_table, target_schema, target_table, key, max_age, a
 runs      run, table, worker, started_at, finished_at, status,
           rows_read, inserted, updated, deleted, reason, definition, program_version, driver_version
 status    view over tables: age, due_at and status, computed on every query
+freshness view over tables and runs: the share of the last 30 days each table was within max_age, see "Freshness"
 meta      schema_version, max_running, definition (hash of the definition last applied)
 columns   the columns of every mirror and change log: see "The columns table"
 columns__log, columns__history   its change log and history view
 ```
 
-`schema_version` is 4. `rowvioli init` brings a target of version 3 to 4 and changes nothing else; a worker of 0.4.1 or older refuses version 4, and every command of this program but `init` and `status` refuses version 3 until `init` has run.
+`schema_version` is 5. `rowvioli init` brings a target of version 3 or 4 to 5 and changes nothing else; a worker of 0.5.2 or older refuses version 5, and every command of this program but `init` and `status` refuses an older version until `init` has run. Version 5 adds two columns to `_rowvioli.tables` (`log_keep` and `pruned_at`, the moment of the table's last pruning, see [History](#history)) and an index on `_rowvioli.runs` by table and run, which bounds the claim's search for a dead run, and the view `_rowvioli.freshness`.
 
 - `sources` and the first line of `tables` are the definition. Only `apply` writes them. A table row carries the settings a table may override, with the source's filled in.
 - The second line of `tables` is what the workers experienced, plus `requested_at`.
@@ -68,11 +69,23 @@ columns__log, columns__history   its change log and history view
 - `status` is what people look at. It shows a table as `new`, `loading`, `ok` or `failed`, with the `reason` of a failure in a column of its own. A reason is one line: the driver's own message without its wrapper (`IO:`, `NOT_FOUND:`), traceback or the paths of a traceback, and an error the connector raised while its rows were read as the connector raised it, not as the driver wraps it. The values of the connection are removed after the line is cut, so that a password such as `query` cannot keep the wrapper in it; a value with a line break is removed before. When the driver gave none, it says so and names the step. A table whose run died shows as `failed` with the reason `worker lost`: the view finds that nobody holds the table lock any more and no reason was written. The run that next claims the table sets the dead run's row in `runs` to `failed`, reason `worker lost`, with a `finished_at`.
 - Progress is computed there too, for example `loading, 485,000 of about 1,000,000 rows`: while a table is loading, `rows_written` shows its rows so far and `rows_last_run` the rows read by its last successful run. The holder of the table lock is in `pg_locks`, its rows so far are in Postgres' own `pg_stat_progress_copy`. A worker writes nothing for it. `rows_written` is empty for a role that is neither the workers' role nor a member of `pg_read_all_stats`.
 
+### Freshness
+
+`_rowvioli.freshness` measures the promise. It has one row per enabled table, with the names of `status` and `max_age`, and:
+
+- `since`: where the measure starts, 30 days ago, or the table's first publish if that is later, so that a new table does not start at zero;
+- `kept`: the share of the time since then in which the mirror was within its `max_age`, in percent;
+- `worst_age`: the oldest the mirror was in that time.
+
+A publish is a run in `runs` that ended `ok`, at its `finished_at`. From one `max_age` after a publish until the next one the mirror is late. A table never published has none of the three. Nothing is stored: the view reads `runs` on every query, through its index by table and run, with the `max_age` of today ([what it leaves out](operation.md#the-target)).
+
+The measure is strict. A table is due at its `max_age` and published after the wait for a worker and the run, so every cycle is late by that much and a table that is loaded only when due does not stay at 100 % (within the first `max_age` after its first publish it still reads so): one of `5m` whose run takes 30 s reads about 91 %. Like `status`, it is a plain view with its owner's rights: `USAGE` on `_rowvioli` and `SELECT` on the view are all a reader needs.
+
 ## History
 
 Today's state is read from the mirror. What changed when is in the change log, and every row of it says when: `_loaded_at` is the moment its run published, the same `now()` that goes into `loaded_at`. A run that finds nothing writes no log row, so the newest `_loaded_at` of a log is the last change, not the last load; the last load is the `age` in `rowvioli status`. Next to the log stands the view `<target table>__history`, which reads nothing but the log and gives every version of a row with the time it was valid.
 
-**A change log that exists is complete.** Replaying it from its last change of key (its first row, where the key never changed) gives the mirror, always, also after columns went or came, or a person dropped one from the mirror. A log that is created begins with every row of the mirror as `I` (for a table on its first run that is the diff; for a mirror that was there before, for example after `log = false` was taken away, it replaces the diff, while the run still reports its diff counts). A run that would leave the log behind its mirror fails instead ([Checks before publishing](loading.md#checks-before-publishing)). So the history is either complete from its first moment or there is none. The replay takes, for each key value, its latest row and leaves it out where that is a `D`; within one run a key value has one row, except at a change of key, where a `D` of the old key and an `I` of the new one can meet on one key value at the same `_loaded_at` (`(id)` to `(n, id)`), and the `D` comes first. From the last change of key, whose moment is the `from` of the last entry in the comment on `_op` (none where the key never changed: then from the first row):
+**A change log that exists is complete.** Replaying it from its last change of key (its first row, where the key never changed) gives the mirror, always, also after columns went or came, or a person dropped one from the mirror. A log that is created begins with every row of the mirror as `I` (for a table on its first run that is the diff; for a mirror that was there before, for example after `log = false` was taken away, it replaces the diff, while the run still reports its diff counts). A run that would leave the log behind its mirror fails instead ([Checks before publishing](loading.md#checks-before-publishing)). So the history is either complete from its first moment, or from `log_keep` ago (below), or there is none. The replay takes, for each key value, its latest row and leaves it out where that is a `D`; within one run a key value has one row, except at a change of key, where a `D` of the old key and an `I` of the new one can meet on one key value at the same `_loaded_at` (`(id)` to `(n, id)`), and the `D` comes first. From the last change of key, whose moment is the `from` of the last entry in the comment on `_op` (none where the key never changed: then from the first row):
 
 ```sql
 SELECT * FROM (
@@ -81,6 +94,8 @@ SELECT * FROM (
    ORDER BY customer_no, _loaded_at DESC, _op = 'D') r
  WHERE _op <> 'D';
 ```
+
+**A change log may forget.** With `log_keep = "365d"` on a source or a table ([Defining a source](definition.md)) a run removes from the change log, at most once a day and in its publishing transaction, every row whose version ended more than `log_keep` ago and every `D` row older than that, within each stretch of one key (decision 57). A pruned change log still answers the table at every moment within `log_keep` exactly as before, every version that is current or ended within it however old its beginning ("since when is this value so"), and the mirror by the replay above. It no longer answers a moment before `log_keep`: versions that ended before it are gone, so the table at such a moment lacks rows. What was pruned does not come back, also when `log_keep` is made longer. The disk stops growing, but Postgres gives the space back only by `VACUUM FULL` of the change log, which locks it; otherwise the space is used again. A pruning reads the whole change log within the run's `max_seconds`; the first one of a long change log can outlast it, and then every run fails with `ended after max_seconds = ... while pruning the change log ...` until `max_seconds` is raised once. The worker's role needs `DELETE` on the change log, which it has where it created it. `_rowvioli.runs` and `_rowvioli.columns__log` are not pruned. Without `log_keep` nothing is removed.
 
 Example: customer 7 moves and customer 9 is deleted between two runs. The time is the time of the run, which is the time consumers first saw the change. It is never a time of the source. Two changes of a row between two runs are one version, the last. A row that is deleted and inserted again between two runs is one `U`, or no change when it comes back as it was.
 
@@ -209,6 +224,14 @@ The notification is not sent for a first fill where every column is `found`: a t
 LISTEN rowvioli_schema;
 ```
 
+**The publication.** Every run that publishes notifies the channel `rowvioli_published` in the publishing transaction, so a listener hears it at the COMMIT, never for a run that failed or was rolled back, and a run that changed no row notifies too, with zeros. The payload is `{"schema" : "raw_erp", "table" : "customers", "run" : 812, "inserted" : 3, "updated" : 0, "deleted" : 1}`, the counts of the row of the run in `_rowvioli.runs`. A listener needs a connection that stays with its session, a direct one or one through a pooler in session mode: behind a pooler in transaction mode it hears nothing and cannot tell that from a quiet source. The notification is a signal and no queue: one sent while nobody listens is gone, and after a reconnect the listener reads the runs of `_rowvioli.runs` with `status = 'ok'` and a `finished_at` later than the last one it saw (`run` in the payload is the `run` column there).
+
+```sql
+LISTEN rowvioli_published;
+```
+
+Every role of the database can listen on a channel, on this one and on `rowvioli_schema`, and so sees the names of tables and their counts.
+
 ## Comparing in the target
 
 Staging table and mirror sit next to each other in the target. One query finds the differences and writes them into a small TEMP table. Publishing then touches only these rows.
@@ -285,7 +308,7 @@ COMMIT;  -- releases only the counting lock from step 1, the table lock stays
 - **Step 1 prevents overtaking.** Without it, two workers could read "three of four" at the same time and both take a table.
 - **The count cannot drift.** If a worker dies, its lock disappears from `pg_locks` and no longer counts. Nobody has to book anything back.
 - **The same view detects dead runs.** A run recorded as `running` whose table lock is missing is dead. Nobody has to act on that: the table becomes due again when its pause is over, and the run that claims it then closes the dead run's row in `runs` as `failed` with the reason `worker lost`.
-- **Order when finishing.** A run first records its result and then releases the lock. The other way round, a finished run would briefly look like a dead one. The one exception is a run ended after `max_seconds`: the worker kills it first and writes the reason afterwards, so it briefly shows as `worker lost`. A claim in that moment closes its row as `worker lost`; the worker's reason then replaces it in `runs`.
+- **Order when finishing.** A run first records its result and then releases the lock. The other way round, a finished run would briefly look like a dead one. The one exception is a run the worker ends, after `max_seconds` or with its target connection lost: ask, kill, then write. The worker asks the run with SIGINT, which its driver turns into a cancel of the statement it waits for, in the source or the target, and the run ends; one that has not ended after 5 seconds is killed. Only then does the worker write its reason, which replaces the one the run wrote when asked (a cancel) on the run and on its table, but not an `ok` of a run that published meanwhile, and on the table only while no later run claimed it. For every run it did not hear finish (one it ended, one that lost its target connection, one that died) the worker's line and the answer of `run` come from the run's row, after that: the publishing transaction writes the `ok`, so a publish that committed while its answer was lost, or as the kill came, reads `ok` with the row's counts. Meanwhile the run may briefly show as `worker lost`; a claim in that moment closes its row as `worker lost`, which the worker's reason then replaces in `runs`. A run whose worker died asks itself the same way, records `worker lost` and ends after 5 seconds. On Windows a run cannot be sent SIGINT: the worker kills it at once, and a run whose worker died ends at once.
 - **Number 0 is reserved.** It marks the counting lock. Sources get numbers from 1.
 
 The prototype claimed this way with 6 workers of 4 slots, two sources with `parallel` 2 and 3, and `max_running = 4`. A probe every 20 ms never saw more than the limits, and both were reached. With the counting lock removed, the same test broke the total limit in 1 of 4 runs. Details in [docs/measurements.md](measurements.md#9-the-prototype).

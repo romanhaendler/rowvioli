@@ -123,6 +123,17 @@ def test_a_missing_file_fails_the_run_with_a_reason(files):
     assert files.target("select status from _rowvioli.status") == [("failed",)]
 
 
+def test_a_directory_with_a_colon_and_two_slashes_inside_its_path_is_read(files):
+    (files.dir / "x:").mkdir()
+    (files.dir / "files").rename(files.dir / "x:" / "files")
+    files.definition({"files.toml": f'[files]\ntype = "file"\nmax_age = "1h"\n[files.connection]\n'
+                                    f'path = "{files.dir}/x://files"\n[files.tables]\n"customers_csv.csv" = {{ sep = ";" }}\n'})
+    assert files.run("apply", "sources").returncode == 0
+    r = files.run("run", "files")
+    assert r.returncode == 0, r.stdout
+    assert files.target("select count(*) from raw_files.customers_csv") == [(3,)]
+
+
 def test_a_column_type_that_is_not_a_type_name_fails_and_reaches_no_query(files):
     code, answer = load(files, '"customers_csv.csv" = { sep = ";", '
                                'columns ={ name = "text) AS name, 1 AS x --" } }\n')
@@ -347,6 +358,25 @@ def test_without_a_change_log_a_column_missing_from_the_files_stops_and_says_how
     assert files.target("select * from raw_files.orders order by 1") == [("1",), ("2",)]
 
 
+def test_a_name_from_a_csv_header_with_a_format_character_is_shown_with_a_question_mark(files):  # story 22
+    (files.dir / "files" / "odd.csv").write_text("id;a‮b\n1;x\n")
+    assert load(files, '"odd.csv" = { sep = ";" }\n')[0] == 0
+    (files.dir / "files" / "odd.csv").write_text("id\n1\n")
+    r = files.run("run", "files")
+    assert r.returncode == 1
+    assert "‮" not in r.stderr and "column a?b is missing in the source" in r.stderr, r.stderr
+    status = files.run("status").stdout
+    assert "‮" not in status and "column a?b is missing in the source" in status, status
+    # a stored reason is read in psql or a dashboard: ? there too, and the way out names the column as an escape that
+    # works when pasted; the mirror's column keeps the name
+    [(reason,)] = files.target("select reason from _rowvioli.runs where status = 'failed'")
+    assert "column a?b is missing" in reason and "‮" not in reason and "column a?b is missing" in r.stdout, reason
+    assert files.target("select column_name from information_schema.columns where table_name = 'odd' "
+                        "order by ordinal_position") == [("id",), ("a‮b",)]
+    files.target(reason[reason.index("ALTER TABLE"):])
+    assert files.target("select column_name from information_schema.columns where table_name = 'odd'") == [("id",)]
+
+
 def test_a_column_a_person_added_to_the_mirror_of_a_file_is_not_emptied_and_stops_the_run(files):  # story 8, G1
     orders(files, 1, 2)
     code, answer = load(files, '"orders_*.csv" = { key = ["order_no"], sep = ";", target_table = "orders" }\n')
@@ -360,7 +390,8 @@ def test_a_column_a_person_added_to_the_mirror_of_a_file_is_not_emptied_and_stop
     assert files.target("select distinct memo from raw_files.orders") == [("mine",)]
 
 
-def test_a_pattern_without_target_table_fails_apply(files):
+@pytest.mark.parametrize("pattern", ["orders_*.csv", "orders_?.csv"])
+def test_a_pattern_without_target_table_fails_apply(files, pattern):
     files.definition({"files.toml": f"""
 [files]
 type = "file"
@@ -368,11 +399,11 @@ max_age = "1h"
 [files.connection]
 path = "{files.dir / 'files'}"
 [files.tables]
-"orders_*.csv" = {{}}
+"{pattern}" = {{}}
 """})
     r = files.run("apply", "sources")
     assert r.returncode == 1
-    assert "orders_*.csv: a pattern needs target_table" in r.stderr
+    assert f"{pattern}: a pattern needs target_table" in r.stderr
 
 
 # DuckDB read the first as one column `id,name`, and the second as the last line alone, its header dropped
@@ -507,7 +538,8 @@ path = "https://anna:hunter2pw@host/dir"
 """})
     assert files.run("apply", "sources").returncode == 0
     r = files.run("run")
-    assert "no such file in https://anna:***@host/dir" in r.stdout and "hunter2pw" not in r.stdout
+    assert "path https://anna:***@host/dir: the file connector reads object storage from s3:// only" in r.stdout
+    assert "hunter2pw" not in r.stdout
 
 
 def test_a_nul_byte_in_a_text_value_is_removed_and_a_second_run_changes_nothing(files):

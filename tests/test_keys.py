@@ -587,3 +587,39 @@ def test_a_foreign_key_and_a_view_on_the_key_are_named_with_a_view_on_a_gone_col
     again(erp)
     assert primary_key(erp) == ["customer_no", "name"] and columns(erp) == ["customer_no", "name"]
     log_replays(erp)
+
+
+@pytest.mark.parametrize("change, left", [
+    # J2: the change younger than log_keep; 2 and 3 of 800 days ago ended only at it and stay, as do the D rows of it
+    (100, [("D", 1, None, "Köln"), ("D", 2, None, "Essen"), ("D", 3, None, None), ("I", 1, "c1", "Köln"),
+           ("I", 2, "c2", "Essen"), ("I", 2, None, "Essen"), ("I", 3, "c3", None), ("I", 3, None, None),
+           ("U", 1, None, "Köln")]),
+    # J1: the change older than log_keep: the first stretch goes whole, the I rows of the change are current
+    (500, [("I", 1, "c1", "Köln"), ("I", 2, "c2", "Essen"), ("I", 3, "c3", None)]),
+])
+def test_J1_J2_log_keep_after_a_change_of_key_prunes_each_stretch_by_its_own_key(erp, change, left):  # spec test 9
+    ok(erp)
+    erp.source("update customers set city = 'Köln' where customer_no = 1")
+    again(erp)
+    # code comes with the key, so the old rows have none: under it alone they would fall into one partition (J10)
+    erp.source("alter table customers add column code text; update customers set code = 'c' || customer_no; "
+               "alter table customers drop constraint customers_pkey, add primary key (code)")
+    apply(erp, definition(erp, '"public.customers" = { key = ["code"] }\n'))
+    again(erp)
+    first, second, third = (r for (r,) in erp.target("select run from _rowvioli.runs order by run"))
+    erp.target("update raw_erp.customers__log set _loaded_at = now() - make_interval(days => case _run "
+               "when %s then 800 when %s then 600 else %s end)", [first, second, change])
+    keys = comment(erp)
+    [(keys[1]["from"],)] = erp.target("select max(_loaded_at)::text from raw_erp.customers__log")
+    keys[1]["from"] = datetime.fromisoformat(keys[1]["from"]).isoformat()
+    erp.target(f"comment on column raw_erp.customers__log._op is '{json.dumps(keys)}'")
+    erp.target("drop view raw_erp.customers__history")  # the next run creates it again, cut at the moved moment
+    again(erp)
+    moments = [m for (m,) in erp.target("select now() - make_interval(days => d) from unnest(array[364, 300, 99, 0]) d")]
+    within = [at(erp, m) for m in moments]
+    apply(erp, definition(erp, '"public.customers" = { key = ["code"], log_keep = "365d" }\n'))
+    again(erp)
+    assert rows(erp.target, "select _op, customer_no, code, city from raw_erp.customers__log") == sorted(left, key=repr)
+    assert [at(erp, m) for m in moments] == within
+    assert [k["key"] for k in comment(erp)] == [["customer_no"], ["code"]]  # left alone, also for an empty stretch
+    log_replays(erp)

@@ -1,4 +1,5 @@
-"""The file connector: expects `path`, a directory; a table is a file name in it, or a pattern with `*` or `?`
+"""The file connector: expects `path`, a directory or an `s3://bucket/prefix` address (with `key_id`, `secret`, `region`
+and `endpoint`; without a key DuckDB's credential chain); a table is a file name in it, or a pattern with `*` or `?`
 (`orders_*.csv`) that reads every matching file as one table; they must be of one kind, and a column one of them
 lacks is empty in its rows.
 Every file must lie inside `path`, also through a symbolic link. Reads CSV, Excel, Parquet and JSON through DuckDB by
@@ -9,9 +10,11 @@ arrive as text and JSON as jsonb, a column per key, except the columns the optio
 DuckDB's reader, such as `sep`, `skip` or `sheet`; a name that belongs to rowvioli, such as `parallel`, reaches no
 connector. A CSV skips no line before its header unless `skip` says so, and one that splits into a single column
 fails unless `sep` is given: that is how DuckDB reads lines with different numbers of fields. An empty file fails."""
+import fnmatch
 import functools
 import glob
 import itertools
+import posixpath
 import re
 from pathlib import Path
 
@@ -35,27 +38,105 @@ FILES_PER_READ = 50
 CONVERSION = (duckdb.ConversionException, OSError)
 
 
-def read(connection, table, options):
-    base = Path(connection["path"])
-    # a pattern is expanded here, not by DuckDB, so that every file it matches is checked like a single one
-    names = sorted(glob.glob(table, root_dir=base)) if "*" in table or "?" in table else [table]
+def remote(path):
+    """Whether `path` is in object storage; another scheme would be read as a directory of that name."""
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", path) and not path.startswith("s3://"):
+        raise Exception(f"path {path}: the file connector reads object storage from s3:// only")
+    return path.startswith("s3://")
+
+
+def opened(connection):
+    """A DuckDB connection; for an `s3://` path with a secret that lives in it only, from the connection's `key_id`,
+    `secret`, `region` and `endpoint` (decision 56), else from DuckDB's credential chain. A connection it would
+    misread, which could end in the machine's credentials, fails."""
+    db = duckdb.connect()
+    if remote(connection["path"]):
+        for k in connection.keys() - {"path", "key_id", "secret", "region", "endpoint"}:
+            raise Exception(f"the connection value {k} is not one of the file connector's for s3://; it knows path, "
+                            "key_id, secret, region and endpoint")
+        if ("key_id" in connection) != ("secret" in connection):
+            has, lacks = ("key_id", "secret") if "key_id" in connection else ("secret", "key_id")
+            raise Exception(f"the connection has {has} without {lacks}; give both, or neither for the machine's "
+                            "credentials")
+        if not connection.get("endpoint", "http://").startswith(("http://", "https://")):
+            raise Exception("endpoint must start with http:// or https://")
+        given = {k: connection[k.lower()] for k in ("KEY_ID", "SECRET", "REGION", "ENDPOINT") if k.lower() in connection}
+        parts = ["TYPE s3"] + ([] if "KEY_ID" in given else ["PROVIDER credential_chain"]) \
+            + [f"{k} ?" for k in given] + (["URL_STYLE 'path'"] if "ENDPOINT" in given else [])
+        try:
+            db.execute(f"CREATE SECRET ({', '.join(parts)})", list(given.values()))
+        except duckdb.Error as e:  # the chain's own words name a file of ~/.aws, not what is missing
+            if "KEY_ID" in given or "Secret Validation Failure" not in str(e):
+                raise
+            raise Exception("the connection has no key_id and secret, and this machine offers no credentials to "
+                            "DuckDB's credential chain") from None
+    return db
+
+
+def objects(db, base, table):
+    """The names under the s3 address `base` that `table` (a name or a pattern) means, sorted, and their sizes. DuckDB's
+    glob has no `?` and returns a name without a wildcard unchecked, so a pattern is listed with `*` and cut here."""
+    # a key is a string: nothing resolves a `..`; a store may read a backslash as a slash
+    if "\\" in table or any(part in ("", ".", "..") for part in table.split("/")):
+        raise Exception(f"{table}: a table must be a file inside {base}")
+    if "*" in table or "?" in table:
+        found = [f[len(base) + 1:] for (f,) in db.sql("SELECT file FROM glob(?)", params=[
+            glob.escape(base) + "/" + table.replace("?", "*")]).fetchall() if f.startswith(base + "/")]
+        names = sorted(n for n in found if fnmatch.fnmatchcase(n, table))
+    else:
+        names = [table]
     if not names:
-        raise Exception(f"{table}: no file in {connection['path']} matches")
-    files = [(base / name).resolve() for name in names]
-    for name, file in zip(names, files):
-        if not file.is_relative_to(base.resolve()):
-            raise Exception(f"{table}: a table must be a file inside {connection['path']}"
-                            + (f"; {name} is not" if name != table else ""))
-        if file.suffix.lower() not in READERS:
-            raise Exception(f"{name}: the file connector reads {', '.join(READERS)} files")
-        if not file.is_file():
-            raise Exception(f"{name}: no such file in {connection['path']}")
-        if not file.stat().st_size:  # else DuckDB reads it as a CSV of one column
-            raise Exception(f"{name}: the file is empty")
-    if len({READERS[f.suffix.lower()] for f in files}) > 1:
-        raise Exception(f"{table}: matches {' and '.join(sorted({f.suffix.lower() for f in files}))} files; "
+        raise Exception(f"{table}: no file in {base} matches")
+    try:  # the size of an object without reading it
+        sizes = dict(db.sql("SELECT filename, size FROM read_blob(?)",
+                            params=[[glob.escape(f"{base}/{n}") for n in names]]).fetchall())
+    except duckdb.IOException as e:
+        if "404" not in str(e) or names != [table]:
+            raise
+        sizes = {}
+    for name in names:  # a 404, or a name with [ or \ that DuckDB's glob matched to nothing
+        if f"{base}/{name}" not in sizes:
+            raise Exception(f"{name}: no such file in {base}")
+    return names, {n: sizes[f"{base}/{n}"] for n in names}
+
+
+def read(connection, table, options):
+    db = opened(connection)
+    base = connection["path"]
+    if remote(base):
+        base = base.rstrip("/")
+        names, sizes = objects(db, base, table)
+        for name in names:
+            if posixpath.splitext(name)[1].lower() not in READERS:
+                raise Exception(f"{name}: the file connector reads {', '.join(READERS)} files")
+            if not sizes[name]:  # else DuckDB reads it as a CSV of one column
+                raise Exception(f"{name}: the file is empty")
+        paths = [glob.escape(f"{base}/{n}") for n in names]
+        suffixes = [posixpath.splitext(n)[1].lower() for n in names]
+    else:
+        base = Path(base)
+        # a pattern is expanded here, not by DuckDB, so that every file it matches is checked like a single one
+        names = sorted(glob.glob(table, root_dir=base)) if "*" in table or "?" in table else [table]
+        if not names:
+            raise Exception(f"{table}: no file in {connection['path']} matches")
+        files = [(base / name).resolve() for name in names]
+        for name, file in zip(names, files):
+            if not file.is_relative_to(base.resolve()):
+                raise Exception(f"{table}: a table must be a file inside {connection['path']}"
+                                + (f"; {name} is not" if name != table else ""))
+            if file.suffix.lower() not in READERS:
+                raise Exception(f"{name}: the file connector reads {', '.join(READERS)} files")
+            if not file.is_file():
+                raise Exception(f"{name}: no such file in {connection['path']}")
+            if not file.stat().st_size:  # else DuckDB reads it as a CSV of one column
+                raise Exception(f"{name}: the file is empty")
+        # escaped, since DuckDB would expand *, ? and [ in a name once more and read a file nobody checked
+        paths = [glob.escape(str(f)) for f in files]
+        suffixes = [f.suffix.lower() for f in files]
+    if len({READERS[x] for x in suffixes}) > 1:
+        raise Exception(f"{table}: matches {' and '.join(sorted(set(suffixes)))} files; "
                         "a table reads files of one kind")
-    reader = READERS[files[0].suffix.lower()]
+    reader = READERS[suffixes[0]]
     options = dict(options)
     columns = options.pop("columns", {})
     if reader in ("read_csv", "read_xlsx"):
@@ -88,7 +169,6 @@ def read(connection, table, options):
                     f"to_milliseconds(round({days} * 86400e3)::BIGINT), '%Y-%m-%d %H:%M:%S.%f') ELSE {quote(c)} END")
         return quote(c)
     casts = ", ".join(f'CAST({text(c, t)} AS {t}) AS {quote(c)}' for c, t in columns.items())
-    db = duckdb.connect()
 
     def relation(path, **extra):
         named = {**options, **extra}
@@ -105,8 +185,6 @@ def read(connection, table, options):
         """DuckDB's message for a CSV that is not UTF-8 names a line, and its next line quotes it: the way out instead."""
         return Exception(f'{table}: the file is not UTF-8; give its encoding to the table, such as encoding = "latin-1"') \
             if "is not utf-8 encoded" in str(e) else e
-    # escaped, since DuckDB would expand *, ? and [ in a name once more and read a file nobody checked
-    paths = [glob.escape(str(f)) for f in files]
     # each file's columns; its relation goes at once, since it holds the file open
     shapes = {path: dict(zip(part.columns, map(str, part.types))) for path, part in zip(paths, map(relation, paths))}
     first = {}  # the columns of all files, in the order they first appear; a file without one has it empty
@@ -189,5 +267,10 @@ def read(connection, table, options):
 
 
 def tables(connection):
-    """The readable files of the directory, without keys."""
+    """The readable files of the directory or the prefix, without keys."""
+    if remote(connection["path"]):
+        base = connection["path"].rstrip("/")
+        found = [f[len(base) + 1:] for (f,) in opened(connection).sql("SELECT file FROM glob(?)", params=[
+            glob.escape(base) + "/*"]).fetchall() if f.startswith(base + "/")]
+        return {n: None for n in sorted(found) if posixpath.splitext(n)[1].lower() in READERS}
     return {p.name: None for p in sorted(Path(connection["path"]).iterdir()) if p.suffix.lower() in READERS}

@@ -214,7 +214,7 @@ def test_source_files_in_subfolders_belong_to_the_definition_and_errors_name_the
 @pytest.mark.parametrize("digit", ["٣", "３"])  # Arabic-Indic, full-width
 def test_a_digit_that_is_not_ascii_fails_max_age_and_at_with_the_usual_message(rv, digit):
     r = check(rv, {"erp.toml": ERP.replace('max_age = "1h"', f'max_age = "1{digit}h"')})
-    assert r.returncode != 0 and "is not a whole number with s, m, h or d" in r.stderr, r.stderr
+    assert r.returncode != 0 and "digits 0 to 9" in r.stderr, r.stderr
     r = check(rv, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', f'"dbo.Notes"     = {{ at = ["1{digit}:30"] }}')})
     assert r.returncode != 0 and "is not a time HH:MM" in r.stderr, r.stderr
 
@@ -223,3 +223,51 @@ def test_a_message_a_command_stops_with_has_no_control_character_from_a_file_nam
     r = check(rv, {"a\x1b[2Jb.toml": "[t2]\ntype = \"file\"\n[t2.connection]\n[t2.tables]\n"})
     assert r.returncode == 1 and "\033" not in r.stderr, repr(r.stderr)
     assert "a?[2Jb.toml" in r.stderr, repr(r.stderr)
+
+
+@pytest.mark.parametrize("old, new, said", [
+    ("parallel = 4", 'parallel = 4\n"s\\u0007ep" = 1', "option s\\x07ep holds a control character"),
+    ('"dbo.Notes"     = {}', '"dbo.Notes"     = { "s\\u001bep" = 1 }', "option s\\x1bep holds a control character"),
+    ("[erp", '["er\\u202ep"', "source name er\\u202ep holds a format character"),
+    ('"dbo.Notes"     = {}', '"dbo.Notes"     = { target_table = "n\\u200bt" }', "target_table n\\u200bt holds a format"),
+    ("parallel = 4", 'parallel = 4\ntarget_schema = "a\\ufeffb"', "target_schema a\\ufeffb holds a format"),
+    ('type = "postgres"', 'type = "post\\tgres"', "type post\\x09gres holds a control character"),
+])
+def test_a_control_or_format_character_in_a_name_is_refused_with_its_escape(rv, old, new, said):
+    r = check(rv, {"erp.toml": ERP.replace(old, new)})
+    assert r.returncode != 0 and said in r.stderr, r.stderr
+
+
+def test_a_tab_as_an_option_value_passes(rv):
+    r = check(rv, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', '"dbo.Notes"     = { sep = "\\t" }')})
+    assert r.returncode == 0, r.stderr
+
+
+def test_a_format_character_in_a_source_table_passes(rv):  # the source's own name; the target table's is checked
+    r = check(rv, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', '"dbo.No\\u200btes" = { target_table = "notes" }')})
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("old, new, said", [
+    ('"dbo.Notes"     = {}', '"dbo.Notes"     = { log_keep = "365d" }',
+     "dbo.Notes: log_keep has no effect: the table keeps no change log, since it has no key"),
+    ('"dbo.Customers" = { key = ["customer_no"] }', '"dbo.Customers" = { key = ["customer_no"], log = false, '
+     'log_keep = "365d" }', "dbo.Customers: log_keep has no effect: the table keeps no change log, since log = false"),
+    ("parallel = 4", 'parallel = 4\nlog_keep = "365d"', "dbo.Notes: log_keep has no effect"),  # the source's too
+    ("parallel = 4", 'parallel = 4\nlog = false\nlog_keep = "365d"',
+     "dbo.Customers: log_keep has no effect: the table keeps no change log, since log = false"),  # the source's log
+    ('"dbo.Customers" = { key = ["customer_no"] }', '"dbo.Customers" = { key = ["customer_no"], log_keep = "1y" }',
+     "log_keep '1y' is not a whole number"),
+    ('"dbo.Customers" = { key = ["customer_no"] }', '"dbo.Customers" = { key = ["customer_no"], log_keep = "0d" }',
+     "log_keep '0d' is not a whole number above 0"),
+    ('max_age = "1h"', 'max_age = "0s"', "max_age '0s' is not a whole number above 0"),
+])
+def test_log_keep_where_no_change_log_is_kept_or_not_a_duration_fails_apply(rv, old, new, said):  # spec test 10
+    r = check(rv, {"erp.toml": ERP.replace(old, new)})
+    assert r.returncode != 0 and said in r.stderr, r.stderr
+
+
+def test_log_keep_on_a_source_whose_tables_keep_change_logs_passes(rv):
+    r = check(rv, {"erp.toml": ERP.replace("parallel = 4", 'parallel = 4\nlog_keep = "365d"').replace(
+        '"dbo.Notes"     = {}', '"dbo.Notes"     = { key = ["id"] }')})
+    assert r.returncode == 0, r.stderr

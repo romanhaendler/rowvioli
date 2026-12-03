@@ -4,6 +4,7 @@ import errno
 import importlib.metadata
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -35,8 +36,18 @@ def main():
     sp = sub.add_parser("status", help="print the state of the enabled tables")
     sp.add_argument("source", nargs="?")
     sp.add_argument("table", nargs="?")
+    sp.add_argument("--check", action="store_true", help="print only the tables that break the promise; exit 1 if any")
+    sp.add_argument("--grace", help="with --check: how long a table may be due without loading, a whole number with "
+                                    "s, m, h or d (default 5m)")
     sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4)
     a = p.parse_args()
+    if a.command == "status" and a.grace is not None:
+        if not a.check:
+            sp.error("--grace needs --check")
+        if not re.fullmatch(r"(0|[1-9][0-9]*)[smhd]", a.grace):
+            sp.error(f"--grace {a.grace!r} is not a whole number of the digits 0 to 9 with s, m, h or d")
+        if len(a.grace) > 7:  # 999999d is 2,700 years; far more and now() minus it is before any timestamp
+            sp.error(f"--grace {a.grace!r} is too long: at most 6 digits")
     if getattr(a, "slots", 1) < 1:  # with no slot `run` would wait forever for what is due
         p.error("--slots must be at least 1")
     try:
@@ -79,13 +90,17 @@ def command(a):
             raise SystemExit(f"the key file {key}: {e.strerror}" + (
                 "; copy worker.key from where `rowvioli key new` was run (only for a new target does "
                 "`rowvioli key new` create it)" if e.errno == errno.ENOENT else ""))
+        try:
+            seal.private_keys(key)
+        except ValueError as e:
+            raise SystemExit(str(e))
         os.environ["ROWVIOLI_KEY_FILE"] = key
     if a.command == "init":
         target.connect(init=True)
         print("the schema _rowvioli is ready in the target")
     elif a.command == "key":
         seal.new_key()
-        print("created worker.key (keep it secret) and worker.pub")
+        print("created worker.key (keep it secret, it is not to be committed: add `worker.key` to .gitignore) and worker.pub")
     elif a.command == "apply" and a.directory == "sources" and not Path("sources").is_dir():
         raise SystemExit(f"{Path('sources').resolve()} does not exist; `rowvioli apply <directory>` takes another")
     elif a.command == "apply" and a.check:
@@ -96,43 +111,57 @@ def command(a):
     elif a.command == "list":
         print_tables(None if from_target else a.definition or "sources", a.source)
     elif a.command == "status":
-        print_status(a.source or "", a.table or "")
+        sys.exit(print_status(a.source or "", a.table or "", (a.grace or "5m") if a.check else None))
     elif a.command in ("run", "work"):
         if a.command == "work":
             work.loop(a.slots)
             return
         started = time.monotonic()
         answers, crashed = work.run(a.source or "", a.table or "", a.slots)
-        if not answers and not a.source:
-            work.say_waiting()
         print(json.dumps({"seconds": round(time.monotonic() - started, 1), "tables": answers}))
         sys.exit(1 if crashed or any(answer["status"] != "ok" for answer in answers.values()) else 0)
 
 
-STATUS = f"""SELECT source, source_table, target_table, extract(epoch FROM max_age)::bigint,
+STATUS = f"""SELECT id, source, source_table, target_table, extract(epoch FROM max_age)::bigint,
        extract(epoch FROM age)::bigint,
        CASE WHEN due_at <= now() THEN NULL ELSE ceil(extract(epoch FROM due_at - now()))::bigint END,
        status, reason, rows_written, rows_last_run
   FROM _rowvioli.status
  WHERE {work.SCOPE}
+   AND ($3::text = '' OR status = 'failed' OR (status <> 'loading' AND due_at < now() - $3::interval))
  ORDER BY source, source_table"""
 
 
-def print_status(source, table):
-    """The status view as an aligned table. It formats; status, due time and progress are the view's."""
+def print_status(source, table, grace=None):
+    """The status view as an aligned table. It formats; status, due time and progress are the view's. With a grace
+    time (--check) only the tables that are failed or due for longer than it are printed; the exit code is 1 if any."""
     conn = target.connect(versioned=False)
-    lines = [["source", "table", "target", "max_age", "age", "due", "status", "reason"]]
-    for src, name, target_name, max_age, age, wait, status, reason, written, last in target.sql(
-            conn, STATUS, [source, table]):
+    lines = [["source", "table", "target", "max_age", "age", "due", "kept", "status", "reason"]]
+    try:
+        # cut, not rounded: a table late for a minute in 30 days must not read 100.0
+        kept = dict(target.sql(conn, "SELECT id, trunc(kept, 1) FROM _rowvioli.freshness"))
+    except adbc.Error as e:  # a role that may read only the status view: no `kept`, no error
+        if e.sqlstate not in ("42501", "42P01"):  # insufficient_privilege; undefined_table: a target of version 4
+            raise
+        kept = {}
+    for id, src, name, target_name, max_age, age, wait, status, reason, written, last in target.sql(
+            conn, STATUS, [source, table, grace and grace[:-1] + " " + definition.UNITS[grace[-1]] or ""]):
         if status == "loading":  # progress in place of a reason, none yet: no reason
             reason = "" if written is None else f"{written:,} of about {last:,} rows" if last else f"{written:,} rows"
         # every cell: a name applied by an older version may hold a control character too
         lines.append([work.plain(c) for c in (src, name, target_name, definition.duration(max_age),
                       "" if age is None else definition.duration(age),
-                      "now" if wait is None else "in " + definition.duration(wait), status, reason or "")])
-    widths = [max(len(line[i]) for line in lines) for i in range(7)]
+                      "now" if wait is None else "in " + definition.duration(wait),
+                      "" if kept.get(id) is None else f"{kept[id]} %", status, reason or "")])
+    widths = [max(len(line[i]) for line in lines) for i in range(8)]
+    if grace and len(lines) == 1:
+        # a probe with a mistyped name would say "all well" for ever
+        if source and not target.sql(conn, f"SELECT 1 FROM _rowvioli.status WHERE {work.SCOPE}", [source, table]):
+            raise SystemExit(f"{source} {table}".strip() + " names no enabled table")
+        return 0
     for line in lines:
-        print(("  ".join(c.ljust(w) for c, w in zip(line, widths)) + "  " + line[7]).rstrip())
+        print(("  ".join(c.ljust(w) for c, w in zip(line, widths)) + "  " + line[8]).rstrip())
+    return 1 if grace else 0
 
 
 def shown(text):
@@ -148,6 +177,8 @@ def print_tables(directory, name):
         if not row:
             raise SystemExit(f"the target has no source {name}; `rowvioli apply` puts it there "
                              "(a source may be applied with an empty tables block first)")
+        if row[0][1] is None:  # `apply` emptied it when the source left the definition
+            raise SystemExit(f"{name} is not in the definition any more; `rowvioli apply` with it puts it back")
         try:
             s = {"type": row[0][0], "connection": seal.unseal(os.environ["ROWVIOLI_KEY_FILE"], row[0][2], name, row[0][1])}
         except Exception as e:
@@ -163,8 +194,7 @@ def print_tables(directory, name):
     try:
         tables = connector.tables(s["connection"])
     except Exception as e:  # a driver may quote the connection in its message
-        readable = ("path",) if s["type"] == "file" else ()  # a directory is no secret (as in a run)
-        values = load.connection_values(s["connection"], readable)
+        values = load.connection_values(s["connection"], load.READABLE.get(s["type"], ()))
         if isinstance(e, KeyError) and e.args and isinstance(e.args[0], str) and e.args[0] not in s["connection"]:
             raise SystemExit(load.scrub(values, f"the connection of source {name} has no {e.args[0]}"))
         raise SystemExit(load.scrub(values, str(e) or type(e).__name__))

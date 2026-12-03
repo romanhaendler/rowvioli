@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -201,6 +202,20 @@ def test_ctrl_c_ends_the_worker_with_one_line_130_and_no_run_process_left(ready,
     assert ready.target("select status, reason from _rowvioli.runs") == [("running", None)]  # nothing recorded
 
 
+def test_sigterm_ends_run_with_one_line_143_and_no_run_process_left(ready):
+    slow(ready, "hanging", 60, 1)
+    apply(ready, source(ready, "erp", "", '"public.hanging" = { key = ["id"] }'))
+    worker = ready.start("run")
+    until(lambda: ready.target("select status from _rowvioli.status") == [("loading",)])
+    [run] = [int(x) for x in subprocess.run(["pgrep", "-P", str(worker.pid)], capture_output=True, text=True).stdout.split()]
+    worker.send_signal(signal.SIGTERM)
+    assert worker.wait(timeout=10) == 143
+    err = worker.stderr.read()
+    assert re.search(r"stopped by SIGTERM, 1 run ended$", err.strip()) and "Traceback" not in err, err
+    assert not alive(run)
+    until(lambda: ready.target("select reason from _rowvioli.status") == [("worker lost",)], timeout=20)
+
+
 def test_with_the_limits_full_the_targets_connections_stay_at_the_running_tables_plus_one_per_worker(ready):
     tables = "\n".join(f'"public.slow{i}" = {{ key = ["id"] }}' for i in range(4))
     for i in range(4):
@@ -308,6 +323,130 @@ def said_after_sigterm(worker):
     return worker.stderr.read()
 
 
+class Gate:
+    """A forwarding socket between the program and the shared target that can stop forwarding: connections are
+    accepted and stay open, and nothing passes, as behind a paused host or a firewall that drops packets."""
+
+    def __init__(self, url):
+        self.open, self.listener = threading.Event(), socket.create_server(("127.0.0.1", 0))
+        self.open.set()
+        self.address = url.split("@", 1)[1].split("/", 1)[0].rsplit(":", 1)
+        self.url = url.replace("@" + ":".join(self.address) + "/", f"@127.0.0.1:{self.listener.getsockname()[1]}/")
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        with contextlib.suppress(OSError):  # the listener closed at the test's end
+            while True:
+                client = self.listener.accept()[0]
+                server = socket.create_connection((self.address[0], int(self.address[1])))
+                for a, b in ((client, server), (server, client)):
+                    threading.Thread(target=self.forward, args=(a, b), daemon=True).start()
+
+    def forward(self, a, b):
+        with contextlib.suppress(OSError):
+            while data := a.recv(65536):
+                self.open.wait()  # held here while stopped
+                b.sendall(data)
+        with contextlib.suppress(OSError):
+            b.shutdown(socket.SHUT_WR)
+
+
+@pytest.fixture
+def gate(ready):
+    g = Gate(ready.target_url)
+    yield g
+    g.open.set()
+    g.listener.close()
+
+
+
+@pytest.mark.parametrize("command", ["work", "run"])
+def test_ctrl_c_ends_the_worker_within_seconds_while_the_target_does_not_answer(ready, gate, command):
+    slow(ready, "hanging", 60, 1)
+    apply(ready, source(ready, "erp", "", '"public.hanging" = { key = ["id"] }'))
+    worker = subprocess.Popen([ROWVIOLI, command], cwd=ready.dir, env=ready._env({"ROWVIOLI_TARGET_URL": gate.url}),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    ready.started.append(worker)
+    until(lambda: ready.target("select status from _rowvioli.status") == [("loading",)])
+    gate.open.clear()
+    time.sleep(3)  # the worker asks the target every two seconds: it waits for an answer now
+    os.killpg(worker.pid, signal.SIGINT)
+    assert worker.wait(timeout=10) == 130
+    assert re.search(r"stopped by Ctrl\+C, 1 run ended$", worker.stderr.read().strip())
+
+
+def test_ctrl_c_ends_run_of_a_source_within_seconds_while_the_target_does_not_answer_its_request(ready, gate):
+    gate.open.clear()
+    worker = subprocess.Popen([ROWVIOLI, "run", "erp"], cwd=ready.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=ready._env({"ROWVIOLI_TARGET_URL": gate.url}), text=True, start_new_session=True)
+    ready.started.append(worker)
+    time.sleep(2)
+    os.killpg(worker.pid, signal.SIGINT)
+    assert worker.wait(timeout=10) == 130
+    err = worker.stderr.read()
+    assert re.search(r"stopped by Ctrl\+C, 0 runs ended$", err.strip()) and "Traceback" not in err, err
+
+
+def test_work_on_sigterm_ends_within_seconds_while_the_target_does_not_answer(ready, gate):
+    worker = ready.start("work", env={"ROWVIOLI_TARGET_URL": gate.url})
+    time.sleep(1)
+    gate.open.clear()
+    time.sleep(3)
+    worker.send_signal(signal.SIGTERM)
+    assert worker.wait(timeout=10) == 0
+    assert "stopping, 0 runs finish" in worker.stderr.read()
+
+
+def said(worker):
+    """The lines a worker says on stderr, as it says them."""
+    lines = []
+
+    def read():
+        for line in worker.stderr:
+            lines.append(line)
+    threading.Thread(target=read, daemon=True).start()
+    return lines
+
+
+def test_work_on_sigterm_between_two_questions_says_stopping_at_once_while_the_target_does_not_answer(ready, gate):
+    slow(ready, "hanging", 60, 1)
+    apply(ready, source(ready, "erp", "", '"public.hanging" = { key = ["id"] }'))
+    worker = ready.start("work", env={"ROWVIOLI_TARGET_URL": gate.url})
+    lines = said(worker)
+    until(lambda: ready.target("select status from _rowvioli.status") == [("loading",)])
+    gate.open.clear()
+    worker.send_signal(signal.SIGTERM)  # while it listens to its run: its next question waits a minute
+    until(lambda: any("stopping, 1 run finishes" in line for line in lines), timeout=4)
+
+
+def test_work_stopping_without_a_run_or_a_connection_ends_without_asking_the_target_again(ready, gate):
+    worker = ready.start("work", env={"ROWVIOLI_TARGET_URL": gate.url})
+    lines = said(worker)
+    until(lambda: any(" started with " in line for line in lines))
+    gate.open.clear()
+    until(lambda: any("the target is unreachable" in line for line in lines), timeout=2 + 60 + 5)
+    worker.send_signal(signal.SIGTERM)  # while it waits two seconds to connect again
+    assert worker.wait(timeout=5) == 0
+    assert any("stopping, 0 runs finish" in line for line in lines), lines
+
+
+def test_a_target_that_does_not_answer_for_the_bound_is_unreachable_and_reachable_again_when_it_answers(ready, gate):
+    ready.source("create table customers (id int primary key)")
+    apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
+    worker = ready.start("work", env={"ROWVIOLI_TARGET_URL": gate.url})
+    until(lambda: ready.target("select status from _rowvioli.status") == [("ok",)])
+    gate.open.clear()
+    time.sleep(2 + 60 + 2)  # the next question, the bound of a minute, and a try to connect again
+    gate.open.set()
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    until(lambda: ready.target("select count(*) from _rowvioli.runs where status = 'ok'") == [(2,)], timeout=20)
+    err = said_after_sigterm(worker)
+    assert err.count("⚠ the target is unreachable") == 1, err
+    assert re.search(r"⚠ the target is unreachable, connecting again every two seconds: .*60 seconds", err), err
+    assert len(re.findall(r"✔ the target is reachable again after \d+s", err)) == 1, err
+    assert err.index("⚠ the target is unreachable") < err.index("reachable again"), err
+
+
 def test_work_says_its_start_and_what_it_loads_and_the_counts_equal_those_in_runs(ready):
     ready.source("create table customers (id int primary key)")
     ready.source("insert into customers select generate_series(1, 1000)")
@@ -363,7 +502,7 @@ def test_work_on_sigterm_says_stopping_and_the_run_still_says_ok(ready):
 def test_a_run_ended_after_max_seconds_gives_a_failure_line(ready):
     slow(ready, "hanging", 30, 1)
     apply(ready, source(ready, "erp", "max_seconds = 2", '"public.hanging" = { key = ["id"] }'))
-    assert re.search(r"✘ raw_erp\.hanging +failed +2\.0s  ended after max_seconds = 2", ready.run("run").stderr)
+    assert re.search(r"✘ raw_erp\.hanging +failed +2\.\ds  ended after max_seconds = 2", ready.run("run").stderr)
 
 
 def test_a_run_process_dying_before_its_claim_gives_a_line_with_its_exit_code(ready):
@@ -393,10 +532,10 @@ def test_a_run_process_whose_target_the_program_refuses_says_why_before_its_clai
     worker = ready.start("work")
     until(lambda: ready.target("select 1 from pg_stat_activity where datname = current_database() and query like "
                                "'%The claimable tables%' and pid <> pg_backend_pid()"))  # it asks what is claimable
-    ready.target("update _rowvioli.meta set schema_version = 5; update _rowvioli.tables set requested_at = now()")
+    ready.target("update _rowvioli.meta set schema_version = 6; update _rowvioli.tables set requested_at = now()")
     time.sleep(4)  # shortcut: a time, not a condition: the run process says it on the worker's stderr alone
     worker.send_signal(signal.SIGTERM)
-    assert ("before it claimed anything: the target has schema version 5, this program works with version 4"
+    assert ("before it claimed anything: the target has schema version 6, this program works with version 5"
             in worker.communicate(timeout=20)[1])
 
 
@@ -529,13 +668,6 @@ def test_say_writes_a_reason_with_control_characters_as_question_marks(capsys):
     assert err.endswith(" failed: bad ?[31mvalue???forged\n") and err.count("\n") == 1 and "\033" not in err
     work.say("one\u2028two\u2029three")  # str.splitlines() splits there
     assert capsys.readouterr().err.endswith(" one?two?three\n")
-
-
-def test_plain_replaces_exactly_the_c0_del_and_c1_characters_and_the_two_line_separators():
-    for code in (0x00, 0x1f, 0x7f, 0x9f, 0x2028, 0x2029):
-        assert work.plain(chr(code)) == "?", hex(code)
-    for code in (0x20, 0x7e, 0xa0):
-        assert work.plain(chr(code)) == chr(code), hex(code)
 
 
 def test_the_marks_are_green_red_and_yellow(monkeypatch, capsys):

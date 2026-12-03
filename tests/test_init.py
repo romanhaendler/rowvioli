@@ -23,12 +23,12 @@ def test_init_twice_leaves_the_same_schema_and_meta(rv):
     assert first.returncode == 0, first.stderr
     shape = rv.target(SHAPE)
     assert {r[0] for r in shape} == {"sources", "tables", "runs", "meta", "status", "columns", "columns__log",
-                                  "columns__history"}
+                                  "columns__history", "freshness"}
 
     second = rv.run("init")
     assert second.returncode == 0, second.stderr
     assert rv.target(SHAPE) == shape
-    assert rv.target("select schema_version, max_running from _rowvioli.meta") == [(4, 20)]
+    assert rv.target("select schema_version, max_running from _rowvioli.meta") == [(5, 20)]
 
 
 def test_the_columns_table_and_its_log_are_read_by_the_tables_id_through_an_index(rv):  # every run reads them so
@@ -46,15 +46,24 @@ def test_init_keeps_what_is_there(rv):
     assert rv.target("select name from _rowvioli.sources") == [("erp",)]
 
 
+def version_4(rv):
+    """A target as version 4 left it: without the three columns of tables, the index of runs and the freshness view."""
+    rv.target("drop view _rowvioli.freshness")
+    rv.target("alter table _rowvioli.tables drop column log_keep, drop column pruned_at")
+    rv.target("drop index _rowvioli.runs_table_run_idx")
+    rv.target("update _rowvioli.meta set schema_version = 4")
+
+
 def version_3(rv):
     """A target as version 3 left it: without the version columns of runs and the columns table."""
+    version_4(rv)
     rv.target("drop view _rowvioli.columns__history")
     rv.target("drop table _rowvioli.columns__log, _rowvioli.columns")
     rv.target("alter table _rowvioli.runs drop column program_version, drop column driver_version")
     rv.target("update _rowvioli.meta set schema_version = 3")
 
 
-def test_init_brings_a_version_3_target_to_4_and_changes_nothing_else(rv):
+def test_init_brings_a_version_3_target_to_5_and_changes_nothing_else(rv):
     rv.run("init")
     shape = rv.target(SHAPE)
     rv.target("insert into _rowvioli.sources (name, type) values ('erp', 'postgres')")
@@ -62,11 +71,27 @@ def test_init_brings_a_version_3_target_to_4_and_changes_nothing_else(rv):
     assert rv.target(SHAPE) != shape
     assert rv.run("init").returncode == 0
     assert rv.target(SHAPE) == shape
-    assert rv.target("select schema_version from _rowvioli.meta") == [(4,)]
+    assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]
     assert rv.target("select name from _rowvioli.sources") == [("erp",)]
 
 
 READY = "the schema _rowvioli is ready in the target\n"
+
+
+def test_init_brings_a_version_4_target_to_5_and_changes_nothing_else(rv):
+    rv.run("init")
+    shape, indexes = rv.target(SHAPE), rv.target("select indexdef from pg_indexes where schemaname = '_rowvioli'")
+    version_4(rv)
+    assert rv.target(SHAPE) != shape
+    r = rv.run("init")
+    assert r.returncode == 0, r.stdout + r.stderr
+    # status under the worker's role shows kept with it (story 45)
+    assert [line for line in r.stdout.splitlines() if "GRANT" in line] == [
+        "GRANT SELECT ON _rowvioli.freshness TO worker;"], r.stdout
+    assert rv.target(SHAPE) == shape
+    assert sorted(rv.target("select indexdef from pg_indexes where schemaname = '_rowvioli'")) == sorted(indexes)
+    assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]
+    assert rv.run("init").stdout == "the schema _rowvioli is ready in the target\n"
 
 
 def test_init_from_version_3_prints_the_grants_a_worker_needs_and_they_are_enough_to_load(erp):
@@ -247,7 +272,7 @@ def test_init_refuses_a_target_older_than_version_3_and_leaves_it(rv):  # the st
     shape = rv.target(SHAPE)
     r = rv.run("init")
     assert r.returncode != 0
-    assert re.search(r"\b2\b", r.stderr) and re.search(r"\b4\b", r.stderr), r.stderr
+    assert re.search(r"\b2\b", r.stderr) and re.search(r"\b5\b", r.stderr), r.stderr
     assert rv.target(SHAPE) == shape
     assert rv.target("select schema_version from _rowvioli.meta") == [(2,)]
 
@@ -262,7 +287,7 @@ def test_every_command_using_the_target_refuses_another_schema_version_naming_bo
     shape = rv.target(SHAPE)
     r = rv.run(*command, timeout=20)
     assert r.returncode != 0
-    assert re.search(r"\b99\b", r.stderr) and re.search(r"\b4\b", r.stderr), r.stderr
+    assert re.search(r"\b99\b", r.stderr) and re.search(r"\b5\b", r.stderr), r.stderr
     assert "init brings" not in r.stderr  # only an older target is brought up
     assert rv.target(SHAPE) == shape
     assert rv.target("select count(*) from _rowvioli.sources") == [(0,)]
@@ -275,7 +300,7 @@ def test_a_version_3_target_is_refused_by_every_command_but_init_naming_both_ver
     version_3(rv)
     r = rv.run(*command, timeout=20)
     assert r.returncode != 0
-    assert "the target has schema version 3, this program works with version 4; rowvioli init brings it to 4" \
+    assert "the target has schema version 3, this program works with version 5; rowvioli init brings it to 5" \
         in r.stderr, r.stderr
 
 
@@ -344,7 +369,7 @@ def test_two_inits_at_once_both_end_as_on_a_ready_target(rv):
         until(lambda: rv.target(WAITING)[0][0] == 2)
     out = [p.communicate(timeout=30) + (p.returncode,) for p in inits]
     assert [code for _, _, code in out] == [0, 0], out
-    assert rv.target("select schema_version from _rowvioli.meta") == [(4,)]
+    assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]
 
 
 def test_three_inits_at_once_on_an_empty_target_all_end_as_on_a_ready_target(rv):
@@ -352,7 +377,7 @@ def test_three_inits_at_once_on_an_empty_target_all_end_as_on_a_ready_target(rv)
     inits = [rv.start("init") for _ in range(3)]
     out = [p.communicate(timeout=30) + (p.returncode,) for p in inits]
     assert [code for _, _, code in out] == [0, 0, 0], out
-    assert rv.target("select schema_version from _rowvioli.meta") == [(4,)]
+    assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]
 
 
 def as_role(rv, role):
@@ -396,6 +421,18 @@ def test_init_by_a_role_that_does_not_own_the_bookkeeping_names_the_owner(rv, ow
     finally:
         rv.target(f"drop owned by {other}")
         rv.target(f"drop role {other}")
+
+
+def test_init_by_a_role_without_usage_on_the_bookkeeping_names_the_owner(rv, owner):
+    other = owner.replace("owner_", "other_")
+    rv.target(f"create role {other} login password 'secret_o'")
+    try:
+        r = rv.run("init", env=as_role(rv, other))
+        assert (r.returncode, r.stderr) == (1, f"_rowvioli belongs to the role {owner}: run rowvioli init as {owner} "
+                                               "or as a superuser; nothing was changed\n"), r.stderr
+    finally:
+        rv.target(f"drop role {other}")
+
 
 def test_init_interrupted_says_that_nothing_was_changed(rv):
     rv.run("init")

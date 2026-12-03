@@ -2,8 +2,10 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import threading
+import time
 from datetime import timedelta
 
 import psycopg
@@ -229,6 +231,140 @@ def test_a_reader_never_sees_an_empty_or_half_loaded_mirror(slow):
     assert {c for c, _ in seen} == counts and {n for _, n in seen} == counts
 
 
+def reading(rv):
+    """How many statements on the slow view still compute in the source."""
+    return rv.source("""select count(*) from pg_stat_activity where datname = current_database()
+                          and pid <> pg_backend_pid() and state = 'active' and query ilike '%slow%'""")[0][0]
+
+
+@pytest.fixture
+def sleeping(slow):
+    """The slow view sleeps a minute before its first row, and the table's max_seconds is 2."""
+    apply(slow, definition(slow, SLOW.replace("] }", '], max_seconds = 2 }')))
+    slow.source("update delay set seconds = 60, after = 0")
+    return slow
+
+
+def test_a_run_ended_after_max_seconds_ends_its_read_in_the_source(sleeping):  # spec test 3, story 8
+    worker = sleeping.start("run")
+    until(lambda: reading(sleeping))
+    out, _ = worker.communicate(timeout=20)
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "ended after max_seconds = 2"}}
+    until(lambda: not reading(sleeping), timeout=3)
+    assert status(sleeping) == ("failed", "ended after max_seconds = 2")
+    assert sleeping.target("select status, reason from _rowvioli.runs order by run desc limit 1") == [
+        ("failed", "ended after max_seconds = 2")]
+
+
+def test_a_run_whose_worker_is_killed_ends_its_read_in_the_source(sleeping):  # spec test 3, story 9
+    worker = sleeping.start("work")
+    until(lambda: reading(sleeping))
+    worker.kill()
+    worker.wait()
+    until(lambda: not reading(sleeping), timeout=3)
+    until(lambda: status(sleeping)[0] != "loading")  # the run writes its reason first, then lets go of the table
+    assert status(sleeping) == ("failed", "worker lost")
+
+
+def test_a_run_whose_target_connection_is_lost_ends_its_read_in_the_source(sleeping):  # spec test 3, story 9
+    worker = sleeping.start("run")
+    until(lambda: reading(sleeping))
+    sleeping.target("""select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objsubid = 2
+                         and classid <> 0 and database = (select oid from pg_database where datname = current_database())""")
+    out, _ = worker.communicate(timeout=20)
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "connection to the target lost"}}
+    until(lambda: not reading(sleeping), timeout=3)
+    assert status(sleeping) == ("failed", "connection to the target lost")
+
+
+LATER = """update _rowvioli.runs set status = 'failed', finished_at = now(), reason = 'worker lost' where status = 'running';
+           insert into _rowvioli.runs ("table", worker, finished_at, status) select id, 'w', now(), 'ok' from _rowvioli.tables;
+           update _rowvioli.tables set loaded_at = now(), attempts = 0"""  # what a later claim and its publish write
+
+
+def test_a_lost_run_that_a_later_claim_closed_is_ended_and_leaves_the_table_to_that_claim(slow):
+    """Its connection to the target is lost while it reads the source, and a later claim has closed its row as
+    `worker lost` and published before the worker looks: the worker still ends it, and its reason stays off the table."""
+    slow.source("update delay set seconds = 60, after = 0")
+    worker = slow.start("run")
+    until(lambda: reading(slow))
+    slow.target(LATER)
+    slow.target("""select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objsubid = 2
+                     and classid <> 0 and database = (select oid from pg_database where datname = current_database())""")
+    out, _ = worker.communicate(timeout=20)
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "connection to the target lost"}}
+    until(lambda: not reading(slow), timeout=3)
+    assert status(slow) == ("ok", None)
+
+
+def test_a_run_that_does_not_end_when_asked_is_killed_after_the_grace(slow):  # story 10
+    """Inside the target's ingest, with batches staged and the source stalled, the request is not seen (ticket 01)."""
+    apply(slow, definition(slow, SLOW.replace("] }", '], max_seconds = 10 }')))
+    start = time.monotonic()
+    worker = hold_filling(slow)
+    out, _ = worker.communicate(timeout=30)
+    assert time.monotonic() - start >= 15  # max_seconds and the 5 s of grace
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "ended after max_seconds = 10"}}
+    assert status(slow) == ("failed", "ended after max_seconds = 10")
+
+
+PUBLISHED = """update _rowvioli.runs set status = 'ok', finished_at = now(), inserted = 1, updated = 2, deleted = 3;
+               update _rowvioli.tables set loaded_at = now(), attempts = 0"""  # what the publish writes
+
+
+def test_a_run_whose_row_says_ok_while_the_worker_lost_it_is_ok(slow):  # spec test 4, stories 12 and 13
+    with psycopg.connect(slow.target_url) as holder:
+        holder.execute("lock table raw_erp.slow in access exclusive mode")
+        worker = slow.start("run")
+        until(lambda: waiting_on(slow, "raw_erp.slow"))
+        slow.target(PUBLISHED)  # its publish committed, but the worker never heard it
+        slow.kill_runs(worker)
+        out, err = worker.communicate(timeout=20)
+        holder.rollback()
+    assert worker.returncode == 0, err
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "ok", "inserted": 1, "updated": 2, "deleted": 3}}
+    assert re.search(r"✔ raw_erp\.slow +ok ", err) and "failed" not in err, err
+
+
+def test_a_run_killed_while_its_publish_commits_is_ok(slow):  # stories 12 and 13
+    with psycopg.connect(slow.target_url) as holder:
+        holder.execute("lock table raw_erp.slow in access exclusive mode")
+        worker = slow.start("run")
+        until(lambda: waiting_on(slow, "raw_erp.slow"))
+        holder.execute(PUBLISHED)  # its publishing transaction, at COMMIT when the run is killed
+        slow.kill_runs(worker)
+        until(lambda: worker.poll() is not None or slow.target(
+            """select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+                 and query ilike '%from _rowvioli.runs%'""")[0][0])
+        holder.commit()
+        out, err = worker.communicate(timeout=20)
+    assert worker.returncode == 0, err
+    assert json.loads(out)["tables"]["raw_erp.slow"]["status"] == "ok"
+    assert "failed" not in err, err
+
+
+def test_a_run_that_publishes_as_it_is_ended_keeps_its_ok(slow):  # story 14
+    """The publish commits only after the worker has ended the run: `ended after max_seconds` waits for it, and gives way."""
+    apply(slow, definition(slow, SLOW.replace("] }", '], max_seconds = 2 }')))
+    with psycopg.connect(slow.target_url) as holder:  # holds the run at the diff, then publishes for it
+        holder.execute("lock table raw_erp.slow in access exclusive mode")
+        worker = slow.start("run")
+        run = until(lambda: waiting_on(slow, "raw_erp.slow"))
+        holder.execute(PUBLISHED)
+        # asked after 2 s, killed after the grace, its server process gone (its own failure, which waits for the
+        # publish too, is an artefact of the test); then the worker's reason waits for the publish
+        until(lambda: not slow.target("select count(*) from pg_stat_activity where pid = %s", [run])[0][0], timeout=20)
+        until(lambda: slow.target("""select count(*) from pg_stat_activity where datname = current_database()
+                                       and wait_event_type = 'Lock' and query ilike '%status <> ''ok''%'""")[0][0])
+        holder.commit()
+        out, err = worker.communicate(timeout=20)
+    assert worker.returncode == 0, err
+    assert json.loads(out)["tables"]["raw_erp.slow"]["status"] == "ok"
+    assert slow.target("select status, reason from _rowvioli.runs order by run desc limit 1") == [("ok", None)]
+    assert status(slow) == ("ok", None)
+    assert "failed" not in err, err
+
+
 def test_a_run_killed_after_its_claim_gives_a_worker_lost_line(slow):
     with psycopg.connect(slow.target_url) as holder:
         holder.execute("lock table raw_erp.slow in access exclusive mode")
@@ -239,3 +375,44 @@ def test_a_run_killed_after_its_claim_gives_a_worker_lost_line(slow):
         holder.rollback()
     assert re.search(r"▶ raw_erp\.slow +started", err)
     assert re.search(r"✘ raw_erp\.slow +failed +\d+\.\ds  worker lost(\033\[0m)?\n$", err), err  # the last line
+
+
+def test_a_run_killed_hard_before_the_worker_reads_its_end_stays_worker_lost(slow):
+    """Its lock went with its connection, so the target counts it lost before the worker reads its end: the worker
+    is held in a question on _rowvioli.meta while the run dies."""
+    with psycopg.connect(slow.target_url) as holder, psycopg.connect(slow.target_url) as meta:
+        holder.execute("lock table raw_erp.slow in access exclusive mode")
+        worker = slow.start("run")
+        run = until(lambda: waiting_on(slow, "raw_erp.slow"))
+        meta.execute("lock table _rowvioli.meta in access exclusive mode")
+        until(lambda: waiting_on(slow, "_rowvioli.meta"))
+        slow.kill_runs(worker)
+        until(lambda: not slow.target("select count(*) from pg_stat_activity where pid = %s", [run])[0][0])
+        meta.commit()
+        _, err = worker.communicate(timeout=20)
+        holder.rollback()
+    assert re.search(r"✘ raw_erp\.slow +failed +\d+\.\ds  worker lost(\033\[0m)?\n$", err), err
+    assert status(slow) == ("failed", "worker lost")
+    assert slow.target("select status, reason from _rowvioli.runs order by run desc limit 1") == [("running", None)]
+
+
+def test_a_stopping_work_that_lost_its_target_connects_again_to_say_a_run_that_ended(slow):
+    """The worker's connection is lost, then its run dies while it connects anew: it connects once more, says the run."""
+    with psycopg.connect(slow.target_url) as holder, psycopg.connect(slow.target_url) as meta:
+        holder.execute("lock table raw_erp.slow in access exclusive mode")
+        worker = slow.start("work")
+        run = until(lambda: waiting_on(slow, "raw_erp.slow"))
+        worker.send_signal(signal.SIGTERM)
+        meta.execute("lock table _rowvioli.meta in access exclusive mode")
+        asking = until(lambda: waiting_on(slow, "_rowvioli.meta"))
+        slow.target("select pg_terminate_backend(%s)", [asking])
+        connecting = until(lambda: waiting_on(slow, "_rowvioli.meta") not in (None, asking)
+                           and waiting_on(slow, "_rowvioli.meta"))
+        slow.kill_runs(worker)
+        until(lambda: not slow.target("select count(*) from pg_stat_activity where pid = %s", [run])[0][0])
+        slow.target("select pg_terminate_backend(%s)", [connecting])
+        meta.commit()
+        _, err = worker.communicate(timeout=20)
+        holder.rollback()
+    assert worker.returncode == 0, err
+    assert re.search(r"✘ raw_erp\.slow +failed +\d+\.\ds  worker lost", err), err

@@ -16,6 +16,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime
 from urllib.parse import unquote
 
@@ -587,8 +588,7 @@ def stage(conn, t):
         connection = seal.unseal(os.environ["ROWVIOLI_KEY_FILE"], t["key_id"], t["source"], t["connection"])
     except Exception as e:
         raise Exception(f"the connection of source {t['source']} cannot be decrypted on worker {t['worker']}: {e}")
-    # a directory is no secret, and a reason without it is not readable (decision 47)
-    t["values"] = connection_values(connection, ("path",) if t["type"] == "file" else ())
+    t["values"] = connection_values(connection, READABLE.get(t["type"], ()))
     options = dict(t["options"])
     options.pop("renamed", None)  # the run's, not the connector's (decision 54)
     batches = stream(connector.read(connection, t["source_table"], options), t["type"])
@@ -818,6 +818,7 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     if t["key"] and t["log"]:  # the change log's columns under the names the plan gave them
         write_log(conn, t, staged, [(moved.get(n, n), type) for n, type in log_columns], logged,
                   [moved.get(n, n) for n in plan.get("closed", [])])
+        prune(conn, t)
     if t["long"]:
         say(long=None)
     record_columns(conn, t, delivered, mirror, log_columns, changes)
@@ -841,6 +842,9 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     sql(conn, """UPDATE _rowvioli.runs SET status = 'ok', finished_at = clock_timestamp(), rows_read = $2,
                         inserted = $3, updated = $4, deleted = $5 WHERE run = $1""",
         [t["run"], rows_read, counts["inserted"], counts["updated"], counts["deleted"]])
+    sql(conn, "SELECT pg_notify('rowvioli_published', json_build_object('schema', $1::text, 'table', $2::text,"
+              " 'run', $3::bigint, 'inserted', $4::bigint, 'updated', $5::bigint, 'deleted', $6::bigint)::text)",
+        [t["schema"], t["table"], t["run"], counts["inserted"], counts["updated"], counts["deleted"]])
     sql(conn, "COMMIT")
     return {"status": "ok", **counts}
 
@@ -1199,22 +1203,15 @@ def write_log(conn, t, staged, log_columns, names, closed=None):
         return
     columns = ", ".join(quote(c) for c, _ in sql(conn, COLUMNS, [t["log_table"]])
                         if c not in ("_run", "_op", "_loaded_at"))
-    # decision 54: a branch per key, over its stretch of the change log: from its I rows at the moment it began, up to
-    # the D rows at the moment the next began
-    keys = stretches(conn, t) or [{"key": t["key"]}]
-    moments = [f"{literal(k['from'])}::timestamptz" for k in keys[1:]]
     branches = []
-    for i, k in enumerate(keys):
-        cut = ([f"(_loaded_at > {moments[i - 1]} OR _loaded_at = {moments[i - 1]} AND _op = 'I')"] if i else []) + \
-              ([f"(_loaded_at < {moments[i]} OR _loaded_at = {moments[i]} AND _op = 'D')"] if i < len(moments) else [])
+    for key, cut in keys_and_cuts(conn, t):
         # _valid_to is the next version's moment, computed before the D rows are left out; the table's columns come
         # last so that a new one can be appended by replacing the view
         branches.append(f"""
         SELECT _valid_from, _valid_to, {columns} FROM (
             SELECT _op, _loaded_at AS _valid_from,
-                   lead(_loaded_at) OVER (PARTITION BY {', '.join(quote(c) for c in k['key'])} ORDER BY _loaded_at)
-                   AS _valid_to, {columns}
-              FROM ONLY {t['log_table']}{' WHERE ' + ' AND '.join(cut) if cut else ''}) h
+                   lead(_loaded_at) OVER (PARTITION BY {key} ORDER BY _loaded_at) AS _valid_to, {columns}
+              FROM ONLY {t['log_table']}{cut}) h
          WHERE _op <> 'D'""")
     # decision 54: the options a person gave it, which a view created or replaced without them loses
     [(options,)] = t.pop("view_options", None) or sql(conn, OPTIONS, [t["history"]]) or [(None,)]
@@ -1244,6 +1241,43 @@ def write_log(conn, t, staged, log_columns, names, closed=None):
         sql(conn, grant)
     for statement in t.pop("kept", []):  # those carry_out found before the drop
         sql(conn, statement)
+
+
+def keys_and_cuts(conn, t):
+    """Decision 54: the change log's stretches of one key, as (the key's columns, the WHERE clause that cuts the
+    stretch out of the change log): from its I rows at the moment it began, up to the D rows at the moment the next
+    began."""
+    keys = stretches(conn, t) or [{"key": t["key"]}]
+    moments = [f"{literal(k['from'])}::timestamptz" for k in keys[1:]]
+    for i, k in enumerate(keys):
+        cut = ([f"(_loaded_at > {moments[i - 1]} OR _loaded_at = {moments[i - 1]} AND _op = 'I')"] if i else []) + \
+              ([f"(_loaded_at < {moments[i]} OR _loaded_at = {moments[i]} AND _op = 'D')"] if i < len(moments) else [])
+        yield ", ".join(quote(c) for c in k["key"]), " WHERE " + " AND ".join(cut) if cut else ""
+
+
+def prune(conn, t):
+    """Decision 57, in the publishing transaction after the change log got its rows, when the table has log_keep and
+    its last pruning is older than a day: within each stretch of one key (cases J10), a row goes whose version ended
+    more than log_keep ago, as the history view's branch computes its end, and a D row older than that. The history
+    view answers for every moment within log_keep as before, and the newest row of every key still gives the mirror."""
+    if not (due := sql(conn, """SELECT (now() - log_keep)::text FROM _rowvioli.tables WHERE id = $1 AND log_keep IS
+                                NOT NULL AND (pruned_at IS NULL OR pruned_at < now() - interval '1 day')""", [t["id"]])):
+        return
+    with long(f"pruning the change log {t['name']}__log under log_keep; raise max_seconds once, until a run has "
+              "pruned it"):  # decision 54: named, so that a run it outlasts says why every next one fails alike
+        for key, cut in keys_and_cuts(conn, t):
+            try:
+                sql(conn, f"""DELETE FROM ONLY {t['log_table']} WHERE ctid IN (SELECT ctid FROM (
+                                  SELECT ctid, _op, _loaded_at, lead(_loaded_at) OVER (PARTITION BY {key} ORDER BY
+                                         _loaded_at) AS ended FROM ONLY {t['log_table']}{cut}) h
+                               WHERE ended < $1::timestamptz OR _op = 'D' AND _loaded_at < $1::timestamptz)""", due[0])
+            except Exception as e:
+                if getattr(e, "sqlstate", None) != "42501":  # insufficient_privilege
+                    raise
+                raise Exception(f"the change log {t['name']}__log is to be pruned under log_keep, which needs the right "
+                                f"to DELETE from it, and the worker's role lacks it: GRANT DELETE ON {t['log_table']} TO "
+                                "<the worker's role>, or take log_keep away; nothing was published") from None
+    sql(conn, "UPDATE _rowvioli.tables SET pruned_at = now() WHERE id = $1", [t["id"]])
 
 
 def record_columns(conn, t, delivered, mirror, log_columns, changes):
@@ -1359,6 +1393,11 @@ def url_password(url):
     return userinfo.partition(":")[2] or None
 
 
+# the values of a connection that stay readable in a reason: a file source's directory, region and endpoint are no
+# secret, and a reason without them is not readable (decision 47)
+READABLE = {"file": ("path", "region", "endpoint")}
+
+
 def connection_values(value, readable=()):
     """Every text of a connection, and the password of a URL or an ODBC string in it as written and decoded, since a
     driver may quote either (docs/connections.md "What happens to the decrypted connection")."""
@@ -1399,6 +1438,12 @@ ODBC_STATE = re.compile(r"(?:\bcalling '(\w+)':\s*)?\bState: ([^,]{5}), Native e
 OWN = os.path.dirname(os.path.abspath(__file__)) + os.sep  # the program's code, its shipped connectors among it
 
 
+def unseen(c):
+    """A control character, or a format character (Cf: U+202E, zero width): a reason is read in psql or a dashboard
+    too, where either would garble or hide its text, so it shows as ? there as on a terminal (story 22)."""
+    return bool(CONTROL.match(c)) or unicodedata.category(c) == "Cf"
+
+
 def reason_line(values, e, step, source=None, name=None):
     """The reason as it is stored, shown and logged: the first line of the driver's message without its wrapper,
     joined with the next when it ends in a colon, without a value of a row (VALUE), scrubbed last, so that a password
@@ -1408,9 +1453,9 @@ def reason_line(values, e, step, source=None, name=None):
     message. A database's message that may hold a row's value is withheld (withheld); `source` is the source table,
     `name` the source's."""
     if reason := withheld(e, step, source, name):
-        return scrub(values, CONTROL.sub("?", reason))
+        return scrub(values, "".join("?" if unseen(c) else c for c in reason))
     # first only a value with a line break or another control character, which the cut and the ? would break up
-    text = scrub([v for v in values if v and CONTROL.search(v)], str(e)).strip()
+    text = scrub([v for v in values if v and any(map(unseen, v))], str(e)).strip()
     raised = e.__traceback__
     while raised and raised.tb_next:
         raised = raised.tb_next
@@ -1418,9 +1463,10 @@ def reason_line(values, e, step, source=None, name=None):
     # elsewhere, by a connector of one's own, is cut as a driver's message is, since its next lines may quote a row
     if type(e) is Exception and raised and os.path.abspath(raised.tb_frame.f_code.co_filename).startswith(OWN):
         # a name its way out quotes with one is written with Unicode escapes, so that the statement works when pasted
-        text = re.sub(r'"(?:[^"]|"")*"', lambda m: "U&" + CONTROL.sub(
-            lambda c: f"\\{ord(c[0]):04X}", m[0].replace("\\", "\\\\")) if CONTROL.search(m[0]) else m[0], text)
-        text = CONTROL.sub("?", text)
+        text = re.sub(r'"(?:[^"]|"")*"', lambda m: "U&" + "".join(
+            (f"\\{ord(c):04X}" if ord(c) < 0x10000 else f"\\+{ord(c):06X}") if unseen(c) else c
+            for c in m[0].replace("\\", "\\\\")) if any(map(unseen, m[0])) else m[0], text)
+        text = "".join("?" if unseen(c) else c for c in text)
     before, _, traceback = text.partition("Traceback (most recent call last)")
     before = re.sub(r"\s*Detail: Python exception:\s*$", "", before)
     first, *rest = (WRAPPER.sub("", before).strip() or traceback.strip().split("\n")[-1]).split("\n")
@@ -1567,12 +1613,15 @@ def rowcount(conn, query):
 
 def fail(conn, t, reason):
     """The one way a run fails: the reason on the table and the run's row first, then the lock, which goes with
-    the connection."""
+    the connection. A run whose publish committed before the signal that brought it here stays `ok`, as its row says."""
     sql(conn, "ROLLBACK")  # outside a transaction only a warning
-    sql(conn, "UPDATE _rowvioli.tables SET reason = $2 WHERE id = $1", [t["id"], reason])
-    sql(conn, "UPDATE _rowvioli.runs SET status = 'failed', finished_at = clock_timestamp(), reason = $2"
-              " WHERE run = $1", [t["run"], reason])
-    return {"status": "failed", "reason": reason}
+    if sql(conn, """WITH r AS (UPDATE _rowvioli.runs SET status = 'failed', finished_at = clock_timestamp(), reason = $2
+                                WHERE run = $1 AND status <> 'ok' RETURNING "table")
+                    UPDATE _rowvioli.tables t SET reason = $2 FROM r WHERE t.id = r."table" RETURNING 1""",
+           [t["run"], reason]):
+        return {"status": "failed", "reason": reason}
+    [counts] = sql(conn, "SELECT inserted, updated, deleted FROM _rowvioli.runs WHERE run = $1", [t["run"]])
+    return {"status": "ok", **dict(zip(("inserted", "updated", "deleted"), counts))}
 
 
 def say(**line):
@@ -1593,14 +1642,20 @@ def long(what):
 
 
 CHANNEL = sys.stdout  # the line to the worker; main takes it away from fd 1
+ORPHANED = []  # the worker died: the run asked itself to end
 
 
 def orphaned():
     """Decision 33: a worker killed hard takes its runs with it. Stdin is a pipe from the worker that it never
     writes to; it ends with the worker on every platform (a parent id does not change on Windows), and the run
-    process ends with it; its connection and lock go too."""
+    process ends with it; its connection and lock go too. On POSIX it first asks itself as the worker asks a run
+    (work.interrupt), so that its driver cancels what it waits for and it records `worker lost`, and ends after 5 seconds."""
     while os.read(0, 4096):  # not sys.stdin.buffer.read(): its lock aborts the interpreter if it exits meanwhile
         pass
+    if os.name != "nt":
+        ORPHANED.append(True)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(5)
     os._exit(1)
 
 
@@ -1629,7 +1684,7 @@ def main(worker, source, table):
                                        t.get("source"))}
     if "reason" in answer:  # outside the except, so a failing fail() cannot print the unscrubbed error with it
         try:
-            answer = fail(conn, t, answer["reason"])
+            answer = fail(conn, t, "worker lost" if ORPHANED else answer["reason"])
         except Exception:  # the target dropped the connection: the lock went with it, nothing can be stored
             answer = {"status": "failed", "reason": "connection to the target lost"}
     say(table=t["name"], **answer)

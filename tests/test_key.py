@@ -17,6 +17,14 @@ def test_key_new_never_overwrites_an_existing_key(rv):
     assert (rv.dir / "worker.key").read_text() == before
 
 
+def test_key_new_after_the_private_key_was_lost_names_the_way_out(rv):
+    assert rv.run("key", "new").returncode == 0
+    (rv.dir / "worker.key").unlink()
+    r = rv.run("key", "new")
+    assert r.returncode == 1 and "worker.pub exists, not overwriting it" in r.stderr, r.stderr
+    assert "remove worker.pub" in r.stderr and "apply" in r.stderr, r.stderr
+
+
 def test_key_new_twice_gives_different_pairs(rv):
     assert rv.run("key", "new").returncode == 0
     first = (rv.dir / "worker.pub").read_text()
@@ -36,3 +44,9 @@ def test_version_prints_the_installed_version(rv):
 def test_key_new_help_names_new_and_what_it_writes(rv):
     r = rv.run("key", "new", "--help")
     assert r.returncode == 0 and "new" in r.stdout and "worker.key" in r.stdout and "worker.pub" in r.stdout
+
+
+def test_key_new_says_that_the_private_key_is_not_to_be_committed_and_writes_no_gitignore(rv):
+    r = rv.run("key", "new")
+    assert "not to be committed" in r.stdout and "worker.key" in r.stdout, r.stdout
+    assert not (rv.dir / ".gitignore").exists()

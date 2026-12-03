@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import tomllib
+import unicodedata
 from importlib.metadata import entry_points
 from pathlib import Path
 from urllib.parse import quote
@@ -13,7 +14,7 @@ from .target import check_address
 UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 # a table may override these; its row carries them with the source's filled in
 TABLE_SETTINGS = {"max_age": str, "log": bool, "max_delete_share": (int, float), "max_seconds": int, "at": list,
-                  "timezone": str, "target_schema": str}
+                  "timezone": str, "target_schema": str, "log_keep": str}
 # settings of a table only, not of the source and not a connector option; `renamed` travels with the options
 TABLE_ONLY = {"key": list, "target_table": str, "renamed": dict}
 # the columns a change log and its history view carry beside the table's (decision 54)
@@ -33,11 +34,14 @@ USERINFO = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://(?:([^/?#]*)@)?")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
-def clean(where, setting, name):
-    """Fails on a control character in a name of the definition, showing it as an escape (decision 39)."""
-    if CONTROL.search(name):
-        shown = CONTROL.sub(lambda m: f"\\x{ord(m[0]):02x}" if ord(m[0]) < 256 else f"\\u{ord(m[0]):04x}", name)
-        raise SystemExit(f"{where}: {setting} {shown} holds a control character")
+def clean(where, setting, name, invisible=False):
+    """Fails on a control character in a name of the definition, showing it as an escape (decision 39). With
+    `invisible`, a format character too (category Cf: zero width, U+202E, U+FEFF), which can show a name reversed."""
+    def bad(c):
+        return "control" if CONTROL.match(c) else "format" if invisible and unicodedata.category(c) == "Cf" else None
+    if kind := next(filter(None, map(bad, name)), None):
+        shown = "".join((f"\\x{ord(c):02x}" if ord(c) < 256 else f"\\u{ord(c):04x}") if bad(c) else c for c in name)
+        raise SystemExit(f"{where}: {setting} {shown} holds a {kind} character")
 
 
 def read(directory, env=None, only=None):
@@ -58,7 +62,7 @@ def read(directory, env=None, only=None):
         except tomllib.TOMLDecodeError as e:
             raise SystemExit(f"{label}: {e}")
         for name, s in data.items():
-            clean(label, "source name", name)
+            clean(label, "source name", name, invisible=True)
             where = f"{label}: {name}"
             if name in whole:
                 raise SystemExit(f"{where}: source {name} is defined twice")
@@ -66,7 +70,10 @@ def read(directory, env=None, only=None):
             settings(s, SOURCE_SETTINGS, where)
             typos(s, where)
             if isinstance(s.get("type"), str):
+                clean(where, "type", s["type"])
                 type_slip(s["type"], where)
+            for k in s.keys() - SOURCE_SETTINGS.keys():
+                clean(where, "option", k)
             for k in TABLE_ONLY.keys() & s.keys():  # one table's, so no default for all, no connector option either
                 raise SystemExit(f"{where}: {k} belongs to a table, not to the source")
             for required in ("type", "max_age", "connection", "tables"):
@@ -82,6 +89,8 @@ def read(directory, env=None, only=None):
                 spot = f"{where}: {table}"
                 settings(t, {**TABLE_SETTINGS, **TABLE_ONLY}, spot)
                 typos(t, spot)
+                for k in t.keys() - TABLE_SETTINGS.keys() - TABLE_ONLY.keys():
+                    clean(spot, "option", k)
                 for k in (SOURCE_SETTINGS.keys() - TABLE_SETTINGS.keys()) & t.keys():
                     raise SystemExit(f"{spot}: {k} belongs to the source, not to a table")
                 if s["type"] == "file" and ("*" in table or "?" in table) and "target_table" not in t:
@@ -104,8 +113,8 @@ def read(directory, env=None, only=None):
                 target = t["target_table"] if "target_table" in t else (
                     Path(table).stem if s["type"] == "file" else table.rsplit(".", 1)[-1]).lower()
                 schema = t.get("target_schema", s.get("target_schema", f"raw_{name}"))
-                clean(spot, "target_schema", schema)
-                clean(spot, "target_table", target)
+                clean(spot, "target_schema", schema, invisible=True)
+                clean(spot, "target_table", target, invisible=True)
                 # Postgres cuts names at 63 bytes; the change log and the history view add `__log`, `__history`
                 if len(schema.encode()) > 63:
                     raise SystemExit(f"{spot}: target_schema {schema} is longer than 63 bytes")
@@ -128,11 +137,15 @@ def read(directory, env=None, only=None):
                 times = {k: t.get(k, s.get(k)) for k in ("at", "timezone")}
                 if times["at"] and not times["timezone"]:
                     raise SystemExit(f"{spot}: at needs a timezone, from the table or the source")
+                keep = t.get("log_keep", s.get("log_keep"))  # story 37: a setting without effect is a mistake
+                if keep is not None and not (key and t.get("log", s.get("log", DEFAULTS["log"]))):
+                    raise SystemExit(f"{spot}: log_keep has no effect: the table keeps no change log, since "
+                                     + ("it has no key" if not key else "log = false"))
                 tables.append({"source": name, "source_table": table, "target_schema": schema,
                                "target_table": target, "key": key,
                                "max_age": interval(t.get("max_age", s["max_age"]), spot),
                                **{k: t.get(k, s.get(k, DEFAULTS[k])) for k in DEFAULTS},
-                               **times,
+                               **times, "log_keep": keep if keep is None else interval(keep, spot, "log_keep"),
                                "options": ordered({k: v for k, v in t.items() if k not in TABLE_SETTINGS
                                                    and (k not in TABLE_ONLY or k == "renamed")})})
     # of the text as written: placeholders stay unfilled, so the hash says nothing about a secret
@@ -199,10 +212,11 @@ def type_slip(type, where):
                              f"your own passes once it is installed where apply runs")
 
 
-def interval(value, where):
+def interval(value, where, setting="max_age"):
     m = re.fullmatch(r"([1-9][0-9]*)([smhd])", value)
     if not m:
-        raise SystemExit(f"{where}: max_age {value!r} is not a whole number with s, m, h or d")
+        raise SystemExit(f"{where}: {setting} {value!r} is not a whole number above 0 of the digits 0 to 9 with s, m, "
+                         "h or d")
     return f"{m[1]} {UNITS[m[2]]}"
 
 

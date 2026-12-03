@@ -1,6 +1,6 @@
 [project]
 name = "rowvioli"
-version = "0.5.2"
+version = "0.6.0"
 description = "Mirrors tables from source systems into PostgreSQL, as fresh as each table's maximum age"
 readme = "README.md"
 license = "MIT"
@@ -16,6 +16,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Operating System :: OS Independent",
 ]
 requires-python = ">=3.11"

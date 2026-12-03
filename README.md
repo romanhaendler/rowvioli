@@ -2,7 +2,7 @@
 
 <p align="center"><img src="https://raw.githubusercontent.com/romanhaendler/rowvioli/main/docs/mascot.svg" width="360" alt="Three ravioli in a chain hand little gift parcels from a source database to a sink database"></p>
 
-> **Version 0.5.2.** What is proven and what is not is listed in [docs/measurements.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/measurements.md) and [docs/open-points.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/open-points.md).
+> **Version 0.6.0.** What is proven and what is not is listed in [docs/measurements.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/measurements.md) and [docs/open-points.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/open-points.md).
 
 A program that mirrors tables from source systems into a PostgreSQL target. You say how old each table may be. Workers keep it that fresh, and consumers always see a complete state.
 
@@ -29,13 +29,20 @@ rowvioli work               # on any number of machines, each with a copy of wor
 rowvioli status             # whenever you want to look
 ```
 
+`worker.key` is the private key: do not commit it. Put the line `worker.key` in `.gitignore`; `key new` writes no `.gitignore` itself. `worker.pub` may be committed.
+
 ```
 $ rowvioli status
-source  table             target             max_age  age     due        status   reason
-crm     contacts          raw_crm.contacts   1d       3h      in 50s     failed   62 % of the rows would be deleted, more than max_delete_share = 0.5 allows: the source table may have been replaced or emptied; if so, max_delete_share = 1.0 on the table lets one run through
-erp     public.customers  raw_erp.customers  1h       1h 3m   now        loading  485,000 of about 1,000,000 rows
-erp     public.items      raw_erp.items      1h       40m     in 20m     ok
-erp     public.orders     raw_erp.orders     5m       2m 14s  in 2m 46s  ok
+source  table             target             max_age  age      due         kept     status   reason
+crm     contacts          raw_crm.contacts   1d       3h 14s   now         70.0 %   failed   62 % of the rows would be deleted, more than max_delete_share = 0.5 allows: the source table may have been replaced or emptied; if so, max_delete_share = 1.0 on the table lets one run through
+erp     public.customers  raw_erp.customers  1h       1h 3m    now         90.9 %   loading  484,000 of about 1,000,000 rows
+erp     public.items      raw_erp.items      1h       40m 14s  in 19m 46s  90.9 %   ok
+erp     public.orders     raw_erp.orders     5m       2m 28s   in 2m 32s   100.0 %  ok
+
+$ rowvioli status --check; echo $?    # only what breaks the promise, for cron or a probe; nothing and 0 when all is well
+source  table     target            max_age  age     due  kept    status  reason
+crm     contacts  raw_crm.contacts  1d       3h 15s  now  70.0 %  failed  62 % of the rows would be deleted, more than max_delete_share = 0.5 allows: the source table may have been replaced or emptied; if so, max_delete_share = 1.0 on the table lets one run through
+1
 ```
 
 That is the whole usage. `docker compose up` in [examples/quickstart](https://github.com/romanhaendler/rowvioli/tree/main/examples/quickstart) plays it with a source and a target. There is no schedule, no queue and no job. One table in the target is work list, state and monitoring at once.
@@ -83,8 +90,8 @@ the schema _rowvioli is ready in the target
 applied 1 sources with 1 tables
 2026-11-17 21:02:39 ▶ raw_try.customers started           run 1
 2026-11-17 21:02:39 ✔ raw_try.customers ok          0.5s           +3          ~0          -0
-source  table          target             max_age  age  due    status  reason
-try     customers.csv  raw_try.customers  1h       1s   in 1h  ok
+source  table          target             max_age  age  due    kept     status  reason
+try     customers.csv  raw_try.customers  1h       0s   in 1h  100.0 %  ok
  customer_no | name  | city
 -------------+-------+-------
  1           | Anna  | Bonn
@@ -151,14 +158,14 @@ One file per source under `sources/` names the connector, its connection and eve
 
 ## When a table is loaded
 
-A table is due when it is older than its `max_age`, at a load time it names with `at`, or when somebody asks for it: `rowvioli run erp`, or `requested_at` set in `_rowvioli.tables`. A worker takes a table never tried first, then the most overdue one, reads it into a staging table, checks it, compares it with the mirror inside Postgres and publishes the difference in one transaction. A run that fails changes nothing and is tried again after a pause of 1, 2, 4, 8 minutes and so on, up to `max_age`. Every table with a key also keeps a change log, unless it is switched off, and a view `<table>__history` with every version of a row. When the source drops a column, changes a type or its key, a table with a change log follows it by itself and keeps what was in the change log; the run stops only where a person must decide or an object of a consumer depends on the change, and `_rowvioli.columns__history` says which columns a table had at any moment.
+A table is due when it is older than its `max_age`, at a load time it names with `at`, or when somebody asks for it: `rowvioli run erp`, or `requested_at` set in `_rowvioli.tables`. A worker takes a table never tried first, then the most overdue one, reads it into a staging table, checks it, compares it with the mirror inside Postgres and publishes the difference in one transaction. A run that fails changes nothing and is tried again after a pause of 1, 2, 4, 8 minutes and so on, up to `max_age`. Every table with a key also keeps a change log, unless it is switched off, and a view `<table>__history` with every version of a row. When the source drops a column, changes a type or its key, a table with a change log follows it by itself and keeps what was in the change log; the run stops only where a person must decide or an object of a consumer depends on the change, and `_rowvioli.columns__history` says which columns a table had at any moment. `log_keep` cuts a change log to a time ([docs/definition.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/definition.md)).
 
 - [docs/loading.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/loading.md): when a table is due, a run step by step, the checks before publishing, what a person does by hand, and how workers share the work.
 - [docs/target.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/target.md): the schema `_rowvioli`, the mirror with its change log and history, the comparison, how Postgres counts what is running, and what happens when something fails.
 
 ## Connectors
 
-Four connectors ship: `postgres` in the core, and `file` (CSV, Excel, Parquet, JSON), `odbc` (any ODBC source) and `rest` (flat JSON over HTTP) as extras of the same name. Any other source is a package of its own, and the contract is one function that yields Arrow batches, with three optional names beside it (`tables`, `driver_version`, `catalog`):
+Four connectors ship: `postgres` in the core, and `file` (CSV, Excel, Parquet, JSON, from a directory or from `s3://` object storage), `odbc` (any ODBC source) and `rest` (flat JSON over HTTP) as extras of the same name. Any other source is a package of its own, and the contract is one function that yields Arrow batches, with three optional names beside it (`tables`, `driver_version`, `catalog`):
 
 ```python
 def read(connection: dict, table: str, options: dict) -> Iterator[pyarrow.RecordBatch]:
@@ -170,7 +177,7 @@ def read(connection: dict, table: str, options: dict) -> Iterator[pyarrow.Record
 
 The same command at every size: cron starting `rowvioli run` every minute, `rowvioli work` as a service, or the same on more machines. The definition lives in a repository whose pipeline runs `apply`. A worker has no checkout and no file that describes a source; it brings its connectors, `ROWVIOLI_TARGET_URL` and a copy of `worker.key`. Connections are stored in the target encrypted to that key, so source passwords are on no worker and in no backup in clear text.
 
-There is no web UI; everything a UI needs is in `_rowvioli`: the view `status`, the log `runs` and the column `requested_at` for a load now.
+There is no web UI; everything a UI needs is in `_rowvioli`: the views `status` and `freshness` (the share of the last 30 days a table was within its `max_age`), the log `runs`, the column `requested_at` for a load now and the notification `rowvioli_published` for a consumer that waits for a publish ([docs/target.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/target.md#freshness)).
 
 - [docs/operation.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/operation.md): the definition's repository, a worker as a systemd service and what it says, the target with its rights as SQL, and deploying while loads are running.
 - [docs/connections.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connections.md): connections, TLS, how they are encrypted, where the keys live, rotation, and what this protects against.
@@ -185,9 +192,9 @@ There is no web UI; everything a UI needs is in `_rowvioli`: the view `status`, 
 
 | File | Content |
 |---|---|
-| [docs/definition.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/definition.md) | Defining a source: every setting |
+| [docs/definition.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/definition.md) | Defining a source: every setting (`log_keep` too) |
 | [docs/loading.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/loading.md) | When a table is loaded, a run, checks, what a person does by hand, workers |
-| [docs/target.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/target.md) | Target schema, history, comparing, how Postgres counts, failures |
+| [docs/target.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/target.md) | Target schema, freshness, history, the notification on a publish, comparing, how Postgres counts, failures |
 | [docs/connections.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connections.md) | Connections, TLS, encryption and keys |
 | [docs/commands.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/commands.md) | Every command |
 | [docs/operation.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/operation.md) | The definition's repository, workers, the target and its rights, deploying |
