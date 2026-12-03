@@ -1,6 +1,13 @@
 # Signatures: a change log that can prove nobody touched it
 
-Status: needs-triage
+Status: wontfix
+
+Not needed at present (owner, 2026-12-03): no user or auditor asks for it, it protects only against a writer of the
+target without the worker key, it needs a place outside the target to hold its promise, and it costs 30 to 40 % on a
+first load and new stops. The concept stays as groundwork; a concrete demand is what would revive it. Three gaps
+found after this was written are not worked in: a run should stop where a table has signatures and no change log,
+`sign` should show what `verify` would report before it signs, and a new major version of PostgreSQL may change a
+type's text form (verify before the upgrade, sign after).
 
 Written 2026-12-03 for the owner, who asked for a concept of "audit safety" worked out to the last pitfall. Based on
 0.6.0 (`32e8ff6`). Every number and every "tried" below is from that day, against the released program in a

@@ -1,6 +1,9 @@
 # As of: every mirror at any moment, by one setting
 
-Status: needs-triage
+Status: wontfix
+
+Not needed at present (owner, 2026-12-03). The concept stays as groundwork; a consumer who asks for a report at a
+past moment is what would revive it.
 
 Written 2026-12-03 for the owner, who kept this idea and asked for a concept worked out to the last pitfall. Based on
 0.6.0 (`32e8ff6`). Every number and every "tried" below is from that day, against the released program in a
