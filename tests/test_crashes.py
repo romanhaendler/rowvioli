@@ -11,7 +11,7 @@ from datetime import timedelta
 import psycopg
 import pytest
 
-from conftest import until
+from conftest import one_run, until
 from test_run import apply, definition, ok, rows
 
 
@@ -138,8 +138,7 @@ def test_a_worker_killed_hard_takes_its_runs_with_it(slow):
         holder.execute("lock table raw_erp.slow in access exclusive mode")
         worker = slow.start("work")
         until(lambda: waiting_on(slow, "raw_erp.slow"))
-        [run] = [int(x) for x in subprocess.run(["pgrep", "-P", str(worker.pid)], capture_output=True,
-                                                 text=True).stdout.split()]
+        run = one_run(worker)
         worker.kill()
         worker.wait()
         until(lambda: not alive(run))

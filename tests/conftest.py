@@ -155,6 +155,15 @@ def rv(servers, tmp_path):
         _query(_url(name), f"DROP DATABASE {db} WITH (FORCE)")
 
 
+def one_run(worker):
+    """The pid of the worker's one run process. A slow machine may show two for a moment: the worker starts another
+    while the first has not claimed yet, and that one finds nothing to claim and ends."""
+    def one():
+        pids = subprocess.run(["pgrep", "-P", str(worker.pid)], capture_output=True, text=True).stdout.split()
+        return int(pids[0]) if len(pids) == 1 else None
+    return until(one)
+
+
 def until(check, timeout=10):
     end = time.monotonic() + timeout
     while not (value := check()):
