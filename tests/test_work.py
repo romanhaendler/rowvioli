@@ -17,7 +17,7 @@ import uuid
 import psycopg
 import pytest
 from rowvioli import work
-from conftest import HOST, IMAGE, ROWVIOLI, _query, _wait, until
+from conftest import HOST, IMAGE, ROWVIOLI, _query, _wait, one_run, until
 from test_run import apply, ok, run
 
 COLOUR = {"NO_COLOR": "", "TERM": "xterm", "JOURNAL_STREAM": ""}  # the defaults, whatever the shell has set
@@ -189,7 +189,7 @@ def test_ctrl_c_ends_the_worker_with_one_line_130_and_no_run_process_left(ready,
                               stderr=subprocess.PIPE, text=True, start_new_session=True)
     ready.started.append(worker)
     until(lambda: ready.target("select status from _rowvioli.status") == [("loading",)])
-    [run] = [int(x) for x in subprocess.run(["pgrep", "-P", str(worker.pid)], capture_output=True, text=True).stdout.split()]
+    run = one_run(worker)
     time.sleep(1)  # the run is inside its source read, where the driver's own SIGINT handler would cancel it
     os.killpg(worker.pid, signal.SIGINT)  # as a terminal does: to the whole foreground process group
     assert worker.wait(timeout=10) == 130
@@ -207,7 +207,7 @@ def test_sigterm_ends_run_with_one_line_143_and_no_run_process_left(ready):
     apply(ready, source(ready, "erp", "", '"public.hanging" = { key = ["id"] }'))
     worker = ready.start("run")
     until(lambda: ready.target("select status from _rowvioli.status") == [("loading",)])
-    [run] = [int(x) for x in subprocess.run(["pgrep", "-P", str(worker.pid)], capture_output=True, text=True).stdout.split()]
+    run = one_run(worker)
     worker.send_signal(signal.SIGTERM)
     assert worker.wait(timeout=10) == 143
     err = worker.stderr.read()
@@ -285,8 +285,7 @@ def test_a_run_whose_target_restarts_ends_within_seconds_and_the_table_loads_aga
         assert ready.run("apply", "sources", env=env).returncode == 0
         worker = ready.start("work", env=env)
         until(lambda: _query(url, "select status from _rowvioli.status") == [("loading",)])
-        [run] = [int(x) for x in subprocess.run(["pgrep", "-P", str(worker.pid)], capture_output=True,
-                                                 text=True).stdout.split()]
+        run = one_run(worker)
         subprocess.run(["docker", "restart", name], check=True, capture_output=True)
         until(lambda: not alive(run), timeout=10)  # the source would hold it for a minute
         _wait(url)
