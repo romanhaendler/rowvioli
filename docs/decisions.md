@@ -40,7 +40,7 @@ The first idea was a very fast Rust program. The discussion showed that speed wa
 
 **Why.** Every mode is a code path of its own with its own edge cases. One path can be tested completely.
 
-**Price.** The initial load writes twice (staging table, then mirror). Tables without a key are deleted and re-inserted on every run, which bloats the table until autovacuum has cleaned up.
+**Price.** The initial load writes twice (staging table, then mirror). Tables without a key are deleted and re-inserted on every run, which bloats the table until autovacuum has cleaned up. (Changed by decision 59: they are compared too.)
 
 **Rejected.**
 - *Swapping tables by renaming or attaching a partition.* Needs an exclusive lock that long-reading consumers block, and breaks dependent views.
@@ -882,6 +882,20 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 - *The bound as a setting.* A second bound beside `max_seconds`, for what the keepalive already decides.
 
 **Evidence.** `tests/test_work.py`, `tests/test_crashes.py`; `experiments/10_interrupt.py` and its findings in `.scratch/after-0.5.2/issues/01-experiment-interrupting-a-run.md`.
+
+## 59. Without a key, the whole row is the key, and a row may occur more than once
+
+**Decision.** A table without a key takes the path of every table with a key: staged, compared before the transaction, changed by its difference. The comparison groups staging table and mirror by every column and counts the copies on each side; publishing deletes the surplus copies, each by its place in the mirror checked against its values, and inserts the missing ones. Duplicates and NULLs need no rule of their own: copies are counted and NULLs count as equal. The counts of a run are the copies added as inserted and the copies taken away as deleted, none updated. A mirror moved in between (`VACUUM FULL`, a row deleted by hand) fails the run and publishes nothing; the next run compares again. When the diff takes away more than half of the mirror's rows, the transaction deletes all rows and inserts the staging table, as before, and reports the counts as before. `max_delete_share` still counts the shrinkage, the rows of the mirror minus the rows read. There is no new setting and no new object in the target. This replaces the price of decision 4 and the price of decision 3 for tables without a key; decision 54's replace of the mirror under a changed key stays.
+
+**Why.** Deleting and inserting the whole table on every run left the mirror at up to twice its data, and at every run's whole size while a long query, an open transaction or a standby held vacuum back; it wrote the whole table to WAL whether anything changed or not, and kept the publishing transaction as long as the delete and the insert. Users load large tables without a key often. With the whole row as the key, decision 3's one flow holds for every table.
+
+**Price.** A comparison of every column that the replace did not make: at 10⁷ rows with 1 % changed about twice the CPU time (26.2 s against 13.3 s of today's replace) and 30.4 s a run against 26.7 s with its vacuum; the keyed diff alone takes 18.7 s. A table whose rows all change on every run pays the comparison and then today's replace, and stays at up to twice its size: no way of loading it keeps every reader's view and leaves no dead rows. Whoever has such a table names a key where one exists, or sets `autovacuum_vacuum_cost_delay = 0` on the mirror; the program sets no storage parameter and runs no `VACUUM`. A table without a key still has no change log and no history.
+
+**Rejected.**
+- *`TRUNCATE`, a swap by rename or by partitions.* Each shows an older snapshot an empty table, or breaks what consumers put on the mirror (decision 55).
+- *A word in the definition that skips the comparison for a table that changes entirely.* Its cost is accepted until a user has such a table at a size that hurts.
+
+**Evidence.** Experiment 18 of `docs/measurements.md`, at 10⁷ rows with 1 % changed: a fifth of the WAL (0.8 GB against 3.9 GB), 4.2 GB written against 10.3 GB, a transaction of 2.6 s against 16.3 s, a mirror of 1.65 GB that keeps its size against 3.29 GB; nothing changed writes nothing to the mirror. Five runs under a held snapshot took a mirror of 164 MB to 983 MB. `.scratch/keyless-bloat/research.md`.
 
 ## Corrections after the prototype
 

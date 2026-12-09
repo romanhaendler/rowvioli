@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Changed:
+
+- A table without a key is no longer deleted and inserted as a whole on every run: the whole row is the key, a row may occur more than once, and a run changes the mirror by the difference in copies of each row. A run in which nothing changed writes nothing to the mirror; at 10⁷ rows with 1 % changed it writes a fifth of the WAL and its transaction lasts 2.6 s instead of 16.3 s, at about twice the CPU time. The counts change with it: `inserted` and `deleted` are the copies added and taken away, where they were the whole table in and out, and a consumer's trigger on such a mirror fires for the rows that changed. A run that finds more than half of the mirror's rows gone publishes as before. A table whose rows all change on every run stays at up to twice its size (decision 59).
+
 ## 0.6.0 (2026-12-03)
 
 Added:
