@@ -2,7 +2,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Sonnet
 
@@ -22,3 +22,5 @@ The care goes into two places: the delete reaches each row directly (a test hold
 - [ ] No documents in this ticket (ticket 02), except a new reason where the code's own list of reasons needs it.
 
 ## Comments
+
+Resolved on branch `keyless-bloat`, from kb-01 (d149b44). Review fixes from kb-fix, shakedown fixes from kb-shake (`.scratch/shakedown/fourteenth-run.md`). The tests stand in one new file, `tests/test_keyless.py`, not in the files of their prior art; a rewrite of the mirror is tested with `ALTER COLUMN TYPE` under a held lock instead of `VACUUM FULL`; a key taken away is pinned as it behaves today, with and without a change log.

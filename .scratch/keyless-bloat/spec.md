@@ -1,6 +1,6 @@
 # Tables without a key: changed by their difference, not replaced
 
-Status: ready-for-agent
+Status: resolved (in 0.7.0 on branch `keyless-bloat`, tickets 01 and 02 of this directory)
 
 Written 2026-12-09. The owner accepted the recommendations of the proposal on that day; they are the decisions below. The evidence is `research.md` in this folder and experiment 18 in `docs/measurements.md`.
 

@@ -2,7 +2,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Model:** Sonnet
 
@@ -24,3 +24,5 @@ The second row of the spec's "Who implements".
 - [ ] No change to the program or its tests. The tests of the documents (`tests/test_guide.py` and the like) pass.
 
 ## Comments
+
+Resolved on branch `keyless-bloat`, from kb-02 (3f414c9): decision 59. Review fixes from kb-fix, shakedown fixes from kb-shake. The price decision 59 replaces is decision 3's; decision 4's (no change log) still holds, the spec named 4 by a slip. The experiment is section 18 of `docs/measurements.md` and number 12 under `experiments/`.
