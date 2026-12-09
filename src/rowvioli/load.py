@@ -115,10 +115,10 @@ def load(conn, t):
                  f"{' and '.join(plan['gone'])}; raise max_seconds once, until a run has written them"
                  if plan["gone"] else None)
     with long(t["long"]):
-        # a table without a key is compared as a bag of rows; a widened column rewrites the mirror and moves its rows
+        # without a key: compared by the copies of its rows, unless a widened column rewrites the mirror and moves them
         counts = diff(conn, t, staged, mirror, plan) if t["key"] or mirror and not plan["key"] and not plan["widen"] \
             else None
-    if mirror:  # under another key the mirror is replaced as a whole, and only its shrinkage counts
+    if mirror:  # without a key or under another key the mirror may be replaced as a whole: only its shrinkage counts
         before = check_delete_share(conn, t, rows_read, None if plan["key"] or not t["key"] else counts)
         if not t["key"] and counts and counts["deleted"] * 2 > before:  # more than half goes: one delete is cheaper
             counts = None
@@ -734,6 +734,12 @@ def odd(batch, connector):
     return Exception(f'connector "{connector}" delivered {what}, which the contract does not allow')
 
 
+def spare(columns, *wanted):
+    """The helper names of a statement, each as wanted unless a column has it: then underscores are added."""
+    taken = {c for c, _ in columns}
+    return [w + "_" * next(i for i in range(len(taken) + 1) if w + "_" * i not in taken) for w in wanted]
+
+
 def diff(conn, t, staged, mirror, plan):
     """Step 5, by the plan (decision 54): the rows that differ into the TEMP table _diff (docs/target.md "Comparing in
     the target"), over the columns of staging table and mirror together, every column list by name. Returns the
@@ -751,13 +757,14 @@ def diff(conn, t, staged, mirror, plan):
                   else f"NULL::{type}" for c, type in columns)
     if not t["key"]:  # the whole row is the key: the copies of every row on each side, and where the mirror's lie
         names = ", ".join(quote(c) for c, _ in columns)
+        n, ctids, side, ctid = spare(columns, "_n", "_ctids", "_side", "_ctid")
         sql(conn, f"""CREATE TEMP TABLE _diff AS
-            SELECT {names}, sum(_side) AS _n, array_agg(_ctid) FILTER (WHERE _side < 0) AS _ctids
+            SELECT {names}, sum({side}) AS {n}, array_agg({ctid}) FILTER (WHERE {side} < 0) AS {ctids}
               FROM (SELECT {s}, 1, NULL::tid FROM _stage s
-                    UNION ALL SELECT {m}, -1, ctid FROM ONLY {t['mirror']} m) b ({names}, _side, _ctid)
-             GROUP BY {names} HAVING sum(_side) <> 0""")
-        [(inserted, deleted)] = sql(conn, "SELECT coalesce(sum(_n) FILTER (WHERE _n > 0), 0), "
-                                          "coalesce(-sum(_n) FILTER (WHERE _n < 0), 0) FROM _diff")
+                    UNION ALL SELECT {m}, -1, ctid FROM ONLY {t['mirror']} m) b ({names}, {side}, {ctid})
+             GROUP BY {names} HAVING sum({side}) <> 0""")
+        [(inserted, deleted)] = sql(conn, f"SELECT coalesce(sum({n}) FILTER (WHERE {n} > 0), 0), "
+                                          f"coalesce(-sum({n}) FILTER (WHERE {n} < 0), 0) FROM _diff")
         return {"inserted": int(inserted), "updated": 0, "deleted": int(deleted)}
     first = quote(read.get(t["key"][0], t["key"][0]))
     on = " AND ".join(f"s.{quote(k)} = m.{quote(read.get(k, k))}" for k in t["key"])
@@ -825,17 +832,20 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         # the counts are the mirror's: a U only the change log gets, for a column that went, updates no row of it
         counts = {**counts, "updated": updated + inserted - counts["inserted"]}
     elif not t["key"] and counts:  # the copies the diff named, each by its place in the mirror, checked by its values
-        mine, theirs = (", ".join(f"{a}.{quote(c)}" for c, _ in staged) for a in "md")
+        n, ctids, ctid, i = spare(staged, "_n", "_ctids", "_ctid", "_i")
+        mirrors, diffs = (", ".join(f"{a}.{quote(c)}" for c, _ in staged) for a in "md")
         sql(conn, "SET LOCAL enable_hashjoin = off")  # else the planner reads the whole mirror for a few rows
         sql(conn, "SET LOCAL enable_mergejoin = off")
         deleted = rowcount(conn, f"""DELETE FROM ONLY {t['mirror']} m USING
-            (SELECT {names}, unnest(_ctids[1:(-_n)::int]) AS _ctid FROM _diff WHERE _n < 0) d
-             WHERE m.ctid = d._ctid AND ROW({mine}) IS NOT DISTINCT FROM ROW({theirs})""")
+            (SELECT {names}, unnest({ctids}[1:(-{n})::int]) AS {ctid} FROM _diff WHERE {n} < 0) d
+             WHERE m.ctid = d.{ctid} AND ROW({mirrors}) IS NOT DISTINCT FROM ROW({diffs})""")
+        sql(conn, "RESET enable_hashjoin")  # the insert, a consumer's trigger and the deferred checks plan as ever
+        sql(conn, "RESET enable_mergejoin")
         if deleted != counts["deleted"]:
             raise Exception(f"the mirror of {t['name']} was changed or rewritten while this run compared; nothing "
                             "was published, the next run compares again")
-        sql(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series(1, _n) WHERE _n > 0")
-    else:  # without a key, or under another key (decision 54): replaced as a whole
+        sql(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series(1, {n}) AS _g({i}) WHERE {n} > 0")
+    else:  # a first run, a widened column, more than half gone without a key, or under another key (decision 54): replaced as a whole
         deleted = rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
         counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _stage"),
                   "updated": 0, "deleted": deleted}
