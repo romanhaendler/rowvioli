@@ -834,17 +834,20 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     elif not t["key"] and counts:  # the copies the diff named, each by its place in the mirror, checked by its values
         n, ctids, ctid, i = spare(staged, "_n", "_ctids", "_ctid", "_i")
         mirrors, diffs = (", ".join(f"{a}.{quote(c)}" for c, _ in staged) for a in "md")
-        sql(conn, "SET LOCAL enable_hashjoin = off")  # else the planner reads the whole mirror for a few rows
-        sql(conn, "SET LOCAL enable_mergejoin = off")
-        deleted = rowcount(conn, f"""DELETE FROM ONLY {t['mirror']} m USING
-            (SELECT {names}, unnest({ctids}[1:(-{n})::int]) AS {ctid} FROM _diff WHERE {n} < 0) d
-             WHERE m.ctid = d.{ctid} AND ROW({mirrors}) IS NOT DISTINCT FROM ROW({diffs})""")
-        sql(conn, "RESET enable_hashjoin")  # the insert, a consumer's trigger and the deferred checks plan as ever
-        sql(conn, "RESET enable_mergejoin")
+        deleted = 0
+        if counts["deleted"]:  # a run that takes no copies away sends no empty DELETE: a statement trigger would fire
+            sql(conn, "SET LOCAL enable_hashjoin = off")  # else the planner reads the whole mirror for a few rows
+            sql(conn, "SET LOCAL enable_mergejoin = off")
+            deleted = rowcount(conn, f"""DELETE FROM ONLY {t['mirror']} m USING
+                (SELECT {names}, unnest({ctids}[1:(-{n})::int]) AS {ctid} FROM _diff WHERE {n} < 0) d
+                 WHERE m.ctid = d.{ctid} AND ROW({mirrors}) IS NOT DISTINCT FROM ROW({diffs})""")
+            sql(conn, "RESET enable_hashjoin")  # the insert, a consumer's trigger and the deferred checks plan as ever
+            sql(conn, "RESET enable_mergejoin")
         if deleted != counts["deleted"]:
             raise Exception(f"the mirror of {t['name']} was changed or rewritten while this run compared; nothing "
                             "was published, the next run compares again")
-        sql(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series(1, {n}) AS _g({i}) WHERE {n} > 0")
+        if counts["inserted"]:
+            sql(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series(1, {n}) AS _g({i}) WHERE {n} > 0")
     else:  # a first run, a widened column, more than half gone without a key, or under another key (decision 54): replaced as a whole
         deleted = rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
         counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _stage"),
@@ -1480,14 +1483,14 @@ def unseen(c):
     return bool(CONTROL.match(c)) or unicodedata.category(c) == "Cf"
 
 
-def reason_line(values, e, step, source=None, name=None):
+def reason_line(values, e, step, source=None, name=None, keyless=False):
     """The reason as it is stored, shown and logged: the first line of the driver's message without its wrapper,
     joined with the next when it ends in a colon, without a value of a row (VALUE), scrubbed last, so that a password
     that occurs in the wrapper (`x`, `query`) does not keep the wrapper from being cut. A message that holds a
     traceback gives the text before it, or the exception's own line (the traceback's last) when nothing is before it;
     ADBC cuts long messages, so the end may be missing. A line saying so, with the exception's type, when there is no
     message. A database's message that may hold a row's value is withheld (withheld); `source` is the source table,
-    `name` the source's."""
+    `name` the source's; `keyless`: the table has no key."""
     if reason := withheld(e, step, source, name):
         return scrub(values, "".join("?" if unseen(c) else c for c in reason))
     # first only a value with a line break or another control character, which the cut and the ? would break up
@@ -1519,6 +1522,9 @@ def reason_line(values, e, step, source=None, name=None):
                  "again")
     if step == "publishing":  # a row of the mirror is updated in place, deleted only where the source deleted it
         line = re.sub(r'^update or delete on table "[^"]*" violates foreign key constraint "[^"]*" on table ("[^"]*")$',
+                      r"\g<0>: the source deleted a row that table \1 refers to, or changed a column of it, which "
+                      "deletes and inserts a row of a table without a key; delete the rows there that refer to it, or "
+                      "name a key for the table, which updates the row in place" if keyless else
                       r"\g<0>: the source deleted a row that table \1 refers to, or changed the value it refers to; "
                       "delete the rows there that refer to it, or give the constraint ON DELETE CASCADE or ON DELETE "
                       "SET NULL (ON UPDATE CASCADE for a changed value)", line)
@@ -1717,7 +1723,7 @@ def main(worker, source, table):
         answer = load(conn, t)
     except BaseException as e:  # everything, so no unscrubbed traceback reaches stderr (open point F4)
         answer = {"reason": reason_line(t.get("values", []), e, t.get("step", "claiming"), t.get("source_table"),
-                                       t.get("source"))}
+                                       t.get("source"), not t.get("key"))}
     if "reason" in answer:  # outside the except, so a failing fail() cannot print the unscrubbed error with it
         try:
             answer = fail(conn, t, "worker lost" if ORPHANED else answer["reason"])
