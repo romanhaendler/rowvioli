@@ -227,6 +227,22 @@ All in one new script, `experiments/12_keyless.sql` (and `12_keyless.sh` for the
 6. **Found on the way, not about keyless tables.** A widening that rewrites the mirror (`integer` to `bigint`, decision 54) is a rewriting `ALTER TABLE`, which is not MVCC-safe (F11): a `REPEATABLE READ` reader that had not yet read the mirror sees it empty after that run. `docs/target.md` speaks of readers locked out during a widening but not of this. Worth a sentence in the docs?
 7. **The supported versions.** The repo states none. 14 is out of support since 2026-11-12. Name 15 to 19 in the README? Nothing in this design needs more than 14.
 
+## Measured on 2026-12-09
+
+`docs/measurements.md`, section 18, has the numbers (`experiments/12_keyless.sh`, 10⁶ rows, Postgres 16; 10⁷ rows were not run, Docker's disk was too small). Against what this file expected:
+
+- **The gain is in what is written, not in time.** Expected: a comparison "of the order of the keyed diff" that replaces a long transaction. Measured: the bag diff takes 1.8 to 2.1 times the keyed diff, and a run takes 1.9 s instead of 1.1 s at 1 % changed. The transaction shrinks from 1.1 s to 0.1 s.
+- **A table that changes entirely is worse off than expected.** "Gains nothing and pays the comparison on top" understated it: 6.5 s against 1.1 s, since deleting by `ctid` and inserting from the diff are each slower than today's statements. A run that finds most rows changed could publish as today (delete all, insert the staging table) at 2.7 s + 1.1 s; whether that second path is worth its rule is question 8 below.
+- **WAL is not proportional to the changed rows.** 1 % changed wrote 21 % of a full replace, because the changed rows were spread over half the pages and a checkpoint stood before the run. Nothing changed wrote 4 kB.
+- **F4 is settled:** with autovacuum between the runs the file swings between N and 2N. Under a held snapshot it grows by N per run (6 N after five runs) and keeps that size after the snapshot is gone.
+- **M3 is settled against the second pass:** `min(ctid)` plus a second pass does not finish when duplicates change (cancelled after 120 s at 10,000 groups). `array_agg` works in every case and costs 0.6 s more in the diff and 0.4 s more in the delete at 10⁶ rows. A cheaper way to number the copies (a window over the mirror's side) was not tried.
+- **M4:** the delete by `ctid` took 0.08 s for 11,000 rows and 1.99 s for 10⁶; with the array shape Postgres chose a nested loop and took 0.49 s for 11,000.
+- **M5:** 900 columns cost 9.2 s per 100,000 rows, against 5.7 s for the row comparison.
+- **M7 and M8:** the view follows the renamed table; 15 and 19 behave as 16, 19 is faster.
+- **Not measured:** 10⁷ rows (M1 and M2 at that size, and whether autovacuum keeps up every 5 minutes), a reader beside the runs (M6), the steady size of the bag series, rows changed side by side.
+
+Question 8 for the owner: one path, or a second one for a run in which most rows changed?
+
 ## Could not be settled by reading
 
 - Whether a delete-all table settles at 2N or swings between N and 2N through vacuum's truncation (F4, M1).

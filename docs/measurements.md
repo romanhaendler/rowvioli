@@ -360,6 +360,44 @@ Under load (2026-11-24, the review of ticket 15 of schema changes at commit 8946
 
 Limitations: one series each, one table shape, one size; how the lock grows with the rows was not measured.
 
+## 18. A table without a key: replaced as a whole against changed by the difference of two bags
+
+`experiments/12_keyless.sh` with `12_keyless*.sql`, 2026-12-09, for `.scratch/keyless-bloat/research.md`; the log is `.scratch/keyless-bloat/12_keyless.log`. `postgres:16-alpine`, 2 CPUs, 4 GB, `work_mem` 256 MB, `autovacuum_naptime` 15 s. The mirror is the 16-column table without a key or index, 10⁶ rows, 164 MB; the staging table is a TEMP table. A change set of p % is p % of the rows with another value, 0.1 % gone and 0.1 % new. A `CHECKPOINT` stands before every step that writes, so every page changed is written to WAL whole once. The "bag diff" groups staging and mirror by every column and keeps the groups whose counts differ; its publishing deletes by `ctid` with a check of the row's values and inserts the rest. Every case with a publishing compared mirror and staging afterwards with `EXCEPT ALL` both ways: equal in all of them.
+
+Today's way, `DELETE` all and `INSERT` all in one transaction: 1.10 s (0.39 s and 0.70 s), 404 MB of WAL, and the table is 328 MB afterwards. The vacuum after it takes 0.19 s and 9 MB of WAL and leaves it at 328 MB.
+
+The bag diff, with the first row of a group's `ctid`s taken by `min` and the others fetched in a second pass:
+
+| Rows changed | Bag diff, before the transaction | Publishing transaction | WAL | Table afterwards | The keyed diff on the same rows |
+|---|---|---|---|---|---|
+| 0 % | 1.93 s | 0.001 s | 4 kB | 164 MB | 0.98 s |
+| 1 % | 1.81 s | 0.10 s | 84 MB | 165 MB | 1.00 s |
+| 10 % | 1.87 s | 0.43 s | 120 MB | 177 MB | 1.01 s |
+| 100 % | 2.74 s | 3.76 s | 380 MB | 297 MB | 1.28 s |
+
+- **A run takes longer, not shorter.** At 1 % changed 1.9 s against today's 1.1 s; at 100 % 6.5 s against 1.1 s, since the delete by `ctid` (1.99 s) and the insert from the diff (1.75 s) are both slower than today's two statements. The bag diff costs 1.8 to 2.1 times the keyed diff.
+- **The transaction is short.** 0.10 s at 1 % against 1.10 s.
+- **WAL does not follow the rows.** 1 % of the rows changed write 21 % of today's WAL: the changed rows lie on about every second page, and each page is logged whole after the checkpoint. This is the worst spread; rows changed side by side would write less. Not measured.
+- **`work_mem` 4 MB:** bag diff 2.44 s, publishing 0.13 s at 1 %.
+- **The `ctid`s as an array** (`array_agg` in one pass, 1 %): bag diff 2.39 s, publishing 0.50 s, the delete with a nested loop over the array.
+- **Duplicates** (10 % of the rows twice, 1 % changed): with the array 3.32 s and 0.47 s. With `min` and a second pass the second pass was cancelled after 120 s: it joins 10,000 groups to the mirror by `IS NOT DISTINCT FROM` on every column, which no hash join can carry. The second pass as written is no option.
+- **900 columns**, 30,000 rows (234 MB, shortened for the disk): bag diff 2.8 s, 9.2 s per 100,000 rows against the row comparison's 5.7 s (experiment 2).
+- **Versions**, 1 % changed: 15 takes 2.50 s and 0.12 s, 19 takes 1.30 s and 0.10 s; WAL 84 MB on both.
+- **A swap by rename:** a view keeps reading the renamed table, and `DROP TABLE` of it is refused.
+
+The size of the mirror over 13 runs, 30 s apart, the last five with a `REPEATABLE READ` transaction open in another session that had not read the mirror; the bag series changes 1 % of the rows in every run:
+
+| | Replaced as a whole | Bag diff |
+|---|---|---|
+| Runs 1 to 8 | 328 MB and 164 MB in turn | 165 MB rising to 174 MB |
+| Runs 9 to 13, snapshot held | 328, 492, 655, 819, 983 MB | 176 MB rising to 181 MB |
+| 60 s after the snapshot is let go | 983 MB, no dead row left | 181 MB |
+| A run | 1.1 to 1.6 s | 2.0 s, of which 0.05 s in the transaction |
+
+Replaced as a whole and with autovacuum in between, the file swings between once and twice the data: every second vacuum finds the free half at the end and cuts it off. With a snapshot held it grows by the whole table per run, and stays that large when the snapshot is gone, since the rows then lie at the end of the file. In the bag series autovacuum never ran: 130,000 dead rows are below its threshold of 200,050, so the series ended before its steady size showed.
+
+Limitations: every number is a single measurement. 10⁷ rows were not run: Docker's disk had 4.7 GB free and that case needs about 13 GB, so it is not known whether the grouping spills and how the times grow. Neither was a reader beside the runs, nor rows changed side by side, nor a run of the bag series long enough for autovacuum.
+
 ## Summary
 
 | Claim | Evidence |
@@ -379,3 +417,4 @@ Limitations: one series each, one table shape, one size; how the lock grows with
 | A whole run on 300 columns costs no more per cell than on 8; 100,000 rows take about 11 s, three times the rows 3.5 times as long, and the read from the source is most of it | experiment 15 |
 | The first run after the upgrade reads a change log under two keys at about 0.6 s per million rows | experiment 16 |
 | A change of columns of a mirror of 500,000 rows locks out its readers for 1.4 to 3.4 s; under load no run failed on a lock and no reader waited longer than 0.32 s | experiment 17 |
+| A table without a key changed by the difference of two bags writes 4 kB of WAL when nothing changed and 21 % of a full replace when 1 % did, keeps its size where a replace doubles it or, under a held snapshot, adds the whole table per run; a run takes 1.7 times as long at 1 % changed and 6 times at 100 % | experiment 18 |

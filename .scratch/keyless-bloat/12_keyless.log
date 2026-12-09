@@ -1,0 +1,1353 @@
+=== experiment 12 full, image postgres:16-alpine, Mi.  9 Dez. 2026 19:37:46 CET
+FREE start: host_gb=82 container_mb=4794
+=== CASE n=1000000 pct=0 dup=0 replace=1 verify=1 shape=min PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes  | m_rows  | stage_rows 
+-----------+---------+------------
+ 163840000 | 1000000 |    1000000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1590.802 ms (00:01.591)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 338.360 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+      0 |           |          
+(1 row)
+
+== keyed diff, for reference
+Time: 980.279 ms
+== bag publish
+Time: 0.023 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=0.005..0.006 rows=0 loops=1)
+   ->  Nested Loop (actual time=0.005..0.005 rows=0 loops=1)
+         ->  Append (actual time=0.004..0.005 rows=0 loops=1)
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.002..0.002 rows=0 loops=1)
+                     ->  Seq Scan on _diff (actual time=0.001..0.001 rows=0 loops=1)
+                           Filter: (_n = '-1'::integer)
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.002..0.002 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.002..0.002 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.001..0.001 rows=0 loops=1)
+         ->  Tid Scan on m (never executed)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+ Planning:
+   Buffers: shared hit=131 read=2
+ Planning Time: 0.483 ms
+ Execution Time: 0.235 ms
+(16 rows)
+
+Time: 1.186 ms
+Time: 0.159 ms
+Time: 0.026 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+      4448 | 163840000
+(1 row)
+
+== verify: both counts must be 0
+only_in_m=0 only_in_stage=0
+verify ok
+== replace as today
+Time: 0.021 ms
+Time: 392.412 ms
+Time: 703.901 ms
+Time: 4.713 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+ 404256456 | 327671808
+(1 row)
+
+== vacuum after replace
+Time: 188.259 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   8846736 | 327671808
+(1 row)
+
+RESULT n=1000000 pct=0 dup=0 shape=min replace=1 verify=1
+  m_bytes  | m_rows  
+-----------+---------
+ 327671808 | 1000000
+(1 row)
+
+=== CASE n=1000000 pct=1 dup=0 replace=0 verify=1 shape=min PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes  | m_rows  | stage_rows 
+-----------+---------+------------
+ 163840000 | 1000000 |    1000000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1471.751 ms (00:01.472)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 338.992 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  22000 |     11000 |     11000
+(1 row)
+
+== keyed diff, for reference
+Time: 1004.668 ms (00:01.005)
+== bag publish
+Time: 0.022 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=80.892..80.894 rows=0 loops=1)
+   Buffers: shared hit=29388 read=2613 dirtied=10002, local read=448
+   ->  Nested Loop (actual time=0.018..28.744 rows=11000 loops=1)
+         Buffers: shared hit=8388 read=2612, local read=448
+         ->  Append (actual time=0.011..6.799 rows=11000 loops=1)
+               Buffers: local read=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.011..6.171 rows=11000 loops=1)
+                     Buffers: local read=448
+                     ->  Seq Scan on _diff (actual time=0.009..3.696 rows=11000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 11000
+                           Buffers: local read=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.005..0.005 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.005..0.005 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.004..0.004 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.002..0.002 rows=1 loops=11000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=8388 read=2612
+ Planning:
+   Buffers: shared hit=131 read=2
+ Planning Time: 0.478 ms
+ Execution Time: 81.069 ms
+(23 rows)
+
+Time: 82.047 ms
+Time: 10.133 ms
+Time: 5.668 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+  84224984 | 165265408
+(1 row)
+
+== verify: both counts must be 0
+only_in_m=0 only_in_stage=0
+verify ok
+RESULT n=1000000 pct=1 dup=0 shape=min replace=0 verify=1
+  m_bytes  | m_rows  
+-----------+---------
+ 165265408 | 1000000
+(1 row)
+
+=== CASE n=1000000 pct=1 dup=0 replace=0 verify=1 shape=array PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes  | m_rows  | stage_rows 
+-----------+---------+------------
+ 163840000 | 1000000 |    1000000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 2393.865 ms (00:02.394)
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  22000 |     11000 |     11000
+(1 row)
+
+== keyed diff, for reference
+Time: 990.534 ms
+== bag publish
+Time: 0.029 ms
+                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=481.707..481.708 rows=0 loops=1)
+   Buffers: shared hit=35311 read=5690 dirtied=10002, local read=512
+   ->  Hash Join (actual time=282.635..303.592 rows=11000 loops=1)
+         Hash Cond: (d._ctid = m.ctid)
+         Join Filter: ((NOT (m.id IS DISTINCT FROM d.id)) AND (NOT (m.linenr IS DISTINCT FROM d.linenr)) AND (NOT (m.part IS DISTINCT FROM d.part)) AND (NOT (m.supp IS DISTINCT FROM d.supp)) AND (NOT (m.qty IS DISTINCT FROM d.qty)) AND (NOT (m.price IS DISTINCT FROM d.price)) AND (NOT (m.disc IS DISTINCT FROM d.disc)) AND (NOT (m.tax IS DISTINCT FROM d.tax)) AND (NOT (m.flag IS DISTINCT FROM d.flag)) AND (NOT (m.status IS DISTINCT FROM d.status)) AND (NOT (m.ship IS DISTINCT FROM d.ship)) AND (NOT (m.commitd IS DISTINCT FROM d.commitd)) AND (NOT (m.receipt IS DISTINCT FROM d.receipt)) AND (NOT (m.instr IS DISTINCT FROM d.instr)) AND (NOT (m.mode IS DISTINCT FROM d.mode)) AND (NOT (m.comment IS DISTINCT FROM d.comment)))
+         Buffers: shared hit=16196 read=3804, local read=512
+         ->  Subquery Scan on d (actual time=0.084..10.800 rows=11000 loops=1)
+               Buffers: local read=512
+               ->  ProjectSet (actual time=0.010..7.971 rows=11000 loops=1)
+                     Buffers: local read=512
+                     ->  Seq Scan on _diff (actual time=0.007..4.350 rows=11000 loops=1)
+                           Filter: (_n < 0)
+                           Rows Removed by Filter: 11000
+                           Buffers: local read=512
+         ->  Hash (actual time=282.159..282.160 rows=1000000 loops=1)
+               Buckets: 1048576  Batches: 1  Memory Usage: 172593kB
+               Buffers: shared hit=16196 read=3804
+               ->  Seq Scan on m (actual time=0.004..104.094 rows=1000000 loops=1)
+                     Buffers: shared hit=16196 read=3804
+ Planning:
+   Buffers: shared hit=88 read=2
+ Planning Time: 0.329 ms
+ Execution Time: 485.394 ms
+(23 rows)
+
+Time: 486.091 ms
+Time: 9.149 ms
+Time: 4.470 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+  84220536 | 165257216
+(1 row)
+
+== verify: both counts must be 0
+only_in_m=0 only_in_stage=0
+verify ok
+RESULT n=1000000 pct=1 dup=0 shape=array replace=0 verify=1
+  m_bytes  | m_rows  
+-----------+---------
+ 165257216 | 1000000
+(1 row)
+
+=== CASE n=1000000 pct=10 dup=0 replace=0 verify=1 shape=min PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes  | m_rows  | stage_rows 
+-----------+---------+------------
+ 163840000 | 1000000 |    1000000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1515.688 ms (00:01.516)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 355.591 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+ 200000 |    100000 |    100000
+(1 row)
+
+== keyed diff, for reference
+Time: 1005.623 ms (00:01.006)
+== bag publish
+Time: 0.029 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=263.670..263.671 rows=0 loops=1)
+   Buffers: shared hit=207418 read=4583 dirtied=12006, local read=4032
+   ->  Nested Loop (actual time=0.020..174.260 rows=100000 loops=1)
+         Buffers: shared hit=95418 read=4582, local read=4032
+         ->  Append (actual time=0.010..55.326 rows=100000 loops=1)
+               Buffers: local read=4032
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.010..50.263 rows=100000 loops=1)
+                     Buffers: local read=4032
+                     ->  Seq Scan on _diff (actual time=0.007..29.751 rows=100000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 100000
+                           Buffers: local read=4032
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.005..0.006 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.005..0.005 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.004..0.004 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.001..0.001 rows=1 loops=100000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=95418 read=4582
+ Planning:
+   Buffers: shared hit=131 read=2
+ Planning Time: 0.402 ms
+ Execution Time: 263.849 ms
+(23 rows)
+
+Time: 264.666 ms
+Time: 155.927 ms
+Time: 5.107 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+ 119864224 | 177102848
+(1 row)
+
+== verify: both counts must be 0
+only_in_m=0 only_in_stage=0
+verify ok
+RESULT n=1000000 pct=10 dup=0 shape=min replace=0 verify=1
+  m_bytes  | m_rows  
+-----------+---------
+ 177102848 | 1000000
+(1 row)
+
+=== CASE n=1000000 pct=100 dup=0 replace=0 verify=1 shape=min PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes  | m_rows  | stage_rows 
+-----------+---------+------------
+ 163840000 | 1000000 |    1000000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 2227.469 ms (00:02.227)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 511.266 ms
+ groups  | to_insert | to_delete 
+---------+-----------+-----------
+ 2000000 |   1000000 |   1000000
+(1 row)
+
+== keyed diff, for reference
+Time: 1275.423 ms (00:01.275)
+== bag publish
+Time: 0.024 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=1984.406..1984.410 rows=0 loops=1)
+   Buffers: shared hit=2006109 read=13891 dirtied=21034 written=4611, local read=40256
+   ->  Nested Loop (actual time=0.020..1649.117 rows=1000000 loops=1)
+         Buffers: shared hit=986110 read=13890 written=4611, local read=40256
+         ->  Append (actual time=0.010..552.177 rows=1000000 loops=1)
+               Buffers: local read=40256
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.010..502.078 rows=1000000 loops=1)
+                     Buffers: local read=40256
+                     ->  Seq Scan on _diff (actual time=0.008..295.486 rows=1000000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 1000000
+                           Buffers: local read=40256
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.017..0.017 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.016..0.017 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.016..0.016 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.001..0.001 rows=1 loops=1000000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=986110 read=13890 written=4611
+ Planning:
+   Buffers: shared hit=131 read=2
+ Planning Time: 0.503 ms
+ Execution Time: 1984.626 ms
+(23 rows)
+
+Time: 1985.664 ms (00:01.986)
+Time: 1751.940 ms (00:01.752)
+Time: 17.491 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+ 380158520 | 296984576
+(1 row)
+
+== verify: both counts must be 0
+only_in_m=0 only_in_stage=0
+verify ok
+RESULT n=1000000 pct=100 dup=0 shape=min replace=0 verify=1
+  m_bytes  | m_rows  
+-----------+---------
+ 296984576 | 1000000
+(1 row)
+
+=== CASE n=1000000 pct=1 dup=10 replace=0 verify=1 shape=array PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes  | m_rows  | stage_rows 
+-----------+---------+------------
+ 180224000 | 1100000 |    1099000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 3323.189 ms (00:03.323)
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  22000 |     21000 |     22000
+(1 row)
+
+== keyed diff, for reference: skipped (duplicates: no key)
+== bag publish
+Time: 0.023 ms
+                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=445.528..445.530 rows=0 loops=1)
+   Buffers: shared hit=46477 read=9524 dirtied=12002, local hit=512
+   ->  Hash Join (actual time=333.650..361.293 rows=22000 loops=1)
+         Hash Cond: (d._ctid = m.ctid)
+         Join Filter: ((NOT (m.id IS DISTINCT FROM d.id)) AND (NOT (m.linenr IS DISTINCT FROM d.linenr)) AND (NOT (m.part IS DISTINCT FROM d.part)) AND (NOT (m.supp IS DISTINCT FROM d.supp)) AND (NOT (m.qty IS DISTINCT FROM d.qty)) AND (NOT (m.price IS DISTINCT FROM d.price)) AND (NOT (m.disc IS DISTINCT FROM d.disc)) AND (NOT (m.tax IS DISTINCT FROM d.tax)) AND (NOT (m.flag IS DISTINCT FROM d.flag)) AND (NOT (m.status IS DISTINCT FROM d.status)) AND (NOT (m.ship IS DISTINCT FROM d.ship)) AND (NOT (m.commitd IS DISTINCT FROM d.commitd)) AND (NOT (m.receipt IS DISTINCT FROM d.receipt)) AND (NOT (m.instr IS DISTINCT FROM d.instr)) AND (NOT (m.mode IS DISTINCT FROM d.mode)) AND (NOT (m.comment IS DISTINCT FROM d.comment)))
+         Buffers: shared hit=16149 read=5851, local hit=512
+         ->  Subquery Scan on d (actual time=0.070..12.736 rows=22000 loops=1)
+               Buffers: local hit=512
+               ->  ProjectSet (actual time=0.007..7.581 rows=22000 loops=1)
+                     Buffers: local hit=512
+                     ->  Seq Scan on _diff (actual time=0.004..2.679 rows=11000 loops=1)
+                           Filter: (_n < 0)
+                           Rows Removed by Filter: 11000
+                           Buffers: local hit=512
+         ->  Hash (actual time=333.014..333.014 rows=1100000 loops=1)
+               Buckets: 2097152  Batches: 1  Memory Usage: 197194kB
+               Buffers: shared hit=16149 read=5851
+               ->  Seq Scan on m (actual time=0.005..116.481 rows=1100000 loops=1)
+                     Buffers: shared hit=16149 read=5851
+ Planning:
+   Buffers: shared hit=88 read=2
+ Planning Time: 0.319 ms
+ Execution Time: 449.425 ms
+(23 rows)
+
+Time: 450.077 ms
+Time: 18.787 ms
+Time: 3.457 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+ 102754688 | 182960128
+(1 row)
+
+== verify: both counts must be 0
+only_in_m=0 only_in_stage=0
+verify ok
+RESULT n=1000000 pct=1 dup=10 shape=array replace=0 verify=1
+  m_bytes  | m_rows  
+-----------+---------
+ 182960128 | 1099000
+(1 row)
+
+=== CASE n=1000000 pct=1 dup=10 replace=0 verify=1 shape=min PGOPTIONS=-c statement_timeout=120s
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes  | m_rows  | stage_rows 
+-----------+---------+------------
+ 180224000 | 1100000 |    1099000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1613.327 ms (00:01.613)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+psql:/exp/12_keyless_diff.sql:33: ERROR:  canceling statement due to statement timeout
+Time: 120003.253 ms (02:00.003)
+CASE FAILED: kcase 1000000 1 10 0 1 min -c statement_timeout=120s
+=== CASE n=1000000 pct=1 dup=0 replace=0 verify=0 shape=min PGOPTIONS=-c work_mem=4MB
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes  | m_rows  | stage_rows 
+-----------+---------+------------
+ 163840000 | 1000000 |    1000000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 2118.342 ms (00:02.118)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 318.610 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  22000 |     11000 |     11000
+(1 row)
+
+== keyed diff, for reference
+Time: 1319.828 ms (00:01.320)
+== bag publish
+Time: 0.035 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=102.663..102.664 rows=0 loops=1)
+   Buffers: shared hit=29383 read=2618 dirtied=10006, local read=448
+   ->  Nested Loop (actual time=0.104..33.469 rows=11000 loops=1)
+         Buffers: shared hit=8383 read=2617, local read=448
+         ->  Append (actual time=0.095..7.853 rows=11000 loops=1)
+               Buffers: local read=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.094..6.956 rows=11000 loops=1)
+                     Buffers: local read=448
+                     ->  Seq Scan on _diff (actual time=0.090..4.085 rows=11000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 11000
+                           Buffers: local read=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.005..0.005 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.004..0.004 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.004..0.004 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.002..0.002 rows=1 loops=11000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=8383 read=2617
+ Planning:
+   Buffers: shared hit=131 read=2
+ Planning Time: 0.456 ms
+ Execution Time: 102.940 ms
+(23 rows)
+
+Time: 103.885 ms
+Time: 15.511 ms
+Time: 7.449 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+  84224984 | 165265408
+(1 row)
+
+RESULT n=1000000 pct=1 dup=0 shape=min replace=0 verify=0
+  m_bytes  | m_rows  
+-----------+---------
+ 165265408 | 1000000
+(1 row)
+
+=== CASE 12_keyless_wide.sql -v rows=30000
+NOTICE:  database "k" does not exist, skipping
+ size_mirror | rows  
+-------------+-------
+ 234 MB      | 30000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 2756.830 ms (00:02.757)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 36.688 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+    600 |       300 |       300
+(1 row)
+
+=== CASE 12_keyless_rename.sql
+NOTICE:  database "k" does not exist, skipping
+ view_reads 
+------------
+          1
+(1 row)
+
+psql:/exp/12_keyless_rename.sql:20: NOTICE:  ok: the view still reads the renamed table
+psql:/exp/12_keyless_rename.sql:20: NOTICE:  ok: DROP TABLE of the renamed table is refused
+=== SERIES replace n=1000000
+NOTICE:  database "s" does not exist, skipping
+Time: 0.090 ms
+Time: 234.262 ms
+Time: 474.758 ms
+Time: 5.671 ms
+SERIES variant=replace round=1 held=0 size=327671808 dead=0 last_autovacuum=2026-12-09 18:42:53.624393+00
+Time: 0.471 ms
+Time: 478.178 ms
+Time: 1102.352 ms (00:01.102)
+Time: 6.693 ms
+SERIES variant=replace round=2 held=0 size=163840000 dead=0 last_autovacuum=2026-12-09 18:43:23.403633+00
+Time: 0.123 ms
+Time: 458.264 ms
+Time: 881.978 ms
+Time: 7.682 ms
+SERIES variant=replace round=3 held=0 size=327671808 dead=0 last_autovacuum=2026-12-09 18:43:53.089088+00
+Time: 0.107 ms
+Time: 608.855 ms
+Time: 808.081 ms
+Time: 6.043 ms
+SERIES variant=replace round=4 held=0 size=163840000 dead=0 last_autovacuum=2026-12-09 18:44:22.680258+00
+Time: 0.148 ms
+Time: 467.886 ms
+Time: 665.418 ms
+Time: 9.876 ms
+SERIES variant=replace round=5 held=0 size=327671808 dead=0 last_autovacuum=2026-12-09 18:44:52.688087+00
+Time: 0.084 ms
+Time: 325.318 ms
+Time: 701.675 ms
+Time: 6.803 ms
+SERIES variant=replace round=6 held=0 size=163840000 dead=0 last_autovacuum=2026-12-09 18:45:22.362057+00
+Time: 0.142 ms
+Time: 423.875 ms
+Time: 636.099 ms
+Time: 8.904 ms
+SERIES variant=replace round=7 held=0 size=327671808 dead=0 last_autovacuum=2026-12-09 18:45:52.495226+00
+Time: 0.069 ms
+Time: 317.558 ms
+Time: 756.961 ms
+Time: 15.121 ms
+SERIES variant=replace round=8 held=0 size=163840000 dead=0 last_autovacuum=2026-12-09 18:46:21.472318+00
+HOLD sessions=1
+Time: 0.080 ms
+Time: 375.195 ms
+Time: 513.660 ms
+Time: 4.032 ms
+SERIES variant=replace round=9 held=1 size=327671808 dead=1000000 last_autovacuum=2026-12-09 18:47:12.09367+00
+Time: 0.086 ms
+Time: 319.158 ms
+Time: 798.169 ms
+Time: 5.179 ms
+SERIES variant=replace round=10 held=1 size=491503616 dead=2000000 last_autovacuum=2026-12-09 18:47:43.39488+00
+Time: 0.077 ms
+Time: 400.176 ms
+Time: 527.780 ms
+Time: 4.534 ms
+SERIES variant=replace round=11 held=1 size=655343616 dead=2990952 last_autovacuum=2026-12-09 18:48:08.637475+00
+Time: 0.069 ms
+Time: 375.960 ms
+Time: 844.644 ms
+Time: 14.757 ms
+SERIES variant=replace round=12 held=1 size=819175424 dead=3994690 last_autovacuum=2026-12-09 18:48:40.147567+00
+Time: 0.140 ms
+Time: 1139.363 ms (00:01.139)
+Time: 726.829 ms
+Time: 6.081 ms
+SERIES variant=replace round=13 held=1 size=983007232 dead=5008629 last_autovacuum=2026-12-09 18:49:13.504354+00
+FATAL:  terminating connection due to administrator command
+server closed the connection unexpectedly
+	This probably means the server terminated abnormally
+	before or while processing the request.
+connection to server was lost
+SERIES variant=replace round=after_release held=0 size=983007232 dead=0 last_autovacuum=2026-12-09 18:50:15.594468+00
+=== SERIES bag n=1000000
+NOTICE:  database "s" does not exist, skipping
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1559.711 ms (00:01.560)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 352.126 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.056 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=36.147..36.148 rows=0 loops=1)
+   Buffers: shared hit=26807 read=3193 dirtied=3679 written=2374, local hit=448
+   ->  Nested Loop (actual time=0.012..29.485 rows=10000 loops=1)
+         Buffers: shared hit=6807 read=3193 written=2374, local hit=448
+         ->  Append (actual time=0.005..5.001 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.005..4.477 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..2.368 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.005..0.005 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.004..0.004 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.004..0.004 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.002..0.002 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=6807 read=3193 written=2374
+ Planning:
+   Buffers: shared hit=126 read=2 written=2
+ Planning Time: 0.393 ms
+ Execution Time: 36.258 ms
+(23 rows)
+
+Time: 37.123 ms
+Time: 9.006 ms
+Time: 7.038 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2154056 | 165158912
+(1 row)
+
+SERIES variant=bag round=1 held=0 size=165158912 dead=10000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1603.875 ms (00:01.604)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 356.769 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.015 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=18.551..18.552 rows=0 loops=1)
+   Buffers: shared hit=19984 read=16 dirtied=38 written=2, local hit=448
+   ->  Nested Loop (actual time=0.011..16.477 rows=10000 loops=1)
+         Buffers: shared hit=9984 read=16 written=2, local hit=448
+         ->  Append (actual time=0.005..4.832 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.005..4.331 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..2.281 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.006..0.007 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.006..0.006 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.005..0.006 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.001..0.001 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=9984 read=16 written=2
+ Planning:
+   Buffers: shared hit=127 read=1 written=1
+ Planning Time: 0.412 ms
+ Execution Time: 18.634 ms
+(23 rows)
+
+Time: 19.453 ms
+Time: 8.996 ms
+Time: 2.277 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2153976 | 166486016
+(1 row)
+
+SERIES variant=bag round=2 held=0 size=166486016 dead=20000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1589.248 ms (00:01.589)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 383.841 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.036 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=32.536..32.538 rows=0 loops=1)
+   Buffers: shared hit=19983 read=17 dirtied=89 written=17, local hit=448
+   ->  Nested Loop (actual time=0.016..28.902 rows=10000 loops=1)
+         Buffers: shared hit=9983 read=17 written=17, local hit=448
+         ->  Append (actual time=0.008..5.805 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.008..5.144 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.005..2.738 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.010..0.011 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.010..0.010 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.009..0.009 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.002..0.002 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=9983 read=17 written=17
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.566 ms
+ Execution Time: 32.672 ms
+(23 rows)
+
+Time: 33.778 ms
+Time: 10.423 ms
+Time: 2.465 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2153984 | 167804928
+(1 row)
+
+SERIES variant=bag round=3 held=0 size=167804928 dead=30000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1718.476 ms (00:01.718)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 367.899 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.033 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=18.851..18.852 rows=0 loops=1)
+   Buffers: shared hit=19982 read=18 dirtied=69 written=12, local hit=448
+   ->  Nested Loop (actual time=0.010..16.598 rows=10000 loops=1)
+         Buffers: shared hit=9982 read=18 written=12, local hit=448
+         ->  Append (actual time=0.005..4.721 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.004..4.217 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..2.222 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.004..0.004 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.004..0.004 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.003..0.004 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.001..0.001 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=9982 read=18 written=12
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.386 ms
+ Execution Time: 18.948 ms
+(23 rows)
+
+Time: 19.759 ms
+Time: 9.331 ms
+Time: 2.322 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2153960 | 169123840
+(1 row)
+
+SERIES variant=bag round=4 held=0 size=169123840 dead=40000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1969.985 ms (00:01.970)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 408.954 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.031 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=31.232..31.233 rows=0 loops=1)
+   Buffers: shared hit=19688 read=1312 dirtied=1338 written=241, local hit=448
+   ->  Nested Loop (actual time=0.012..28.059 rows=10000 loops=1)
+         Buffers: shared hit=8689 read=1311 written=240, local hit=448
+         ->  Append (actual time=0.006..5.347 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.006..4.754 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..2.520 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.005..0.005 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.005..0.005 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.004..0.005 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.002..0.002 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=8689 read=1311 written=240
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.411 ms
+ Execution Time: 31.394 ms
+(23 rows)
+
+Time: 32.238 ms
+Time: 11.078 ms
+Time: 4.382 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2153968 | 170450944
+(1 row)
+
+SERIES variant=bag round=5 held=0 size=170450944 dead=50000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1733.067 ms (00:01.733)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 378.067 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.024 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=18.793..18.794 rows=0 loops=1)
+   Buffers: shared hit=20000 dirtied=100, local hit=448
+   ->  Nested Loop (actual time=0.011..16.456 rows=10000 loops=1)
+         Buffers: shared hit=10000, local hit=448
+         ->  Append (actual time=0.006..4.742 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.005..4.250 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..2.217 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.004..0.004 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.004..0.004 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.003..0.003 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.001..0.001 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=10000
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.402 ms
+ Execution Time: 18.911 ms
+(23 rows)
+
+Time: 19.729 ms
+Time: 9.768 ms
+Time: 2.067 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2153952 | 171769856
+(1 row)
+
+SERIES variant=bag round=6 held=0 size=171769856 dead=60000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1605.840 ms (00:01.606)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 352.164 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.044 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=22.755..22.756 rows=0 loops=1)
+   Buffers: shared hit=19999 read=1 dirtied=2, local hit=448
+   ->  Nested Loop (actual time=0.010..16.296 rows=10000 loops=1)
+         Buffers: shared hit=9999 read=1, local hit=448
+         ->  Append (actual time=0.005..4.721 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.004..4.241 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..2.214 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.004..0.004 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.004..0.004 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.003..0.004 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.001..0.001 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=9999 read=1
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.354 ms
+ Execution Time: 22.832 ms
+(23 rows)
+
+Time: 23.542 ms
+Time: 9.764 ms
+Time: 2.715 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2153992 | 173096960
+(1 row)
+
+SERIES variant=bag round=7 held=0 size=173096960 dead=70000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1515.010 ms (00:01.515)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 349.849 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.042 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=19.460..19.461 rows=0 loops=1)
+   Buffers: shared hit=19969 read=31 dirtied=108 written=13, local hit=448
+   ->  Nested Loop (actual time=0.010..16.297 rows=10000 loops=1)
+         Buffers: shared hit=9969 read=31 written=13, local hit=448
+         ->  Append (actual time=0.005..4.710 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.005..4.219 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..2.224 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.004..0.004 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.003..0.003 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.003..0.003 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.001..0.001 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=9969 read=31 written=13
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.401 ms
+ Execution Time: 19.584 ms
+(23 rows)
+
+Time: 20.379 ms
+Time: 9.379 ms
+Time: 2.798 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2153952 | 174415872
+(1 row)
+
+SERIES variant=bag round=8 held=0 size=174415872 dead=80000 last_autovacuum=
+HOLD sessions=1
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1571.325 ms (00:01.571)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 358.588 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.030 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=27.722..27.724 rows=0 loops=1)
+   Buffers: shared hit=20075 read=925 dirtied=1302 written=149, local hit=448
+   ->  Nested Loop (actual time=0.012..22.169 rows=10000 loops=1)
+         Buffers: shared hit=9076 read=924 written=148, local hit=448
+         ->  Append (actual time=0.006..5.070 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.005..4.535 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..2.371 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.005..0.005 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.004..0.004 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.004..0.004 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.001..0.001 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=9076 read=924 written=148
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.407 ms
+ Execution Time: 27.825 ms
+(23 rows)
+
+Time: 28.638 ms
+Time: 10.060 ms
+Time: 6.161 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2153984 | 175734784
+(1 row)
+
+SERIES variant=bag round=9 held=1 size=175734784 dead=90000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1837.258 ms (00:01.837)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 371.546 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.011 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=200.918..200.919 rows=0 loops=1)
+   Buffers: shared hit=19977 read=23 dirtied=559, local hit=448
+   ->  Nested Loop (actual time=0.011..29.714 rows=10000 loops=1)
+         Buffers: shared hit=9977 read=23, local hit=448
+         ->  Append (actual time=0.005..6.888 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.005..6.191 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..3.281 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.007..0.007 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.006..0.006 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.006..0.006 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.002..0.002 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=9977 read=23
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.453 ms
+ Execution Time: 201.042 ms
+(23 rows)
+
+Time: 202.200 ms
+Time: 11.934 ms
+Time: 1.560 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+  76917096 | 177061888
+(1 row)
+
+SERIES variant=bag round=10 held=1 size=177061888 dead=100000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1716.516 ms (00:01.717)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 365.550 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.020 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=34.833..34.835 rows=0 loops=1)
+   Buffers: shared hit=16418 read=3582 dirtied=3791 written=3538, local hit=448
+   ->  Nested Loop (actual time=0.012..31.407 rows=10000 loops=1)
+         Buffers: shared hit=6418 read=3582 written=3538, local hit=448
+         ->  Append (actual time=0.006..4.973 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.005..4.445 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..2.345 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.005..0.005 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.004..0.004 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.004..0.004 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.002..0.002 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=6418 read=3582 written=3538
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.390 ms
+ Execution Time: 34.959 ms
+(23 rows)
+
+Time: 35.760 ms
+Time: 9.734 ms
+Time: 2.500 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2159784 | 178380800
+(1 row)
+
+SERIES variant=bag round=11 held=1 size=178380800 dead=110000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1545.666 ms (00:01.546)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 379.052 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.033 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=29.103..29.104 rows=0 loops=1)
+   Buffers: shared hit=19984 read=1016 dirtied=1190 written=522, local hit=448
+   ->  Nested Loop (actual time=0.011..21.103 rows=10000 loops=1)
+         Buffers: shared hit=8985 read=1015 written=522, local hit=448
+         ->  Append (actual time=0.005..4.859 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.005..4.346 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.003..2.297 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.005..0.005 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.004..0.005 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.004..0.004 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.001..0.001 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=8985 read=1015 written=522
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.420 ms
+ Execution Time: 29.190 ms
+(23 rows)
+
+Time: 30.020 ms
+Time: 9.906 ms
+Time: 7.116 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+  10347224 | 179699712
+(1 row)
+
+SERIES variant=bag round=12 held=1 size=179699712 dead=120000 last_autovacuum=
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1603.600 ms (00:01.604)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 390.785 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  20000 |     10000 |     10000
+(1 row)
+
+Time: 0.027 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=31.385..31.386 rows=0 loops=1)
+   Buffers: shared hit=19999 read=1 dirtied=896, local hit=448
+   ->  Nested Loop (actual time=0.012..19.482 rows=10000 loops=1)
+         Buffers: shared hit=9999 read=1, local hit=448
+         ->  Append (actual time=0.006..5.371 rows=10000 loops=1)
+               Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.006..4.817 rows=10000 loops=1)
+                     Buffers: local hit=448
+                     ->  Seq Scan on _diff (actual time=0.004..2.599 rows=10000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 10000
+                           Buffers: local hit=448
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.012..0.012 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.011..0.012 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.011..0.011 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.001..0.001 rows=1 loops=10000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=9999 read=1
+ Planning:
+   Buffers: shared hit=128
+ Planning Time: 0.426 ms
+ Execution Time: 31.519 ms
+(23 rows)
+
+Time: 32.412 ms
+Time: 10.316 ms
+Time: 1.829 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+   2159776 | 181026816
+(1 row)
+
+SERIES variant=bag round=13 held=1 size=181026816 dead=130000 last_autovacuum=
+FATAL:  terminating connection due to administrator command
+server closed the connection unexpectedly
+	This probably means the server terminated abnormally
+	before or while processing the request.
+connection to server was lost
+SERIES variant=bag round=after_release held=0 size=181026816 dead=130000 last_autovacuum=
+=== VERSION postgres:15-alpine
+=== CASE n=1000000 pct=1 dup=0 replace=0 verify=1 shape=min PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes  | m_rows  | stage_rows 
+-----------+---------+------------
+ 163840000 | 1000000 |    1000000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 2074.807 ms (00:02.075)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 421.724 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  22000 |     11000 |     11000
+(1 row)
+
+== keyed diff, for reference
+Time: 1053.679 ms (00:01.054)
+== bag publish
+Time: 0.027 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=105.912..105.913 rows=0 loops=1)
+   Buffers: shared hit=29386 read=2615 dirtied=10002, local read=430
+   ->  Nested Loop (actual time=0.023..44.357 rows=11000 loops=1)
+         Buffers: shared hit=8386 read=2614, local read=430
+         ->  Append (actual time=0.015..8.513 rows=11000 loops=1)
+               Buffers: local read=430
+               ->  Subquery Scan on "*SELECT* 1" (actual time=0.015..7.408 rows=11000 loops=1)
+                     Buffers: local read=430
+                     ->  Seq Scan on _diff (actual time=0.012..4.629 rows=11000 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 11000
+                           Buffers: local read=430
+               ->  Subquery Scan on "*SELECT* 2" (actual time=0.006..0.006 rows=0 loops=1)
+                     ->  ProjectSet (actual time=0.005..0.006 rows=0 loops=1)
+                           ->  Seq Scan on _more (actual time=0.005..0.005 rows=0 loops=1)
+         ->  Tid Scan on m (actual time=0.003..0.003 rows=1 loops=11000)
+               TID Cond: (ctid = "*SELECT* 1"._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM "*SELECT* 1".id)) AND (NOT (linenr IS DISTINCT FROM "*SELECT* 1".linenr)) AND (NOT (part IS DISTINCT FROM "*SELECT* 1".part)) AND (NOT (supp IS DISTINCT FROM "*SELECT* 1".supp)) AND (NOT (qty IS DISTINCT FROM "*SELECT* 1".qty)) AND (NOT (price IS DISTINCT FROM "*SELECT* 1".price)) AND (NOT (disc IS DISTINCT FROM "*SELECT* 1".disc)) AND (NOT (tax IS DISTINCT FROM "*SELECT* 1".tax)) AND (NOT (flag IS DISTINCT FROM "*SELECT* 1".flag)) AND (NOT (status IS DISTINCT FROM "*SELECT* 1".status)) AND (NOT (ship IS DISTINCT FROM "*SELECT* 1".ship)) AND (NOT (commitd IS DISTINCT FROM "*SELECT* 1".commitd)) AND (NOT (receipt IS DISTINCT FROM "*SELECT* 1".receipt)) AND (NOT (instr IS DISTINCT FROM "*SELECT* 1".instr)) AND (NOT (mode IS DISTINCT FROM "*SELECT* 1".mode)) AND (NOT (comment IS DISTINCT FROM "*SELECT* 1".comment)))
+               Buffers: shared hit=8386 read=2614
+ Planning:
+   Buffers: shared hit=131 read=2
+ Planning Time: 0.489 ms
+ Execution Time: 106.141 ms
+(23 rows)
+
+Time: 107.230 ms
+Time: 9.472 ms
+Time: 6.039 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+  84220536 | 165265408
+(1 row)
+
+== verify: both counts must be 0
+only_in_m=0 only_in_stage=0
+verify ok
+RESULT n=1000000 pct=1 dup=0 shape=min replace=0 verify=1
+  m_bytes  | m_rows  
+-----------+---------
+ 165265408 | 1000000
+(1 row)
+
+=== VERSION postgres:19-alpine
+Unable to find image 'postgres:19-alpine' locally
+19-alpine: Pulling from library/postgres
+64424fb72079: Pulling fs layer
+bac31df7f4ed: Pulling fs layer
+86161ad21b46: Pulling fs layer
+ca27f3b4f06c: Pulling fs layer
+b3378a65f400: Pulling fs layer
+5836d27c672a: Pulling fs layer
+cf612bdb1d57: Pulling fs layer
+9da433b04da5: Pulling fs layer
+bac31df7f4ed: Download complete
+86161ad21b46: Download complete
+5836d27c672a: Download complete
+b3378a65f400: Download complete
+64424fb72079: Download complete
+ca27f3b4f06c: Download complete
+8d612c395e03: Download complete
+fe562913d855: Download complete
+9da433b04da5: Download complete
+86161ad21b46: Pull complete
+5836d27c672a: Pull complete
+64424fb72079: Pull complete
+9da433b04da5: Pull complete
+cf612bdb1d57: Download complete
+bac31df7f4ed: Pull complete
+b3378a65f400: Pull complete
+ca27f3b4f06c: Pull complete
+cf612bdb1d57: Pull complete
+Digest: sha256:5486f5ec5895b1865a92723024e364ed90d09f3def5380251a0523df50608baa
+Status: Downloaded newer image for postgres:19-alpine
+=== CASE n=1000000 pct=1 dup=0 replace=0 verify=1 shape=min PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes  | m_rows  | stage_rows 
+-----------+---------+------------
+ 163840000 | 1000000 |    1000000
+(1 row)
+
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 1226.188 ms (00:01.226)
+== bag diff, second pass: the ctids of the groups with more than one copy to take away
+Time: 78.701 ms
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+  22000 |     11000 |     11000
+(1 row)
+
+== keyed diff, for reference
+Time: 954.956 ms
+== bag publish
+Time: 0.021 ms
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=88.086..88.087 rows=0.00 loops=1)
+   Buffers: shared hit=29380 read=2621 dirtied=10015, local read=448
+   ->  Nested Loop (actual time=0.025..32.599 rows=11000.00 loops=1)
+         Buffers: shared hit=8380 read=2620, local read=448
+         ->  Append (actual time=0.018..6.838 rows=11000.00 loops=1)
+               Buffers: local read=448
+               ->  Subquery Scan on unnamed_subquery (actual time=0.017..6.205 rows=11000.00 loops=1)
+                     Buffers: local read=448
+                     ->  Seq Scan on _diff (actual time=0.016..3.570 rows=11000.00 loops=1)
+                           Filter: (_n = '-1'::integer)
+                           Rows Removed by Filter: 11000
+                           Buffers: local read=448
+               ->  Subquery Scan on unnamed_subquery_1 (actual time=0.009..0.010 rows=0.00 loops=1)
+                     ->  ProjectSet (actual time=0.009..0.009 rows=0.00 loops=1)
+                           ->  Seq Scan on _more (actual time=0.008..0.008 rows=0.00 loops=1)
+         ->  Tid Scan on m (actual time=0.002..0.002 rows=1.00 loops=11000)
+               TID Cond: (ctid = unnamed_subquery._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM unnamed_subquery.id)) AND (NOT (linenr IS DISTINCT FROM unnamed_subquery.linenr)) AND (NOT (part IS DISTINCT FROM unnamed_subquery.part)) AND (NOT (supp IS DISTINCT FROM unnamed_subquery.supp)) AND (NOT (qty IS DISTINCT FROM unnamed_subquery.qty)) AND (NOT (price IS DISTINCT FROM unnamed_subquery.price)) AND (NOT (disc IS DISTINCT FROM unnamed_subquery.disc)) AND (NOT (tax IS DISTINCT FROM unnamed_subquery.tax)) AND (NOT (flag IS DISTINCT FROM unnamed_subquery.flag)) AND (NOT (status IS DISTINCT FROM unnamed_subquery.status)) AND (NOT (ship IS DISTINCT FROM unnamed_subquery.ship)) AND (NOT (commitd IS DISTINCT FROM unnamed_subquery.commitd)) AND (NOT (receipt IS DISTINCT FROM unnamed_subquery.receipt)) AND (NOT (instr IS DISTINCT FROM unnamed_subquery.instr)) AND (NOT (mode IS DISTINCT FROM unnamed_subquery.mode)) AND (NOT (comment IS DISTINCT FROM unnamed_subquery.comment)))
+               Buffers: shared hit=8380 read=2620
+ Planning:
+   Buffers: shared hit=60 read=1
+ Planning Time: 0.322 ms
+ Execution Time: 88.296 ms
+(23 rows)
+
+Time: 89.171 ms
+Time: 8.682 ms
+Time: 5.567 ms
+ wal_bytes |  m_bytes  
+-----------+-----------
+  84387488 | 165265408
+(1 row)
+
+== verify: both counts must be 0
+only_in_m=0 only_in_stage=0
+verify ok
+RESULT n=1000000 pct=1 dup=0 shape=min replace=0 verify=1
+  m_bytes  | m_rows  
+-----------+---------
+ 165265408 | 1000000
+(1 row)
+
+FREE end: host_gb=82 container_mb=4195
+=== done, failed cases: 1

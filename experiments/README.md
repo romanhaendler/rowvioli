@@ -39,6 +39,9 @@ docker run -d --name rowvioli-exp11 -e POSTGRES_PASSWORD=x -p 54411:5432 postgre
 sleep 6
 uv run python 11_groups.py
 docker rm -f rowvioli-exp11
+
+bash 12_keyless.sh smoke > 12_smoke.log     # every case at tiny sizes, to prove the scripts run
+bash 12_keyless.sh full > 12_full.log       # 25 min with BIG=0 (no 10^7 rows), as measured: MIN_MB=2500 BIG=0 WROWS=30000; the driver runs on the host, starts and removes its own container and aborts (exit 3) when the disk runs low
 ```
 
 Several scripts create tables and schemas with the same names. Restart the container or create a fresh database before each script.
@@ -58,6 +61,7 @@ Several scripts create tables and schemas with the same names. Restart the conta
 | `09_schema_changes.sql` | Does the design of schema changes (`.scratch/schema-changes/strategy.md`) hold in Postgres 16: column goes and comes, widening, key change, rename proof, locks, `pg_notify`, the ledger? | each claim prints `ok` or `FAIL: ...`; all `ok`, with the caveats in the notes it prints |
 | `10_interrupt.py` | What does a run process do on SIGINT, on SIGTERM and when its worker dies, while it reads each kind of source, waits in the target, or is inside COMMIT? | SIGINT ends it at once where it waits in an ADBC call (a postgres source before its first batch, the diff, COMMIT) or in Python (the first page of an API); not while the target's COPY waits for a slow source, nor inside arrow-odbc. SIGTERM ends it at once and leaves a postgres source's query running. Findings: `.scratch/after-0.5.2/issues/01-experiment-interrupting-a-run.md` |
 | `11_groups.py` | What shape does a group take: an optional `moment()` of a connector that gives several reads one moment of the source, tried with `postgres`, and the claim of a group under the counting lock? | Both ways of `moment()` (one transaction, one exported snapshot) read orders and their lines consistent 10 of 10 times, plain reads 0 of 10; the claim keeps both limits and every group whole; a group that does not fit holds back what ranks after it, else it starves (2 claims against 23 in 20 s). Findings: `.scratch/after-0.5.2/issues/19-groups-prototype.md` |
+| `12_keyless.sh`, `12_keyless*.sql` | A table without a key: how much do WAL, dead tuples and time change when it is changed by the difference of two bags of rows instead of replaced (`.scratch/keyless-bloat/research.md`)? | at 10⁶ rows and 1 % changed: 21 % of the WAL, the table keeps its size, the transaction takes 0.1 s instead of 1.1 s, the run 1.9 s instead of 1.1 s; at 100 % changed the run takes 6 times as long |
 
 ## Known quirks
 
