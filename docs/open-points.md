@@ -1,6 +1,6 @@
 # Open points
 
-What is undecided, unverified or unbuilt as of 2026-12-02, before the release of 0.6.0.
+What is undecided, unverified or unbuilt as of 2026-12-10, before the release of 0.7.0.
 
 ## Decisions for the owner
 
@@ -30,6 +30,7 @@ Unchanged from the first round:
 
 ## Known limits
 
+- **Values that Postgres counts as equal are not carried** (`interval '1 month'` against `'30 days'`, `0` against `-0`, `1.500` against `1.5`, `{"a":1.0}` against `{"a":1}` in `jsonb`): the run reports no change and the mirror keeps the value it has. It holds for a table with a key and, since 0.7.0, without one, where 0.6.0 wrote the new value because it replaced the table (decision 59).
 - **Very large tables are read completely on every run.** Planned is one switch per table that reads only rows from a timestamp on and in exchange detects no deletions. It does not change the flow.
 - **At 10⁷ rows a run takes over a minute.** Staging, diff and publishing add up to more than a minute before any reading.
 - **No multi-core comparison** of a single table, because the staging table is a TEMP table (decision 6).
@@ -65,7 +66,7 @@ Unchanged from the first round:
 - **Each file of a pattern is checked before it is read**, about 3 ms per file: 10,000 files take half a minute before the first row. A pattern reads 50 files at a time; open files under Linux were not measured.
 - **A JSON file is read twice**, once for its columns and once for its rows; so is every file of a pattern of JSON files.
 - **A REST field whose own name contains a dot cannot be named in `rows`**, and `apply` does not check `rows`: a value that is not text fails at the run.
-- **Tables without a key** are replaced as a whole on every run, have no change log, and bloat until autovacuum has run.
+- **Tables without a key** have no change log and cost a comparison of every column per run. One whose rows all change on every run takes up twice its size when vacuum runs between two runs, and its whole size more per run while it does not (a long query, an open transaction or a standby holds it back) (decision 59); `autovacuum_vacuum_cost_delay = 0` on the mirror is the operator's choice.
 - **Advisory locks share one number space per database.** Another application using two-key advisory locks in the same database could collide.
 - **An idle worker keeps one connection to the target open**, with which it asks whether something is claimable.
 - **A process per run costs about 0.18 s.** It matters only for hundreds of tiny tables per minute on one machine.
