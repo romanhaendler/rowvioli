@@ -85,6 +85,30 @@ def test_a_consumers_row_trigger_fires_for_the_rows_that_changed(bag):
     assert bag.target("select op, count(*) from calls group by 1 order by 1") == [("DELETE", 3), ("INSERT", 2)]
 
 
+def test_a_consumers_statement_trigger_fires_only_for_the_statements_a_run_sends(bag):
+    bag.target("create table calls (op text)")
+    bag.target("create function note() returns trigger language plpgsql as "
+               "$$ begin insert into calls values (tg_op); return null; end $$")
+    bag.target("create trigger note after insert or delete on raw_erp.bag for each statement execute function note()")
+    rerun(bag)
+    assert bag.target("select * from calls") == []
+    bag.source("delete from bag where a <= 3")
+    assert rerun(bag)["deleted"] == 3
+    assert bag.target("select op from calls") == [("DELETE",)]
+
+
+def test_a_foreign_key_onto_the_mirror_refused_by_a_run_gets_a_reason_that_names_the_rows_changed_and_a_key(bag):
+    bag.target("alter table raw_erp.bag add unique (a)")
+    bag.target("create table orders (a int references raw_erp.bag (a)); insert into orders values (50)")
+    bag.source("update bag set b = 'w' where a = 50")
+    bag.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(bag) == (
+        'update or delete on table "bag" violates foreign key constraint "orders_a_fkey" on table "orders": the '
+        "source deleted a row that table \"orders\" refers to, or changed a column of it, which deletes and inserts "
+        "a row of a table without a key; delete the rows there that refer to it, or name a key for the table, which "
+        "updates the row in place")
+
+
 def test_a_foreign_key_onto_the_mirror_lets_a_run_pass_that_leaves_its_row_alone(bag):
     bag.target("alter table raw_erp.bag add unique (a)")
     bag.target("create table orders (a int references raw_erp.bag (a)); insert into orders values (50)")
@@ -129,7 +153,7 @@ def test_a_key_given_to_the_table_replaces_the_mirror_as_a_whole_and_one_taken_a
 
 
 def test_a_table_whose_columns_have_the_names_of_the_diff_loads_and_changes(erp):  # noqa: F811
-    names = ["_n", "_ctids", "_side", "_ctid", "_g", "_i", "generate_series"]
+    names = ["_n", "_n_", "_n__", "_ctids", "_side", "_ctid", "_g", "_i", "generate_series"]
     erp.source(f"create table odd ({', '.join(f'{n} int' for n in names)})")
     erp.source(f"insert into odd select {', '.join('i' for _ in names)} from generate_series(1, 10) i")
     apply(erp, definition(erp, '"public.odd" = {}\n'))
@@ -203,10 +227,10 @@ def test_a_reader_sees_the_old_or_the_new_state_and_one_in_repeatable_read_the_s
     assert seen == {970, 1000}
 
 
-def hold(rv, change):
+def hold(rv, change, gone="a = 100"):
     """A run on the changed source that waits for its delete while a person holds the mirror; `change` is run on the
     mirror then, before the person lets go."""
-    rv.source("delete from bag where a = 100")
+    rv.source(f"delete from bag where {gone}")
     rv.target("update _rowvioli.tables set requested_at = now()")
     with psycopg.connect(rv.target_url) as person:
         person.execute("lock table raw_erp.bag in share row exclusive mode")
@@ -229,6 +253,15 @@ def test_a_run_whose_mirror_was_rewritten_between_comparison_and_publishing_fail
     assert same(bag)
 
 
+def test_a_run_whose_mirror_holds_another_live_row_at_the_place_of_the_row_to_delete_deletes_nothing(bag):
+    out = hold(bag, "delete from raw_erp.bag where a = 2; alter table raw_erp.bag alter column a type bigint",
+               gone="a = 50")  # the rewrite moves the row after a = 50 into its place
+    assert "was changed or rewritten while this run compared; nothing was published" in out
+    assert sorted((a, b) for _, a, b in places(bag)) == [(i, f"v{i}") for i in range(1, 101) if i != 2]
+    assert places(bag, "a = 51")[0][0] == "(0,50)"
+    assert rerun(bag) == {"status": "ok", "inserted": 1, "updated": 0, "deleted": 1}
+
+
 def test_a_run_whose_mirror_lost_a_row_by_hand_between_comparison_and_publishing_fails_and_the_next_run_succeeds(bag):
     before = places(bag)
     out = hold(bag, "delete from raw_erp.bag where a = 100")
@@ -236,3 +269,18 @@ def test_a_run_whose_mirror_lost_a_row_by_hand_between_comparison_and_publishing
     assert places(bag) == [r for r in before if r[1] != 100]
     assert rerun(bag) == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
     assert same(bag)
+
+
+def test_a_table_that_inherits_from_the_mirror_does_not_change_what_a_run_finds(bag):
+    bag.target("create table raw_erp.child (extra int) inherits (raw_erp.bag); insert into raw_erp.child values (1, 'x', 1)")
+    assert rerun(bag) == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
+
+
+def test_a_consumers_row_trigger_on_insert_sees_the_planner_settings_the_session_began_with(bag):
+    bag.target("create table seen (hash text, merge text)")
+    bag.target("create function note() returns trigger language plpgsql as $$ begin insert into seen values "
+               "(current_setting('enable_hashjoin'), current_setting('enable_mergejoin')); return null; end $$")
+    bag.target("create trigger note after insert on raw_erp.bag for each row execute function note()")
+    bag.source("delete from bag where a <= 3; insert into bag values (101, 'new')")
+    assert rerun(bag)["deleted"] == 3
+    assert bag.target("select * from seen") == [("on", "on")]
