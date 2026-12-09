@@ -40,7 +40,7 @@ The binding vocabulary of the concept. If a term changes, it changes here, in `R
 | **Counting lock** | A short lock that makes sure only one worker at a time counts and claims. |
 | **Claim** | The step in which a run counts the running tables, takes the table lock of the most overdue table and counts the attempt. |
 | **Staging table** | TEMP table of a run holding the current content of the source table. Visible only on the run's connection. |
-| **Diff** | TEMP table of a run holding the rows that differ between staging table and mirror, each marked `I`, `U` or `D`. |
+| **Diff** | TEMP table of a run holding the rows that differ between staging table and mirror, each marked `I`, `U` or `D`. Without a key the whole row is the key: the diff holds the rows whose number of copies differs, each with how many to add or take away. |
 | **Publish** | The one transaction that carries out the plan, writes the diff to the change log, applies it to the mirror and records the columns and the success. |
 | **Dead** | A run that is recorded as `running` while nobody holds its table lock. Its table shows as `failed` with the reason `worker lost`. |
 | **Connector** | One function, `read`, that attaches one kind of source. Installed on the workers by the operator. |
