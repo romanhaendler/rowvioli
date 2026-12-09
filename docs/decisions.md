@@ -36,11 +36,13 @@ The first idea was a very fast Rust program. The discussion showed that speed wa
 
 ## 3. One flow instead of load modes
 
+> **Changed by decision 59.** Tables without a key are compared too: the whole row is the key, and a run changes the mirror by the copies that differ instead of deleting and inserting every row.
+
 **Decision.** Initial load, follow-up load and tables without a key take the same path: staging, compare, apply in one transaction. There is no `append`, `scd1`, `scd2`, `replace` or `snapshot`.
 
 **Why.** Every mode is a code path of its own with its own edge cases. One path can be tested completely.
 
-**Price.** The initial load writes twice (staging table, then mirror). Tables without a key are deleted and re-inserted on every run, which bloats the table until autovacuum has cleaned up. (Changed by decision 59: they are compared too.)
+**Price.** The initial load writes twice (staging table, then mirror). Tables without a key are deleted and re-inserted on every run, which bloats the table until autovacuum has cleaned up.
 
 **Rejected.**
 - *Swapping tables by renaming or attaching a partition.* Needs an exclusive lock that long-reading consumers block, and breaks dependent views.
@@ -696,6 +698,8 @@ On 2026-11-13 the owner asked for ways to set the name and the schema of a table
 
 ## 48. Zero rows publish where every row may be deleted
 
+> **Changed by decision 59.** Without a key the table is no longer replaced as a whole: its copies go by their difference, and all of them go when the source is empty. It is replaced as a whole when more than half of its rows go, when a column is widened, and under a changed key.
+
 **Decision.** Refines decision 42: zero rows fail a mirror that has rows unless the table's `max_delete_share` is 1.0. Who allows every row to be deleted allows an empty table, so no setting is added. Without a key the table is replaced as a whole and has no change log; its mirror counts as empty when it has no rows, as with a key. The reason says `max_delete_share = 1.0` allows an empty table.
 
 **Why.** A source that really was emptied could not be mirrored, short of taking the table out of the definition.
@@ -885,11 +889,11 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 
 ## 59. Without a key, the whole row is the key, and a row may occur more than once
 
-**Decision.** A table without a key takes the path of every table with a key: staged, compared before the transaction, changed by its difference. The comparison groups staging table and mirror by every column and counts the copies on each side; publishing deletes the surplus copies, each by its place in the mirror checked against its values, and inserts the missing ones. Duplicates and NULLs need no rule of their own: copies are counted and NULLs count as equal. The counts of a run are the copies added as inserted and the copies taken away as deleted, none updated. A mirror moved in between (`VACUUM FULL`, a row deleted by hand) fails the run and publishes nothing; the next run compares again. When the diff takes away more than half of the mirror's rows, the transaction deletes all rows and inserts the staging table, as before, and reports the counts as before. `max_delete_share` still counts the shrinkage, the rows of the mirror minus the rows read. There is no new setting and no new object in the target. This replaces the price of decision 4 and the price of decision 3 for tables without a key; decision 54's replace of the mirror under a changed key stays.
+**Decision.** A table without a key takes the path of every table with a key: staged, compared before the transaction, changed by its difference. The comparison groups staging table and mirror by every column and counts the copies on each side; publishing deletes the surplus copies, each by its place in the mirror checked against its values, and inserts the missing ones. Duplicates and NULLs need no rule of their own: copies are counted and NULLs count as equal. The counts of a run are the copies added as inserted and the copies taken away as deleted, none updated. A run fails and publishes nothing when a row it was about to delete was moved (`VACUUM FULL`) or removed from the mirror in between, and the next run compares again; another row deleted by hand goes through unseen, and the next run puts it back. When the diff takes away more than half of the mirror's rows, or a column of the source is widened in the mirror in this run, the transaction deletes all rows and inserts the staging table again, as every run did before, and reports the counts of that. `max_delete_share` still counts the shrinkage, the rows of the mirror minus the rows read. There is no new setting and no new object in the target. This replaces the price of decision 3 for tables without a key (its "deleted and re-inserted on every run"); decision 4's price, no change log, still holds; decision 54's replace of the mirror under a changed key stays.
 
 **Why.** Deleting and inserting the whole table on every run left the mirror at up to twice its data, and at every run's whole size while a long query, an open transaction or a standby held vacuum back; it wrote the whole table to WAL whether anything changed or not, and kept the publishing transaction as long as the delete and the insert. Users load large tables without a key often. With the whole row as the key, decision 3's one flow holds for every table.
 
-**Price.** A comparison of every column that the replace did not make: at 10⁷ rows with 1 % changed about twice the CPU time (26.2 s against 13.3 s of today's replace) and 30.4 s a run against 26.7 s with its vacuum; the keyed diff alone takes 18.7 s. A table whose rows all change on every run pays the comparison and then today's replace, and stays at up to twice its size: no way of loading it keeps every reader's view and leaves no dead rows. Whoever has such a table names a key where one exists, or sets `autovacuum_vacuum_cost_delay = 0` on the mirror; the program sets no storage parameter and runs no `VACUUM`. A table without a key still has no change log and no history.
+**Price.** A comparison of every column that the replace did not make: at 10⁷ rows with 1 % changed about twice the CPU time (26.2 s against 13.3 s for deleting all rows and inserting them again) and 30.4 s a run against 26.7 s with its vacuum; the keyed diff alone takes 18.7 s of CPU time (25.6 s of wall time). A table whose rows all change on every run pays the comparison and then the delete and insert of all rows, and stays at up to twice its size: no way of loading it keeps every reader's view and leaves no dead rows. Whoever has such a table names a key where one exists, or sets `autovacuum_vacuum_cost_delay = 0` on the mirror; the program sets no storage parameter and runs no `VACUUM`. A table without a key still has no change log and no history.
 
 **Rejected.**
 - *`TRUNCATE`, a swap by rename or by partitions.* Each shows an older snapshot an empty table, or breaks what consumers put on the mirror (decision 55).
