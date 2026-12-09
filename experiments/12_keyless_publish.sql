@@ -3,6 +3,10 @@
 SELECT pg_current_wal_insert_lsn() AS lsn0 \gset
 \timing on
 BEGIN;
+\if :{?tidscan}
+SET LOCAL enable_hashjoin = off;
+SET LOCAL enable_mergejoin = off;
+\endif
 \if :isarray
 EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
 DELETE FROM ONLY m USING (SELECT :cols, unnest(_ctids[1:(-_n)::int]) AS _ctid FROM _diff WHERE _n < 0) d

@@ -239,7 +239,8 @@ All in one new script, `experiments/12_keyless.sql` (and `12_keyless.sh` for the
 - **M4:** the delete by `ctid` took 0.08 s for 11,000 rows and 1.99 s for 10⁶; with the array shape Postgres chose a nested loop and took 0.49 s for 11,000.
 - **M5:** 900 columns cost 9.2 s per 100,000 rows, against 5.7 s for the row comparison.
 - **M7 and M8:** the view follows the renamed table; 15 and 19 behave as 16, 19 is faster.
-- **Not measured:** 10⁷ rows (M1 and M2 at that size, and whether autovacuum keeps up every 5 minutes), a reader beside the runs (M6), the steady size of the bag series, rows changed side by side.
+- **10⁷ rows, measured later the same day** (section 18, "At 10⁷ rows"): the bag diff takes 27.8 s against the keyed diff's 25.6 s; at 1 % changed the server spends twice the CPU, writes 41 % of the bytes and 21 % of the WAL; the delete must be a TID scan (2.5 s) since the planner otherwise hashes the whole mirror (11.8 s); a table that changes entirely takes 113 s against 16 s.
+- **Not measured:** whether autovacuum keeps up with a full replace of 10⁷ rows every 5 minutes, a reader beside the runs (M6), the steady size of the bag series, rows changed side by side.
 
 Question 8 for the owner: one path, or a second one for a run in which most rows changed?
 

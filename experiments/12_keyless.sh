@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Experiment 12 on the macOS host: starts and removes its own container. Usage: bash 12_keyless.sh smoke|full  (run from experiments/)
-# Environment: IMAGE, MIN_MB (free MB in the container below which it aborts, 8000), BIG=0 (no 10^7 group), WROWS (rows of the wide case)
+# Experiment 12 on the macOS host: starts and removes its own container. Usage: bash 12_keyless.sh smoke|full|big  (run from experiments/; big = only the five 10^7 cases)
+# Environment: IMAGE, MIN_MB (free MB in the container below which it aborts, 8000; 15000 in mode big), BIG=0 (no 10^7 group), WROWS (rows of the wide case)
 set -euo pipefail
 exec 2>&1
 MODE=${1:-}
-case "$MODE" in smoke|full) ;; *) echo "usage: bash 12_keyless.sh smoke|full"; exit 2 ;; esac
+case "$MODE" in smoke|full|big) ;; *) echo "usage: bash 12_keyless.sh smoke|full|big"; exit 2 ;; esac
+if [ "$MODE" = big ]; then MIN_MB=${MIN_MB:-15000}; fi
 C=rowvioli-exp12
 FAILS=0
 
@@ -46,11 +47,11 @@ fail() { echo "CASE FAILED: $*"; FAILS=$((FAILS+1)); }
 
 kcase() { # n pct dup replace verify shape [PGOPTIONS]
   guard
-  echo "=== CASE n=$1 pct=$2 dup=$3 replace=$4 verify=$5 shape=$6 PGOPTIONS=${7:-}"
+  echo "=== CASE n=$1 pct=$2 dup=$3 replace=$4 verify=$5 shape=$6 PGOPTIONS=${7:-} tidscan=${TIDSCAN:-0}"
   dx dropdb -U postgres --if-exists -f k
   dx createdb -U postgres k
   docker exec -e "PGOPTIONS=${7:-}" "$C" psql -U postgres -d k -q -v ON_ERROR_STOP=1 \
-    -v n="$1" -v pct="$2" -v dup="$3" -v replace="$4" -v verify="$5" -v shape="$6" -f /exp/12_keyless.sql \
+    -v n="$1" -v pct="$2" -v dup="$3" -v replace="$4" -v verify="$5" -v shape="$6" ${TIDSCAN:+-v tidscan=1} -f /exp/12_keyless.sql \
     || fail "kcase $*"
   dx dropdb -U postgres --if-exists -f k
 }
@@ -115,7 +116,22 @@ EOS
   dx dropdb -U postgres --if-exists -f s
 }
 
-if [ "$MODE" = smoke ]; then
+bigcases() { # n: the four cases that show the load on the database; shape min is ruled out (measurements, section 18)
+  bc 1 kcase "$1" 1 0 1 0 array
+  bc 2 kcase "$1" 0 0 0 0 array
+  bc 3 kcase "$1" 100 0 0 0 array
+  bc 4 kcase "$1" 1 0 0 0 array "-c work_mem=4MB"
+  # the delete by ctid as a TID scan per row: left alone, the planner hashes the whole mirror
+  TIDSCAN=1 bc 5 kcase "$1" 1 0 0 0 array "-c statement_timeout=300s"
+}
+bc() { # number command...: BIGONLY=<number> runs that case alone
+  if [ -n "${BIGONLY:-}" ] && [ "$BIGONLY" != "$1" ]; then return 0; fi
+  shift; "$@"
+}
+
+if [ "$MODE" = big ]; then
+  N2=10000000
+elif [ "$MODE" = smoke ]; then
   N1=10000; N2=10000; WROWS=2000; R1=2; R2=2; PAUSE=2; WAIT=2
 else
   N1=1000000; N2=10000000; WROWS=${WROWS:-100000}; R1=8; R2=5; PAUSE=30; WAIT=60
@@ -125,6 +141,9 @@ echo "=== experiment 12 $MODE, image ${IMAGE:-postgres:16-alpine}, $(date)"
 start_container "${IMAGE:-postgres:16-alpine}" || { echo "cannot start the container"; exit 1; }
 report_free start
 
+if [ "$MODE" = big ]; then
+  bigcases "$N2"
+else
 kcase "$N1" 0 0 1 1 min
 kcase "$N1" 1 0 0 1 min
 kcase "$N1" 1 0 0 1 array
@@ -139,9 +158,9 @@ scase 12_keyless_rename.sql
 series replace "$N1" "$R1" "$R2" "$PAUSE" "$WAIT"
 series bag "$N1" "$R1" "$R2" "$PAUSE" "$WAIT"
 if [ "${BIG:-1}" = 1 ]; then  # BIG=0 leaves out the 10^7 group, which needs about 15 GB free in Docker's disk
-  kcase "$N2" 1 0 1 0 min
-  kcase "$N2" 0 0 0 0 min
-  kcase "$N2" 100 0 0 0 min
+  kcase "$N2" 1 0 1 0 array
+  kcase "$N2" 0 0 0 0 array
+  kcase "$N2" 100 0 0 0 array
 fi
 
 if [ "$MODE" = full ]; then
@@ -154,6 +173,8 @@ if [ "$MODE" = full ]; then
     fi
   done
 fi
+if [ "$MODE" = smoke ]; then bigcases "$N2"; fi
+fi # mode is not big
 
 report_free end
 echo "=== done, failed cases: $FAILS"

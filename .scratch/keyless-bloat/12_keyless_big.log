@@ -1,0 +1,288 @@
+=== experiment 12 big, image postgres:16-alpine, Mi.  9 Dez. 2026 20:23:04 CET
+FREE start: host_gb=81 container_mb=20098
+=== CASE n=10000000 pct=1 dup=0 replace=1 verify=0 shape=array PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes   |  m_rows  | stage_rows 
+------------+----------+------------
+ 1638342656 | 10000000 |   10000000
+(1 row)
+
+LOAD label=diff_before cpu_usec=23318037 io_rbytes=175316992 io_wbytes=11185659904 mem_peak=4294967296 temp_bytes=140000000 temp_files=1 blks_read=993093 blks_hit=21070832 wal_lsn=0/7043AFD0 wal_fpi=1514 wal_bytes_total=1855554827
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 27819.400 ms (00:27.819)
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+ 220000 |    110000 |    110000
+(1 row)
+
+LOAD label=diff_after cpu_usec=47350658 io_rbytes=1639612416 io_wbytes=13944930304 mem_peak=4294967296 temp_bytes=3175987968 temp_files=4 blks_read=1381771 blks_hit=21092491 wal_lsn=0/70441D88 wal_fpi=1516 wal_bytes_total=1855582740
+== keyed diff, for reference
+LOAD label=keyed_before cpu_usec=47354344 io_rbytes=1639612416 io_wbytes=13944930304 mem_peak=4294967296 temp_bytes=3175987968 temp_files=4 blks_read=1381771 blks_hit=21092491 wal_lsn=0/70441D88 wal_fpi=1516 wal_bytes_total=1855582740
+Time: 25607.524 ms (00:25.608)
+LOAD label=keyed_after cpu_usec=66025468 io_rbytes=5820878848 io_wbytes=16890802176 mem_peak=4294967296 temp_bytes=6280390852 temp_files=12 blks_read=2149679 blks_hit=21126918 wal_lsn=0/70449E28 wal_fpi=1519 wal_bytes_total=1855615456
+== bag publish
+LOAD label=publish_before cpu_usec=66097957 io_rbytes=5820968960 io_wbytes=16987709440 mem_peak=4294967296 temp_bytes=6280390852 temp_files=12 blks_read=2149688 blks_hit=21127217 wal_lsn=0/7044B0A0 wal_fpi=1519 wal_bytes_total=1855620015
+Time: 0.023 ms
+                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=11780.801..11780.803 rows=0 loops=1)
+   Buffers: shared hit=118692 read=291602 dirtied=107636 written=85803, local read=4672, temp read=146258 written=146258
+   ->  Hash Join (actual time=4930.473..6534.032 rows=110000 loops=1)
+         Hash Cond: (d._ctid = m.ctid)
+         Join Filter: ((NOT (m.id IS DISTINCT FROM d.id)) AND (NOT (m.linenr IS DISTINCT FROM d.linenr)) AND (NOT (m.part IS DISTINCT FROM d.part)) AND (NOT (m.supp IS DISTINCT FROM d.supp)) AND (NOT (m.qty IS DISTINCT FROM d.qty)) AND (NOT (m.price IS DISTINCT FROM d.price)) AND (NOT (m.disc IS DISTINCT FROM d.disc)) AND (NOT (m.tax IS DISTINCT FROM d.tax)) AND (NOT (m.flag IS DISTINCT FROM d.flag)) AND (NOT (m.status IS DISTINCT FROM d.status)) AND (NOT (m.ship IS DISTINCT FROM d.ship)) AND (NOT (m.commitd IS DISTINCT FROM d.commitd)) AND (NOT (m.receipt IS DISTINCT FROM d.receipt)) AND (NOT (m.instr IS DISTINCT FROM d.instr)) AND (NOT (m.mode IS DISTINCT FROM d.mode)) AND (NOT (m.comment IS DISTINCT FROM d.comment)))
+         Buffers: shared hit=16027 read=183966, local read=4672, temp read=146258 written=146258
+         ->  Subquery Scan on d (actual time=380.826..493.558 rows=110000 loops=1)
+               Buffers: local read=4672
+               ->  ProjectSet (actual time=380.773..464.676 rows=110000 loops=1)
+                     Buffers: local read=4672
+                     ->  Seq Scan on _diff (actual time=380.733..420.807 rows=110000 loops=1)
+                           Filter: (_n < 0)
+                           Rows Removed by Filter: 110000
+                           Buffers: local read=4672
+         ->  Hash (actual time=4545.267..4545.267 rows=10000000 loops=1)
+               Buckets: 4194304  Batches: 4  Memory Usage: 443919kB
+               Buffers: shared hit=16027 read=183966, temp written=143120
+               ->  Seq Scan on m (actual time=0.109..1391.930 rows=10000000 loops=1)
+                     Buffers: shared hit=16027 read=183966
+ Planning:
+   Buffers: shared hit=88 read=2
+ Planning Time: 3.305 ms
+ Execution Time: 11812.225 ms
+(23 rows)
+
+Time: 11818.959 ms (00:11.819)
+Time: 325.588 ms
+Time: 45.674 ms
+ wal_bytes |  m_bytes   
+-----------+------------
+ 878872184 | 1652563968
+(1 row)
+
+LOAD label=publish_after cpu_usec=73638248 io_rbytes=5960736768 io_wbytes=19130150912 mem_peak=4294967296 temp_bytes=7478518286 temp_files=18 blks_read=2450785 blks_hit=21359929 wal_lsn=0/A4A73718 wal_fpi=106001 wal_bytes_total=2730882119
+LOAD label=publish_ckpt cpu_usec=73957930 io_rbytes=5960736768 io_wbytes=19695640576 mem_peak=4294967296 temp_bytes=7478518286 temp_files=18 blks_read=2450785 blks_hit=21359929 wal_lsn=0/A4A738B0 wal_fpi=106001 wal_bytes_total=2730882497
+== replace as today
+LOAD label=replace_before cpu_usec=73961049 io_rbytes=5960736768 io_wbytes=19695661056 mem_peak=4294967296 temp_bytes=7478518286 temp_files=18 blks_read=2450785 blks_hit=21359929 wal_lsn=0/A4A73960 wal_fpi=106001 wal_bytes_total=2730882661
+Time: 0.029 ms
+Time: 6072.309 ms (00:06.072)
+Time: 10247.723 ms (00:10.248)
+Time: 4.546 ms
+ wal_bytes  |  m_bytes   
+------------+------------
+ 4042700904 | 3290267648
+(1 row)
+
+LOAD label=replace_after cpu_usec=84476675 io_rbytes=7318978560 io_wbytes=27265257472 mem_peak=4294967296 temp_bytes=7478518286 temp_files=18 blks_read=2852465 blks_hit=41859493 wal_lsn=1/959DF1C8 wal_fpi=307737 wal_bytes_total=6736293873
+LOAD label=replace_ckpt cpu_usec=84577801 io_rbytes=7318978560 io_wbytes=27711488000 mem_peak=4294967296 temp_bytes=7478518286 temp_files=18 blks_read=2852465 blks_hit=41859493 wal_lsn=1/959DF328 wal_fpi=307737 wal_bytes_total=6736294201
+== vacuum after replace
+LOAD label=vacuum_before cpu_usec=84580097 io_rbytes=7318978560 io_wbytes=27711488000 mem_peak=4294967296 temp_bytes=7478518286 temp_files=18 blks_read=2852465 blks_hit=41859493 wal_lsn=1/959DF328 wal_fpi=307737 wal_bytes_total=6736294201
+Time: 10369.392 ms (00:10.369)
+ wal_bytes |  m_bytes   
+-----------+------------
+ 115059976 | 3290267648
+(1 row)
+
+LOAD label=vacuum_after cpu_usec=87428522 io_rbytes=9097592832 io_wbytes=30497607680 mem_peak=4294967296 temp_bytes=7478518286 temp_files=18 blks_read=3238093 blks_hit=42277433 wal_lsn=1/9C79A030 wal_fpi=509480 wal_bytes_total=6847396430
+RESULT n=10000000 pct=1 dup=0 shape=array replace=1 verify=0
+  m_bytes   |  m_rows  
+------------+----------
+ 3290267648 | 10000000
+(1 row)
+
+=== CASE n=10000000 pct=0 dup=0 replace=0 verify=0 shape=array PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes   |  m_rows  | stage_rows 
+------------+----------+------------
+ 1638342656 | 10000000 |   10000000
+(1 row)
+
+LOAD label=diff_before cpu_usec=110686442 io_rbytes=9269026816 io_wbytes=39672659968 mem_peak=4294967296 temp_bytes=140000000 temp_files=1 blks_read=992919 blks_hit=21070729 wal_lsn=2/B687308 wal_fpi=510476 wal_bytes_total=8697448208
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 30754.770 ms (00:30.755)
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+      0 |           |          
+(1 row)
+
+LOAD label=diff_after cpu_usec=135595415 io_rbytes=11856064512 io_wbytes=43236372480 mem_peak=4294967296 temp_bytes=3179338496 temp_files=4 blks_read=1376960 blks_hit=21087897 wal_lsn=2/B68E110 wal_fpi=510478 wal_bytes_total=8697476121
+== keyed diff, for reference
+LOAD label=keyed_before cpu_usec=135598422 io_rbytes=11856064512 io_wbytes=43236372480 mem_peak=4294967296 temp_bytes=3179338496 temp_files=4 blks_read=1376960 blks_hit=21087897 wal_lsn=2/B68E110 wal_fpi=510478 wal_bytes_total=8697476121
+Time: 25439.035 ms (00:25.439)
+LOAD label=keyed_after cpu_usec=155900067 io_rbytes=16943771648 io_wbytes=46268555264 mem_peak=4294967296 temp_bytes=6286041534 temp_files=12 blks_read=2144888 blks_hit=21120351 wal_lsn=2/B6961B0 wal_fpi=510481 wal_bytes_total=8697508767
+== bag publish
+LOAD label=publish_before cpu_usec=156011013 io_rbytes=16943894528 io_wbytes=46357565440 mem_peak=4294967296 temp_bytes=6286041534 temp_files=12 blks_read=2144901 blks_hit=21120646 wal_lsn=2/B697390 wal_fpi=510481 wal_bytes_total=8697513326
+Time: 0.035 ms
+                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                         
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=0.003..0.003 rows=0 loops=1)
+   ->  Nested Loop (actual time=0.002..0.003 rows=0 loops=1)
+         ->  Subquery Scan on d (actual time=0.002..0.002 rows=0 loops=1)
+               ->  ProjectSet (actual time=0.002..0.002 rows=0 loops=1)
+                     ->  Seq Scan on _diff (actual time=0.001..0.001 rows=0 loops=1)
+                           Filter: (_n < 0)
+         ->  Tid Scan on m (never executed)
+               TID Cond: (ctid = d._ctid)
+               Filter: ((NOT (id IS DISTINCT FROM d.id)) AND (NOT (linenr IS DISTINCT FROM d.linenr)) AND (NOT (part IS DISTINCT FROM d.part)) AND (NOT (supp IS DISTINCT FROM d.supp)) AND (NOT (qty IS DISTINCT FROM d.qty)) AND (NOT (price IS DISTINCT FROM d.price)) AND (NOT (disc IS DISTINCT FROM d.disc)) AND (NOT (tax IS DISTINCT FROM d.tax)) AND (NOT (flag IS DISTINCT FROM d.flag)) AND (NOT (status IS DISTINCT FROM d.status)) AND (NOT (ship IS DISTINCT FROM d.ship)) AND (NOT (commitd IS DISTINCT FROM d.commitd)) AND (NOT (receipt IS DISTINCT FROM d.receipt)) AND (NOT (instr IS DISTINCT FROM d.instr)) AND (NOT (mode IS DISTINCT FROM d.mode)) AND (NOT (comment IS DISTINCT FROM d.comment)))
+ Planning:
+   Buffers: shared hit=88 read=2
+ Planning Time: 3.345 ms
+ Execution Time: 3.468 ms
+(13 rows)
+
+Time: 10.850 ms
+Time: 1.358 ms
+Time: 0.055 ms
+ wal_bytes |  m_bytes   
+-----------+------------
+         0 | 1638342656
+(1 row)
+
+LOAD label=publish_after cpu_usec=156016947 io_rbytes=16943976448 io_wbytes=46357565440 mem_peak=4294967296 temp_bytes=6286041534 temp_files=12 blks_read=2144909 blks_hit=21120765 wal_lsn=2/B697390 wal_fpi=510481 wal_bytes_total=8697513326
+LOAD label=publish_ckpt cpu_usec=156019574 io_rbytes=16943976448 io_wbytes=46357585920 mem_peak=4294967296 temp_bytes=6286041534 temp_files=12 blks_read=2144909 blks_hit=21120765 wal_lsn=2/B697440 wal_fpi=510481 wal_bytes_total=8697513490
+RESULT n=10000000 pct=0 dup=0 shape=array replace=0 verify=0
+  m_bytes   |  m_rows  
+------------+----------
+ 1638342656 | 10000000
+(1 row)
+
+=== CASE n=10000000 pct=100 dup=0 replace=0 verify=0 shape=array PGOPTIONS=
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes   |  m_rows  | stage_rows 
+------------+----------+------------
+ 1638342656 | 10000000 |   10000000
+(1 row)
+
+LOAD label=diff_before cpu_usec=183887716 io_rbytes=17185202176 io_wbytes=55423234048 mem_peak=4294967296 temp_bytes=140000000 temp_files=1 blks_read=957542 blks_hit=21008115 wal_lsn=2/7A584E10 wal_fpi=511478 wal_bytes_total=10547567019
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 42674.017 ms (00:42.674)
+  groups  | to_insert | to_delete 
+----------+-----------+-----------
+ 20000000 |  10000000 |  10000000
+(1 row)
+
+LOAD label=diff_after cpu_usec=223384203 io_rbytes=24149528576 io_wbytes=66579562496 mem_peak=4294971392 temp_bytes=2901555968 temp_files=4 blks_read=1738820 blks_hit=21453324 wal_lsn=2/7A58BC90 wal_fpi=511480 wal_bytes_total=10547595124
+== keyed diff, for reference
+LOAD label=keyed_before cpu_usec=223390091 io_rbytes=24149528576 io_wbytes=66579562496 mem_peak=4294971392 temp_bytes=2901555968 temp_files=4 blks_read=1738820 blks_hit=21453324 wal_lsn=2/7A58BC90 wal_fpi=511480 wal_bytes_total=10547595124
+Time: 24639.008 ms (00:24.639)
+LOAD label=keyed_after cpu_usec=246652269 io_rbytes=26566111232 io_wbytes=70086823936 mem_peak=4294971392 temp_bytes=5820550277 temp_files=12 blks_read=2431892 blks_hit=21655621 wal_lsn=2/7A593D78 wal_fpi=511483 wal_bytes_total=10547627908
+== bag publish
+LOAD label=publish_before cpu_usec=246844020 io_rbytes=26566225920 io_wbytes=70184992768 mem_peak=4294971392 temp_bytes=5820550277 temp_files=12 blks_read=2431904 blks_hit=21655917 wal_lsn=2/7A594FF0 wal_fpi=511483 wal_bytes_total=10547632467
+Time: 0.025 ms
+                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=55593.858..55593.872 rows=0 loops=1)
+   Buffers: shared hit=9416088 read=983898 dirtied=799978 written=760602, local read=434688, temp read=432494 written=432494
+   ->  Hash Join (actual time=5450.152..31347.470 rows=10000000 loops=1)
+         Hash Cond: (d._ctid = m.ctid)
+         Join Filter: ((NOT (m.id IS DISTINCT FROM d.id)) AND (NOT (m.linenr IS DISTINCT FROM d.linenr)) AND (NOT (m.part IS DISTINCT FROM d.part)) AND (NOT (m.supp IS DISTINCT FROM d.supp)) AND (NOT (m.qty IS DISTINCT FROM d.qty)) AND (NOT (m.price IS DISTINCT FROM d.price)) AND (NOT (m.disc IS DISTINCT FROM d.disc)) AND (NOT (m.tax IS DISTINCT FROM d.tax)) AND (NOT (m.flag IS DISTINCT FROM d.flag)) AND (NOT (m.status IS DISTINCT FROM d.status)) AND (NOT (m.ship IS DISTINCT FROM d.ship)) AND (NOT (m.commitd IS DISTINCT FROM d.commitd)) AND (NOT (m.receipt IS DISTINCT FROM d.receipt)) AND (NOT (m.instr IS DISTINCT FROM d.instr)) AND (NOT (m.mode IS DISTINCT FROM d.mode)) AND (NOT (m.comment IS DISTINCT FROM d.comment)))
+         Buffers: shared hit=16073 read=183920, local read=434688, temp read=432494 written=432494
+         ->  Subquery Scan on d (actual time=446.606..10489.034 rows=10000000 loops=1)
+               Buffers: local read=434688
+               ->  ProjectSet (actual time=446.565..8091.331 rows=10000000 loops=1)
+                     Buffers: local read=434688
+                     ->  Seq Scan on _diff (actual time=446.518..4635.390 rows=10000000 loops=1)
+                           Filter: (_n < 0)
+                           Rows Removed by Filter: 10000000
+                           Buffers: local read=434688
+         ->  Hash (actual time=4998.609..4998.610 rows=10000000 loops=1)
+               Buckets: 4194304  Batches: 4  Memory Usage: 443919kB
+               Buffers: shared hit=16073 read=183920, temp written=143120
+               ->  Seq Scan on m (actual time=0.324..2025.966 rows=10000000 loops=1)
+                     Buffers: shared hit=16073 read=183920
+ Planning:
+   Buffers: shared hit=88 read=2
+ Planning Time: 2.923 ms
+ Execution Time: 55624.014 ms
+(23 rows)
+
+Time: 55630.191 ms (00:55.630)
+Time: 14273.020 ms (00:14.273)
+Time: 6.093 ms
+ wal_bytes  |  m_bytes   
+------------+------------
+ 8714439128 | 2970075136
+(1 row)
+
+LOAD label=publish_after cpu_usec=305417661 io_rbytes=37684006912 io_wbytes=90280513536 mem_peak=4294971392 temp_bytes=9363521977 temp_files=18 blks_read=4285462 blks_hit=41408670 wal_lsn=4/81C519C8 wal_fpi=1311533 wal_bytes_total=19199506661
+LOAD label=publish_ckpt cpu_usec=305535721 io_rbytes=37684006912 io_wbytes=90917142528 mem_peak=4294971392 temp_bytes=9363521977 temp_files=18 blks_read=4285462 blks_hit=41408670 wal_lsn=4/81C51B28 wal_fpi=1311533 wal_bytes_total=19199506989
+RESULT n=10000000 pct=100 dup=0 shape=array replace=0 verify=0
+  m_bytes   |  m_rows  
+------------+----------
+ 2970075136 | 10000000
+(1 row)
+
+=== CASE n=10000000 pct=1 dup=0 replace=0 verify=0 shape=array PGOPTIONS=-c work_mem=4MB
+NOTICE:  database "k" does not exist, skipping
+== mirror m
+== staging _stage (TEMP)
+  m_bytes   |  m_rows  | stage_rows 
+------------+----------+------------
+ 1638342656 | 10000000 |   10000000
+(1 row)
+
+LOAD label=diff_before cpu_usec=334133946 io_rbytes=39054360576 io_wbytes=104080633856 mem_peak=4294971392 temp_bytes=140000000 temp_files=1 blks_read=992968 blks_hit=21070588 wal_lsn=4/F42B5BB8 wal_fpi=1512523 wal_bytes_total=21106732134
+== bag diff (max_parallel_workers_per_gather = 0: a TEMP table cannot be read in parallel anyway)
+Time: 45036.649 ms (00:45.037)
+ groups | to_insert | to_delete 
+--------+-----------+-----------
+ 220000 |    110000 |    110000
+(1 row)
+
+LOAD label=diff_after cpu_usec=366432767 io_rbytes=47814729728 io_wbytes=113445527552 mem_peak=4294971392 temp_bytes=3176004352 temp_files=4 blks_read=1381601 blks_hit=21092369 wal_lsn=4/F42BCA08 wal_fpi=1512525 wal_bytes_total=21106760119
+== keyed diff, for reference
+LOAD label=keyed_before cpu_usec=366439635 io_rbytes=47814729728 io_wbytes=113445527552 mem_peak=4294971392 temp_bytes=3176004352 temp_files=4 blks_read=1381601 blks_hit=21092369 wal_lsn=4/F42BCA08 wal_fpi=1512525 wal_bytes_total=21106760119
+Time: 30116.912 ms (00:30.117)
+LOAD label=keyed_after cpu_usec=388339974 io_rbytes=50942300160 io_wbytes=117518360576 mem_peak=4294971392 temp_bytes=7877874659 temp_files=768 blks_read=2149419 blks_hit=21126885 wal_lsn=4/F42C4AF0 wal_fpi=1512528 wal_bytes_total=21106792953
+== bag publish
+LOAD label=publish_before cpu_usec=388475773 io_rbytes=50942414848 io_wbytes=117622951936 mem_peak=4294971392 temp_bytes=7877874659 temp_files=768 blks_read=2149431 blks_hit=21127181 wal_lsn=4/F42C5D08 wal_fpi=1512528 wal_bytes_total=21106797392
+Time: 0.022 ms
+                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Delete on m (actual time=12489.428..12489.431 rows=0 loops=1)
+   Buffers: shared hit=119691 read=290603 dirtied=107368 written=86411, local read=4672, temp read=194545 written=194545
+   ->  Hash Join (actual time=6725.947..8724.381 rows=110000 loops=1)
+         Hash Cond: (d._ctid = m.ctid)
+         Join Filter: ((NOT (m.id IS DISTINCT FROM d.id)) AND (NOT (m.linenr IS DISTINCT FROM d.linenr)) AND (NOT (m.part IS DISTINCT FROM d.part)) AND (NOT (m.supp IS DISTINCT FROM d.supp)) AND (NOT (m.qty IS DISTINCT FROM d.qty)) AND (NOT (m.price IS DISTINCT FROM d.price)) AND (NOT (m.disc IS DISTINCT FROM d.disc)) AND (NOT (m.tax IS DISTINCT FROM d.tax)) AND (NOT (m.flag IS DISTINCT FROM d.flag)) AND (NOT (m.status IS DISTINCT FROM d.status)) AND (NOT (m.ship IS DISTINCT FROM d.ship)) AND (NOT (m.commitd IS DISTINCT FROM d.commitd)) AND (NOT (m.receipt IS DISTINCT FROM d.receipt)) AND (NOT (m.instr IS DISTINCT FROM d.instr)) AND (NOT (m.mode IS DISTINCT FROM d.mode)) AND (NOT (m.comment IS DISTINCT FROM d.comment)))
+         Buffers: shared hit=16072 read=183921, local read=4672, temp read=194545 written=194545
+         ->  Subquery Scan on d (actual time=378.145..481.246 rows=110000 loops=1)
+               Buffers: local read=4672
+               ->  ProjectSet (actual time=378.104..454.650 rows=110000 loops=1)
+                     Buffers: local read=4672
+                     ->  Seq Scan on _diff (actual time=378.067..415.686 rows=110000 loops=1)
+                           Filter: (_n < 0)
+                           Rows Removed by Filter: 110000
+                           Buffers: local read=4672
+         ->  Hash (actual time=6346.255..6346.255 rows=10000000 loops=1)
+               Buckets: 65536  Batches: 256  Memory Usage: 6888kB
+               Buffers: shared hit=16072 read=183921, temp written=189992
+               ->  Seq Scan on m (actual time=0.039..1529.484 rows=10000000 loops=1)
+                     Buffers: shared hit=16072 read=183921
+ Planning:
+   Buffers: shared hit=88 read=2
+ Planning Time: 0.896 ms
+ Execution Time: 12494.867 ms
+(23 rows)
+
+Time: 12496.821 ms (00:12.497)
+Time: 557.948 ms
+Time: 62.958 ms
+ wal_bytes |  m_bytes   
+-----------+------------
+ 881238360 | 1652563968
+(1 row)
+
+LOAD label=publish_after cpu_usec=397727402 io_rbytes=51049144320 io_wbytes=120024059904 mem_peak=4294971392 temp_bytes=9469428831 temp_files=1278 blks_read=2449490 blks_hit=21360855 wal_lsn=5/28B2FE60 wal_fpi=1617299 wal_bytes_total=21984417915
+LOAD label=publish_ckpt cpu_usec=398010078 io_rbytes=51049439232 io_wbytes=120475017216 mem_peak=4294971392 temp_bytes=9469428831 temp_files=1278 blks_read=2449526 blks_hit=21360895 wal_lsn=5/28B2FFF8 wal_fpi=1617299 wal_bytes_total=21984418293
+RESULT n=10000000 pct=1 dup=0 shape=array replace=0 verify=0
+  m_bytes   |  m_rows  
+------------+----------
+ 1652563968 | 10000000
+(1 row)
+
+FREE end: host_gb=79 container_mb=19090
+=== done, failed cases: 0

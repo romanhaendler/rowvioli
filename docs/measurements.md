@@ -396,7 +396,23 @@ The size of the mirror over 13 runs, 30 s apart, the last five with a `REPEATABL
 
 Replaced as a whole and with autovacuum in between, the file swings between once and twice the data: every second vacuum finds the free half at the end and cuts it off. With a snapshot held it grows by the whole table per run, and stays that large when the snapshot is gone, since the rows then lie at the end of the file. In the bag series autovacuum never ran: 130,000 dead rows are below its threshold of 200,050, so the series ended before its steady size showed.
 
-Limitations: every number is a single measurement. 10⁷ rows were not run: Docker's disk had 4.7 GB free and that case needs about 13 GB, so it is not known whether the grouping spills and how the times grow. Neither was a reader beside the runs, nor rows changed side by side, nor a run of the bag series long enough for autovacuum.
+**At 10⁷ rows, with the load on the server** (`bash 12_keyless.sh big`, the same day; logs `12_keyless_big.log` and `12_keyless_big_tid.log`). The mirror is 1.64 GB, the `ctid`s are an array. Beside the time: the CPU time of the whole container (backend, checkpointer, autovacuum; from its cgroup), the bytes it wrote to disk including the checkpoint after the step, temp files and WAL. The staging table is written either way and is not counted.
+
+| | Time | In the transaction | CPU | Written to disk | of which temp files | WAL | Table afterwards |
+|---|---|---|---|---|---|---|---|
+| Today: replace, and the vacuum after it | 16.3 s + 10.4 s | 16.3 s | 13.3 s | 10.3 GB | 0 | 3.9 GB | 3.29 GB |
+| Bag diff, nothing changed | 30.8 s | 0.01 s | 24.9 s | 3.4 GB | 2.9 GB | 0 | 1.64 GB |
+| Bag diff, 1 % changed | 30.4 s | 2.6 s | 26.2 s | 4.2 GB | 2.9 GB | 0.8 GB | 1.65 GB |
+| Bag diff, 100 % changed | 112.6 s | 69.9 s | 98.1 s | 30.4 GB | 6.0 GB | 8.3 GB | 2.97 GB |
+| The keyed diff alone, for comparison | 25.6 s | | 18.7 s | 2.8 GB | 3.0 GB | 0 | |
+
+- **The load moves from writing to computing.** At 1 % changed the server spends twice the CPU time and writes 41 % of the bytes and 21 % of the WAL; the vacuum of the whole table falls away. The comparison spills 2.9 GB of temp files in every run, as the keyed diff does (3.0 GB).
+- **At this size the bag diff costs what the keyed diff costs:** 27.8 s against 25.6 s (30.8 s with nothing changed), 24.0 s of CPU against 18.7 s. With `work_mem` 4 MB it takes 45.0 s against 30.1 s and writes 8.9 GB.
+- **The delete needs a TID scan.** Left alone, the planner joins the `ctid`s by hashing the whole mirror: 11.8 s for 110,000 rows, 1.1 GB of temp files, a transaction of 12.2 s. With `enable_hashjoin` and `enable_mergejoin` off inside the transaction it is a nested loop with a TID scan per row: 2.5 s, no temp file, a transaction of 2.6 s. The row of the table above is that one.
+- **Every row changed is the bad case:** 7 times the time and CPU of today, 3 times the bytes written, twice the WAL (a deleted page and an inserted page each logged whole). Published as today after the comparison it would be the comparison (42.7 s, 39.5 s of CPU, 10.6 GB written) plus today's replace: 59 s, 53 s of CPU, 21 GB. Computed, not measured.
+- **Memory** says nothing here: the container stood at its limit of 4 GB throughout, page cache included.
+
+Limitations: every number is a single measurement. Not measured: a reader beside the runs, rows changed side by side, a bag series long enough for autovacuum, duplicates at 10⁷ rows, the forced TID scan at 100 % changed, and a whole run of the program, in which the read from the source comes on top on both sides.
 
 ## Summary
 
