@@ -46,7 +46,7 @@ What follows from it:
 | `target_schema` | source or table | `raw_<name>` | Schema of the target tables. At the source it is the default of its tables. |
 | `target_table` | table | last part of the name | Name of the target table. Refused at the source: it can belong to one table only. |
 | `parallel` | source | 2 | Maximum number of tables of this source loading at the same time. |
-| `key` | table | none | Columns that identify a row. Without a key the table is replaced as a whole. |
+| `key` | table | none | Columns that identify a row. Without a key the whole row is the key and a row may occur more than once; every column is compared on every run ([The target](target.md)). |
 | `log` | source or table | on | Keep a change log. `log = false` switches it off. Tables without a key never have one. |
 | `log_keep` | source or table | forever | How long the change log keeps what ended, for example `365d`, written as `max_age`. A row goes once the version it began ended longer ago, a `D` row once it is older; the history within that time stays the same ([History](target.md#history)). Refused for a table without a key or with `log = false`; on a source it holds for every table, so a source with such a table sets it per table. |
 | `renamed` | table | none | Columns the source renamed, as `{ new = "old" }`, for a rename the data cannot prove. See below. |

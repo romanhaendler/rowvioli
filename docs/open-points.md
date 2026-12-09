@@ -65,7 +65,7 @@ Unchanged from the first round:
 - **Each file of a pattern is checked before it is read**, about 3 ms per file: 10,000 files take half a minute before the first row. A pattern reads 50 files at a time; open files under Linux were not measured.
 - **A JSON file is read twice**, once for its columns and once for its rows; so is every file of a pattern of JSON files.
 - **A REST field whose own name contains a dot cannot be named in `rows`**, and `apply` does not check `rows`: a value that is not text fails at the run.
-- **Tables without a key** are replaced as a whole on every run, have no change log, and bloat until autovacuum has run.
+- **Tables without a key** have no change log and cost a comparison of every column per run. One whose rows all change on every run stays at up to twice its size until vacuum has run, and grows by its whole size per run while a long query, an open transaction or a standby holds vacuum back (decision 59); `autovacuum_vacuum_cost_delay = 0` on the mirror is the operator's choice. A publication that replicates deletes needs `REPLICA IDENTITY FULL` on such a mirror.
 - **Advisory locks share one number space per database.** Another application using two-key advisory locks in the same database could collide.
 - **An idle worker keeps one connection to the target open**, with which it asks whether something is claimable.
 - **A process per run costs about 0.18 s.** It matters only for hundreds of tiny tables per minute on one machine.
