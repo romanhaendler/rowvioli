@@ -12,10 +12,11 @@ Added:
 
 - The status view has the column `late` (the age above `max_age`, empty while the promise is kept, filled whatever the status) and the column `warning`, apart from `reason`: `runs usually take 3m, so the mirror gets 6m old before the next run can publish: more than max_age 5m` when the usual run time is above half of `max_age`, and `due for 24m and no worker has taken it` when a table is late, due, not loading and not failed. `rowvioli status` shows `late` after `age` and the warning in its last column, after the reason or the progress.
 - `rowvioli status --check` breaks on a late table as well, with no grace time, beside `failed` and a table due for longer than `--grace` without loading. A table that cannot keep its `max_age` breaks it in every cycle until `max_age` is raised or the read is made faster.
+- `rowvioli run` tries each table at most once and ends: under the new due rule a table whose lead reaches its `max_age` is due again the moment it is published, and a `run` under cron or CI would otherwise never return. `work` is unchanged and loads such a table without a break.
 
 Upgrade:
 
-- The schema of the target is version 6. `rowvioli init` brings a target of version 5 (or 4 or 3) to 6: two columns `read_at` and `usual_run` on `_rowvioli.tables`, filled for every table from its last successful run in `_rowvioli.runs` (a table without one takes `loaded_at` and no usual run time), and the status and freshness views replaced in place, so grants on them stay. Every worker is updated with this release: a worker of 0.7.0 or older refuses version 6, and this program refuses version 5 until `init` has run.
+- The schema of the target is version 6. `rowvioli init` brings a target of version 5 (or 4 or 3) to 6: two columns `read_at` and `usual_run` on `_rowvioli.tables`, filled for every published table from its last successful run in `_rowvioli.runs` (a published table without one takes `loaded_at` and no usual run time; a table never published has neither), and the status and freshness views replaced in place, so grants on them stay. `init` prints no `GRANT`. The status view gets `read_at`, `usual_run`, `late` and `warning` as its last columns. Every worker is updated with this release: a worker of 0.7.0 or older refuses version 6, and this program refuses version 5 until `init` has run.
 
 ## 0.7.0 (2026-12-10)
 
