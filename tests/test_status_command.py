@@ -35,7 +35,8 @@ def test_one_row_per_table_with_max_age_due_and_status(rv, add):
     add("erp", "fresh", max_age="1d", loaded_at=recent, read_at=recent, attempted_at=recent, attempts=0)
     add("erp", "never")
     got = {r[1]: r for r in rows(rv)}
-    assert got["late"][-2:] == ["now", "ok"]  # ok, yet due: nobody took it
+    assert " now " in " ".join(got["late"]) and " ok due for " in " ".join(got["late"])  # ok, yet due: nobody took it
+    assert "no worker has taken it" in " ".join(got["late"])
     assert "in" in got["fresh"] and got["fresh"][-1] == "ok"  # how the age splits depends on rounding
     assert got["never"][2:] == ["raw_erp.never", "1h", "now", "new"]  # the target name; no age
 
@@ -192,8 +193,8 @@ def test_check_prints_nothing_and_exits_0_when_all_is_well(rv, add):
 
 
 def test_grace_moves_the_line_and_a_loading_table_does_not_break_the_check(rv, add):
-    old = datetime.now(timezone.utc) - timedelta(minutes=70)  # due for 10 minutes
-    add("erp", "late", loaded_at=old, read_at=old, attempted_at=old, attempts=0)
+    old = datetime.now(timezone.utc) - timedelta(minutes=40)  # due for 10 minutes, not late
+    add("erp", "late", loaded_at=old, read_at=old, usual_run="14m 55s", attempted_at=old, attempts=0)
     assert rv.run("status", "--check", "--grace", "30m").returncode == 0
     assert rv.run("status", "--check", "--grace", "5m").returncode == 1
     [(source_id, id)] = rv.target("select source_id, id from _rowvioli.status")
@@ -223,8 +224,8 @@ def test_check_with_a_name_of_no_table_exits_1_and_says_so(rv, add):
 def test_grace_0s_counts_every_due_table_and_a_grace_the_target_cannot_hold_is_refused_at_the_argument(rv, add):
     add("erp", "new")  # due now, which no grace time is over
     assert rv.run("status", "--check", "--grace", "0s").returncode == 0
-    old = datetime.now(timezone.utc) - timedelta(minutes=61)  # due for a minute
-    add("erp", "late", loaded_at=old, read_at=old, attempted_at=old, attempts=0)
+    old = datetime.now(timezone.utc) - timedelta(minutes=31)  # due for a minute, not late
+    add("erp", "late", loaded_at=old, read_at=old, usual_run="14m 55s", attempted_at=old, attempts=0)
     assert rv.run("status", "--check").returncode == 0
     r = rv.run("status", "--check", "--grace", "0s")
     assert r.returncode == 1 and [line.split()[1] for line in r.stdout.splitlines()[1:]] == ["late"], r.stdout
