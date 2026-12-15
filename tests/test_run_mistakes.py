@@ -279,12 +279,13 @@ def test_a_wrong_key_names_both_ways_out_and_keeps_the_key_id(erp):
 def test_a_renamed_table_is_new_again_without_age_or_old_reason_and_a_failure_waits_one_minute(erp):
     apply(erp, definition(erp, '"public.gone" = { key = ["id"] }\n'))
     failed(erp)
-    erp.target("update _rowvioli.tables set loaded_at = now() - interval '1 hour' where source_table = 'public.gone'")
+    erp.target("update _rowvioli.tables set loaded_at = now() - interval '1 hour', read_at = now() - interval '1 hour',"
+               " usual_run = '1 minute' where source_table = 'public.gone'")
     apply(erp, definition(erp, '"public.gone" = { key = ["id"], target_table = "other" }\n'))
     assert erp.target("select status, age is null, reason is null, due_at <= now() from _rowvioli.status "
                       "where source_table = 'public.gone'") == [("new", True, True, True)]
-    assert erp.target("select attempts, loaded_at is null from _rowvioli.tables "
-                      "where source_table = 'public.gone'") == [(0, True)]
+    assert erp.target("select attempts, loaded_at, read_at, usual_run from _rowvioli.tables "
+                      "where source_table = 'public.gone'") == [(0, None, None, None)]
     failed(erp)
     assert erp.target("select attempts, due_at > now() + interval '30 seconds', due_at <= now() + interval '61 seconds' "
                       "from _rowvioli.status where source_table = 'public.gone'") == [(1, True, True)]
