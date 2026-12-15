@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.0 (2026-12-15)
+
+Changed:
+
+- The age of a mirror counts from the moment the run that published it began, not from the end of the run. `age` in `rowvioli status` and `_rowvioli.status` is therefore larger than before by the length of the run, and `_rowvioli.freshness` counts a mirror as late, and its `worst_age`, from the read as well. `loaded_at`, `_loaded_at` and the history views stay the moment of publishing. The status view names the moment the read began as `read_at` (decision 60).
+- A table is due early enough that its run publishes before the mirror reaches its `max_age`: one `max_age` after its read began, less twice its usual run time and ten seconds. The usual run time is kept per table, the average of its successful runs in which each older run counts half as much as the one after it. Tables are read somewhat more often, every `max_age` minus that lead, and a table whose runs take a third of its `max_age` or more is read without a break. A request, a load time and the pause after a failure work as before. No setting is added.
+- A mirror is never older than its `max_age` as long as a worker is free and its runs take at most half of it. `docs/definition.md` and the README say so again, and the freshness view no longer is strict: a table that keeps its promise reads 100.0 % in `kept`, and anything less is a finding.
+
+Added:
+
+- The status view has the column `late` (the age above `max_age`, empty while the promise is kept, filled whatever the status) and the column `warning`, apart from `reason`: `runs usually take 3m, so the mirror gets 6m old before the next run can publish: more than max_age 5m` when the usual run time is above half of `max_age`, and `due for 24m and no worker has taken it` when a table is late, due, not loading and not failed. `rowvioli status` shows `late` after `age` and the warning in its last column, after the reason or the progress.
+- `rowvioli status --check` breaks on a late table as well, with no grace time, beside `failed` and a table due for longer than `--grace` without loading. A table that cannot keep its `max_age` breaks it in every cycle until `max_age` is raised or the read is made faster.
+- `rowvioli run` tries each table at most once and ends: under the new due rule a table whose lead reaches its `max_age` is due again the moment it is published, and a `run` under cron or CI would otherwise never return. `work` is unchanged and loads such a table without a break.
+
+Upgrade:
+
+- The schema of the target is version 6. `rowvioli init` brings a target of version 5 (or 4 or 3) to 6: two columns `read_at` and `usual_run` on `_rowvioli.tables`, filled for every published table from its last successful run in `_rowvioli.runs` (a published table without one takes `loaded_at` and no usual run time; a table never published has neither), and the status and freshness views replaced in place, so grants on them stay. `init` prints no `GRANT`. The status view gets `read_at`, `usual_run`, `late` and `warning` as its last columns. Every worker is updated with this release: a worker of 0.7.0 or older refuses version 6, and this program refuses version 5 until `init` has run.
+
 ## 0.7.0 (2026-12-10)
 
 Changed:
