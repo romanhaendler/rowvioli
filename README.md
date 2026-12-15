@@ -41,7 +41,7 @@ erp     public.orders     raw_erp.orders     5m       2m 28s         in 1m 2s   
 
 $ rowvioli status --check; echo $?    # only a failed or late table, or one nobody takes, for cron or a probe; nothing and 0 when all is well
 source  table     target            max_age  age     late  due  kept    status  reason
-crm     contacts  raw_crm.contacts  1d       3h 15s       now  70.0 %  failed  62 % of the rows would be deleted, more than max_delete_share = 0.5 allows: the source table may have been replaced or emptied; if so, max_delete_share = 1.0 on the table lets one run through
+crm     contacts  raw_crm.contacts  1d       3h 15s        now  70.0 %  failed  62 % of the rows would be deleted, more than max_delete_share = 0.5 allows: the source table may have been replaced or emptied; if so, max_delete_share = 1.0 on the table lets one run through
 1
 ```
 
@@ -90,7 +90,7 @@ the schema _rowvioli is ready in the target
 applied 1 sources with 1 tables
 2026-11-17 21:02:39 ▶ raw_try.customers started           run 1
 2026-11-17 21:02:39 ✔ raw_try.customers ok          0.5s           +3          ~0          -0
-source  table          target             max_age  age  late  due       kept     status  reason
+source  table          target             max_age  age  late  due         kept     status  reason
 try     customers.csv  raw_try.customers  1h       0s         in 59m 50s  100.0 %  ok
  customer_no | name  | city
 -------------+-------+-------
