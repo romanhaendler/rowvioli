@@ -87,11 +87,13 @@ SELECT t.id, t.source, t.source_table, t.target_schema || '.' || t.target_table 
   LEFT JOIN LATERAL (SELECT r.run FROM _rowvioli.runs r
                       WHERE r."table" = t.id AND r.status = 'ok' AND r.finished_at <= f.since
                       ORDER BY r.run DESC LIMIT 1) b ON true
-  -- each publish until the next or now: late from one max_age after its read, counted from the start of the measure on
-  LEFT JOIN LATERAL (SELECT sum(greatest(least(p.next, now()) - greatest(p.read + t.max_age, f.since),
+  -- each publish until the next or now: late from one max_age after its read, counted from the start of the measure
+  -- on, and not before the publish itself, so that a run longer than max_age does not count its lateness twice
+  LEFT JOIN LATERAL (SELECT sum(greatest(least(p.next, now()) - greatest(p.read + t.max_age, p.published, f.since),
                                          interval '0')) AS late,
                             max(least(p.next, now()) - p.read) AS worst_age
-                       FROM (SELECT r.started_at AS read, lead(r.finished_at) OVER (ORDER BY r.run) AS next
+                       FROM (SELECT r.started_at AS read, r.finished_at AS published,
+                                    lead(r.finished_at) OVER (ORDER BY r.run) AS next
                                FROM _rowvioli.runs r
                               WHERE r."table" = t.id AND r.status = 'ok' AND r.run >= b.run) p) m ON true
  WHERE t.enabled AND s.enabled;

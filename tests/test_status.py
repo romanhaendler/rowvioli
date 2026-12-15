@@ -312,6 +312,18 @@ def test_a_mirror_is_late_from_one_max_age_after_its_read_began_so_a_table_that_
     assert float(measured[1]) == pytest.approx(100 * (1 - 1 / 3))
 
 
+def test_runs_longer_than_max_age_count_each_late_moment_once(rv, table):
+    id = table(max_age="1h")
+    # runs of 10 minutes every half hour until three days ago, then runs of two hours back to back until now
+    freshness(rv, [(id, "ok", "select generate_series(now() - interval '31 days', now() - interval '3 days', "
+                              "interval '30 minutes')")], took="10 minutes")
+    measured = freshness(rv, [(id, "ok", "select generate_series(now() - interval '3 days' + interval '2 hours', "
+                                         "now(), interval '2 hours')")], took="2 hours")[id]
+    # late from 50 minutes after the last short run until the first long one publishes, and from then on always
+    assert float(measured[1]) == pytest.approx(100 * (1 - (70 + 70 / 60) / 720), abs=0.01)
+    assert measured[2] == pytest.approx(timedelta(hours=4), abs=timedelta(seconds=1))
+
+
 def test_a_gap_across_the_start_of_the_measure_counts_only_its_part_within_the_30_days(rv, table):
     id = table(max_age="1h")
     measured = freshness(rv, [(id, "ok", "select now() - interval '31 days' union "
