@@ -123,13 +123,14 @@ def command(a):
         sys.exit(1 if crashed or any(answer["status"] != "ok" for answer in answers.values()) else 0)
 
 
-STATUS = f"""SELECT id, source, source_table, target_table, extract(epoch FROM max_age)::bigint,
-       extract(epoch FROM age)::bigint, extract(epoch FROM late)::bigint,
+# {late} and {warning}: the columns, or nulls on a target before version 6, which has neither
+STATUS = """SELECT id, source, source_table, target_table, extract(epoch FROM max_age)::bigint,
+       extract(epoch FROM age)::bigint, extract(epoch FROM {late})::bigint,
        CASE WHEN due_at <= now() THEN NULL ELSE ceil(extract(epoch FROM due_at - now()))::bigint END,
-       status, reason, rows_written, rows_last_run, warning
+       status, reason, rows_written, rows_last_run, {warning}
   FROM _rowvioli.status
- WHERE {work.SCOPE}
-   AND ($3::text = '' OR status = 'failed' OR late IS NOT NULL OR (status <> 'loading' AND due_at < now() - $3::interval))
+ WHERE """ + work.SCOPE + """
+   AND ($3::text = '' OR status = 'failed' OR {late} IS NOT NULL OR (status <> 'loading' AND due_at < now() - $3::interval))
  ORDER BY source, source_table"""
 
 
@@ -146,8 +147,14 @@ def print_status(source, table, grace=None):
         if e.sqlstate not in ("42501", "42P01"):  # insufficient_privilege; undefined_table: a target of version 4
             raise
         kept = {}
-    for id, src, name, target_name, max_age, age, late, wait, status, reason, written, last, warning in target.sql(
-            conn, STATUS, [source, table, grace and grace[:-1] + " " + definition.UNITS[grace[-1]] or ""]):
+    params = [source, table, grace and grace[:-1] + " " + definition.UNITS[grace[-1]] or ""]
+    try:
+        rows = target.sql(conn, STATUS.format(late="late", warning="warning"), params)
+    except adbc.Error as e:
+        if e.sqlstate != "42703":  # undefined_column: a target of version 3 to 5, which `status` is allowed on
+            raise
+        rows = target.sql(conn, STATUS.format(late="NULL::interval", warning="NULL::text"), params)
+    for id, src, name, target_name, max_age, age, late, wait, status, reason, written, last, warning in rows:
         if status == "loading":  # progress in place of a reason, none yet: no reason
             reason = "" if written is None else f"{written:,} of about {last:,} rows" if last else f"{written:,} rows"
         reason = reason or warning  # a failure's reason, else the progress, else the view's warning

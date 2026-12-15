@@ -424,6 +424,12 @@ def test_a_target_of_the_released_0_7_0_gets_each_tables_read_and_usual_run_from
     rv.target("""delete from _rowvioli.runs where "table" = (select id from _rowvioli.tables
                                                              where target_table = 'dropped')""")
     assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]
+    # `status` works before `init`: no `late` on a target of version 5, and --check asks what it can
+    status = rv.run("status")
+    assert status.returncode == 0 and "raw_erp.dropped" in status.stdout, status.stdout + status.stderr
+    check = rv.run("status", "--check")
+    assert check.returncode == 1 and "raw_erp.customers" in check.stdout, check.stdout + check.stderr
+    assert "raw_erp.dropped" not in check.stdout
     r = rv.run("init")
     assert r.returncode == 0 and "GRANT" not in r.stdout, r.stdout + r.stderr
     assert rv.target("""select t.read_at = r.started_at, t.usual_run = r.finished_at - r.started_at
