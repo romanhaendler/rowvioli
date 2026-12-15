@@ -104,7 +104,7 @@ def test_a_late_table_due_and_waiting_says_no_worker_has_taken_it(rv, table):
     id = table(max_age="1h", attempts=0, attempted_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z",
                usual_run="1m")
     late = "read_at = now() - interval '1 hour 20 minutes'"  # due 2m 10s before its max_age ended
-    assert at_now(rv, id, late, "status, warning") == ("ok", "due for 22m 10s and no worker has taken it")
+    assert at_now(rv, id, late, "status, warning") == ("ok", "due for 22m 10s and no worker is free to take it")
     assert at_now(rv, id, "read_at = now() - interval '59 minutes'", "warning") == (None,)  # due, not late
     assert at_now(rv, id, late, "status, warning", holding=True) == ("loading", None)
     assert at_now(rv, id, late + ", attempts = 1, reason = 'zero rows'", "status, warning") == ("failed", None)
@@ -121,7 +121,7 @@ def test_a_late_table_waiting_for_a_slot_of_its_source_says_so(rv, table):
         assert at_now(rv, id, late, "warning") == (
             "due for 22m 10s, waiting for a free slot of its source: parallel = 1",)
         rv.target("update _rowvioli.sources set parallel = 2")
-        assert at_now(rv, id, late, "warning") == ("due for 22m 10s and no worker has taken it",)
+        assert at_now(rv, id, late, "warning") == ("due for 22m 10s and no worker is free to take it",)
 
 
 def test_failed_shows_its_reason_or_worker_lost(rv, table):

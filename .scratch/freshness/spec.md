@@ -74,7 +74,7 @@ source  table             target            max_age  age     late  due     kept 
 erp     public.orders     raw_erp.orders    5m       2m            in 1m   100.0 %  ok
 erp     public.stock      raw_erp.stock     5m       4m            now     61.2 %   ok       runs usually take 3m, so the mirror gets 6m 10s old before the next run can publish: more than max_age 5m
 erp     public.prices     raw_erp.prices    5m       7m      2m    now     98.7 %   loading  485,000 of about 1,000,000 rows
-crm     contacts          raw_crm.contacts  1h       1h 20m  20m   now     99.0 %   ok       due for 24m and no worker has taken it
+crm     contacts          raw_crm.contacts  1h       1h 20m  20m   now     99.0 %   ok       due for 24m and no worker is free to take it
 crm     accounts          raw_crm.accounts  1h       3h      2h    in 40s  71.4 %   failed   62 % of the rows would be deleted, ...
 ```
 
@@ -115,7 +115,7 @@ No setting is added to the definition.
 20. As an operator, I want `rowvioli status` to show `late` in a column after `age`, in the form of the other durations, so that I see it where I already look.
 21. As an operator, I want a table whose usual run taken twice plus ten seconds exceeds its maximum age to say so in the reason column although its status is `ok`: `runs usually take 3m, so the mirror gets 6m 10s old before the next run can publish: more than max_age 5m`, so that I learn it from the first slow run on and not from a consumer.
 22. As an operator, I want that sentence shown whether the table is late at this moment or not, so that the warning does not blink with the cycle.
-23. As an operator, I want a table that is late, due and not loading to say `due for 24m and no worker has taken it`, and `due for 24m, waiting for a free slot of its source: parallel = 1` when as many tables of its source are loading as `parallel` allows (added in review), so that I can tell missing workers (none running, too few slots, `parallel` or `max_running` reached) from slow runs.
+23. As an operator, I want a table that is late, due and not loading to say `due for 24m and no worker is free to take it`, and `due for 24m, waiting for a free slot of its source: parallel = 1` when as many tables of its source are loading as `parallel` allows (added in review), so that I can tell missing workers (none running, too few slots, `parallel` or `max_running` reached) from slow runs.
 24. As an operator, I want a failure's reason and a loading table's progress to keep the reason column as today, with `late` beside them, so that the more urgent text wins and the lateness is still there.
 25. As an operator, I want the warning as a column of its own in the status view (`warning`), apart from `reason`, so that `reason` keeps meaning "why the last run failed" for everything that reads it.
 26. As an operator with a role that may read only the status view, I want `late` and `warning` to work with that right alone.

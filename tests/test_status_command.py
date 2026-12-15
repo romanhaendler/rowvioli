@@ -36,7 +36,7 @@ def test_one_row_per_table_with_max_age_due_and_status(rv, add):
     add("erp", "never")
     got = {r[1]: r for r in rows(rv)}
     assert " now " in " ".join(got["late"]) and " ok due for " in " ".join(got["late"])  # ok, yet due: nobody took it
-    assert "no worker has taken it" in " ".join(got["late"])
+    assert "no worker is free to take it" in " ".join(got["late"])
     assert "in" in got["fresh"] and got["fresh"][-1] == "ok"  # how the age splits depends on rounding
     assert got["never"][2:] == ["raw_erp.never", "1h", "now", "new"]  # the target name; no age
 
