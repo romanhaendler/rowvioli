@@ -51,22 +51,22 @@ Bookkeeping in the schema `_rowvioli`:
 ```
 sources   id, name, type, parallel, options, connection (ciphertext), key_id, enabled
 tables    id, source, source_table, target_schema, target_table, key, max_age, at, timezone, log, max_delete_share, max_seconds,
-          options, enabled, loaded_at, attempted_at, attempts, requested_at, reason
+          options, enabled, loaded_at, read_at, usual_run, attempted_at, attempts, requested_at, reason
 runs      run, table, worker, started_at, finished_at, status,
           rows_read, inserted, updated, deleted, reason, definition, program_version, driver_version
-status    view over tables: age, due_at and status, computed on every query
+status    view over tables: age, late, due_at, status and warning, computed on every query
 freshness view over tables and runs: the share of the last 30 days each table was within max_age, see "Freshness"
 meta      schema_version, max_running, definition (hash of the definition last applied)
 columns   the columns of every mirror and change log: see "The columns table"
 columns__log, columns__history   its change log and history view
 ```
 
-`schema_version` is 5. `rowvioli init` brings a target of version 3 or 4 to 5 and changes nothing else; a worker of 0.5.2 or older refuses version 5, and every command of this program but `init` and `status` refuses an older version until `init` has run. Version 5 adds two columns to `_rowvioli.tables` (`log_keep` and `pruned_at`, the moment of the table's last pruning, see [History](#history)) and an index on `_rowvioli.runs` by table and run, which bounds the claim's search for a dead run, and the view `_rowvioli.freshness`.
+`schema_version` is 6. `rowvioli init` brings a target of version 3, 4 or 5 to 6 and changes nothing else; a worker of 0.7.0 or older refuses version 6, and every command of this program but `init` and `status` refuses an older version until `init` has run. Version 5 adds two columns to `_rowvioli.tables` (`log_keep` and `pruned_at`, the moment of the table's last pruning, see [History](#history)) and an index on `_rowvioli.runs` by table and run, which bounds the claim's search for a dead run, and the view `_rowvioli.freshness`. Version 6 adds the columns `read_at` and `usual_run` to `_rowvioli.tables`, filled from each table's last successful run, and replaces the status and freshness views in place: the age counts from `read_at`, and `late` and `warning` are new columns of the status view ([Freshness](#freshness)).
 
 - `sources` and the first line of `tables` are the definition. Only `apply` writes them. A table row carries the settings a table may override, with the source's filled in.
 - The second line of `tables` is what the workers experienced, plus `requested_at`.
 - `runs` is a log: one row per run. Nothing reads it to decide anything.
-- `status` is what people look at. It shows a table as `new`, `loading`, `ok` or `failed`, with the `reason` of a failure in a column of its own. A reason is one line: the driver's own message without its wrapper (`IO:`, `NOT_FOUND:`), traceback or the paths of a traceback, and an error the connector raised while its rows were read as the connector raised it, not as the driver wraps it. The values of the connection are removed after the line is cut, so that a password such as `query` cannot keep the wrapper in it; a value with a line break is removed before. When the driver gave none, it says so and names the step. A table whose run died shows as `failed` with the reason `worker lost`: the view finds that nobody holds the table lock any more and no reason was written. The run that next claims the table sets the dead run's row in `runs` to `failed`, reason `worker lost`, with a `finished_at`.
+- `status` is what people look at. It shows a table as `new`, `loading`, `ok` or `failed`, with the `reason` of a failure in a column of its own. A reason is one line: the driver's own message without its wrapper (`IO:`, `NOT_FOUND:`), traceback or the paths of a traceback, and an error the connector raised while its rows were read as the connector raised it, not as the driver wraps it. The values of the connection are removed after the line is cut, so that a password such as `query` cannot keep the wrapper in it; a value with a line break is removed before. When the driver gave none, it says so and names the step. A table whose run died shows as `failed` with the reason `worker lost`: the view finds that nobody holds the table lock any more and no reason was written. The run that next claims the table sets the dead run's row in `runs` to `failed`, reason `worker lost`, with a `finished_at`. The `age` counts from `read_at`, the moment the run that published began; `loaded_at` stays the moment of publishing. The column `late` is the age above `max_age`, empty when the promise is kept, and is filled whatever the status. The column `warning` apart from `reason` says why a table is or will be late: `runs usually take 3m, so the mirror gets 6m old before the next run can publish: more than max_age 5m` when the usual run time is above half of `max_age`, shown whether the table is late at this moment or not; `due for 24m and no worker has taken it` when it is late, due, not loading and not failed. A reader that may read only the status view sees both.
 - Progress is computed there too, for example `loading, 485,000 of about 1,000,000 rows`: while a table is loading, `rows_written` shows its rows so far and `rows_last_run` the rows read by its last successful run. The holder of the table lock is in `pg_locks`, its rows so far are in Postgres' own `pg_stat_progress_copy`. A worker writes nothing for it. `rows_written` is empty for a role that is neither the workers' role nor a member of `pg_read_all_stats`.
 
 ### Freshness
@@ -75,11 +75,11 @@ columns__log, columns__history   its change log and history view
 
 - `since`: where the measure starts, 30 days ago, or the table's first publish if that is later, so that a new table does not start at zero;
 - `kept`: the share of the time since then in which the mirror was within its `max_age`, in percent;
-- `worst_age`: the oldest the mirror was in that time.
+- `worst_age`: the oldest the mirror was in that time, counted from the read.
 
-A publish is a run in `runs` that ended `ok`, at its `finished_at`. From one `max_age` after a publish until the next one the mirror is late. A table never published has none of the three. Nothing is stored: the view reads `runs` on every query, through its index by table and run, with the `max_age` of today ([what it leaves out](operation.md#the-target)).
+A publish is a run in `runs` that ended `ok`, at its `finished_at`. From one `max_age` after the read of a publish began (the run's `started_at`) until the next publish the mirror is late; that is the `late` of the status view. A table never published has none of the three. Nothing is stored: the view reads `runs` on every query, through its index by table and run, with the `max_age` of today ([what it leaves out](operation.md#the-target)).
 
-The measure is strict. A table is due at its `max_age` and published after the wait for a worker and the run, so every cycle is late by that much and a table that is loaded only when due does not stay at 100 % (within the first `max_age` after its first publish it still reads so): one of `5m` whose run takes 30 s reads about 91 %. Like `status`, it is a plain view with its owner's rights: `USAGE` on `_rowvioli` and `SELECT` on the view are all a reader needs.
+A table that keeps its promise reads 100.0 %: it is late only from one `max_age` after the read of a publish began until the next publish, which a table loaded early by its usual run time never is while a worker is free and its runs take at most half of `max_age`. Anything below is a finding. Like `status`, it is a plain view with its owner's rights: `USAGE` on `_rowvioli` and `SELECT` on the view are all a reader needs.
 
 ## History
 
