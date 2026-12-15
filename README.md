@@ -40,8 +40,9 @@ erp     public.items      raw_erp.items      1h       40m 14s        in 11m 46s 
 erp     public.orders     raw_erp.orders     5m       2m 28s         in 1m 2s    100.0 %  ok
 
 $ rowvioli status --check; echo $?    # only a failed or late table, or one nobody takes, for cron or a probe; nothing and 0 when all is well
-source  table     target            max_age  age     late  due  kept    status  reason
-crm     contacts  raw_crm.contacts  1d       3h 15s        now  70.0 %  failed  62 % of the rows would be deleted, more than max_delete_share = 0.5 allows: the source table may have been replaced or emptied; if so, max_delete_share = 1.0 on the table lets one run through
+source  table             target             max_age  age     late   due  kept    status   reason
+crm     contacts          raw_crm.contacts   1d       3h 15s         now  70.0 %  failed   62 % of the rows would be deleted, more than max_delete_share = 0.5 allows: the source table may have been replaced or emptied; if so, max_delete_share = 1.0 on the table lets one run through
+erp     public.customers  raw_erp.customers  1h       1h 3m   3m 1s  now  90.9 %  loading  491,000 of about 1,000,000 rows
 1
 ```
 
@@ -112,7 +113,7 @@ Anna lived in Bonn until the second run, and the history keeps both versions. `â
 
 Two ideas carry the design:
 
-- **You state the freshness.** A mirror is never older than its `max_age`, as long as a worker is free and its runs take at most half of it: a table is due early enough that its run publishes in time, and a table that cannot keep it says so. A worker takes the table that misses its target the most. A table that has to be loaded at a time of day names that too: a load time is a request the clock makes.
+- **You state the freshness.** A mirror is never older than its `max_age`, as long as a worker is free and twice its usual run time and ten seconds fit into it: a table is due early enough that its run publishes in time, and a table that cannot keep it says so. A worker takes the table that misses its target the most. A table that has to be loaded at a time of day names that too: a load time is a request the clock makes.
 - **Postgres does everything that is hard.** The connection of a run is its lock and its sign of life. Postgres compares the rows, counts what is running and computes what is due. The program passes rows from the source to the target and never holds a whole table in memory.
 
 ## Guarantees

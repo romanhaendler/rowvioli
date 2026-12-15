@@ -36,7 +36,7 @@ Unchanged from the first round:
 - **No multi-core comparison** of a single table, because the staging table is a TEMP table (decision 6).
 - **Change logs only ever grow.** They are on by default and nothing prunes them.
 - **A load after an event in the source** needs a request from outside.
-- **A table that takes longer to load than a third of its `max_age`** is due again the moment it is published and loads without a break; one that takes more than half of it cannot keep its `max_age`, and `status` says so (decision 60).
+- **A table that takes longer to load than a third of its `max_age`** is due again the moment it is published and loads without a break; one whose twice its run time and ten seconds do not fit into it cannot keep its `max_age`, and `status` says so (decision 60).
 - **A table that stays broken** reads the source about ten times on the first day and once per `max_age` after that, and at each load time.
 - **All workers on one target have to be equipped alike** (decision 27).
 - **New tables of a source have to be added by hand.**

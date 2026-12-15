@@ -79,7 +79,7 @@ columns__log, columns__history   its change log and history view
 
 A publish is a run in `runs` that ended `ok`, at its `finished_at`. From one `max_age` after the read of a publish began (the run's `started_at`) until the next publish the mirror is late; that is the `late` of the status view. A table never published has none of the three. Nothing is stored: the view reads `runs` on every query, through its index by table and run, with the `max_age` of today ([what it leaves out](operation.md#the-target)).
 
-A table that keeps its promise reads 100.0 %: it is late only from one `max_age` after the read of a publish began until the next publish, which a table loaded early by its usual run time never is while a worker is free and its runs take at most half of `max_age`. Anything below is a finding. Like `status`, it is a plain view with its owner's rights: `USAGE` on `_rowvioli` and `SELECT` on the view are all a reader needs.
+A table that keeps its promise reads 100.0 %: it is late only from one `max_age` after the read of a publish began until the next publish, which a table loaded early by its usual run time never is while a worker is free and twice its usual run time and ten seconds fit into `max_age`. Anything below is a finding. Like `status`, it is a plain view with its owner's rights: `USAGE` on `_rowvioli` and `SELECT` on the view are all a reader needs.
 
 ## History
 

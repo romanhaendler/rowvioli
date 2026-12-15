@@ -370,3 +370,12 @@ def test_the_right_to_read_the_freshness_view_is_all_a_consumer_needs(rv, table)
     finally:
         rv.target(f"drop owned by {role}")
         rv.target(f"drop role {role}")
+
+
+def test_a_max_age_equal_to_the_gap_between_load_times_reads_early_by_the_lead_and_again_at_the_load_time(rv, table):
+    # the price of decision 60: both promises are kept, the max_age and the rows as of 02:00
+    id = table(max_age="1d", at="{02:00}", timezone="Europe/Berlin", usual_run="1m", read_at="2026-06-01 00:00Z",
+               loaded_at="2026-06-01 00:01Z", attempted_at="2026-06-01 00:00Z", attempts=0)
+    assert due(rv, id) == "2026-06-01 23:57:50"
+    run_at_due(rv, id)
+    assert due(rv, id) == "2026-06-02 00:00"

@@ -64,14 +64,15 @@ maximum age. With `max_age = "5m"` and runs of 30 seconds:
 | 4:20 | run 2 publishes; the rows it replaces are 4m 20s old |
 
 **3. A table that cannot keep it says so, before and while it is late.** A table can keep its maximum age only if
-its usual run takes at most half of it: one run has to end before the next can begin. `status` shows both the
+twice its usual run and the ten seconds fit into it (changed in review from "at most half": beyond that sum the table
+is late in every cycle). `status` shows both the
 lateness and the cause:
 
 ```
 $ rowvioli status
 source  table             target            max_age  age     late  due     kept     status   reason
 erp     public.orders     raw_erp.orders    5m       2m            in 1m   100.0 %  ok
-erp     public.stock      raw_erp.stock     5m       4m            now     61.2 %   ok       runs usually take 3m, so the mirror gets 6m old before the next run can publish: more than max_age 5m
+erp     public.stock      raw_erp.stock     5m       4m            now     61.2 %   ok       runs usually take 3m, so the mirror gets 6m 10s old before the next run can publish: more than max_age 5m
 erp     public.prices     raw_erp.prices    5m       7m      2m    now     98.7 %   loading  485,000 of about 1,000,000 rows
 crm     contacts          raw_crm.contacts  1h       1h 20m  20m   now     99.0 %   ok       due for 24m and no worker has taken it
 crm     accounts          raw_crm.accounts  1h       3h      2h    in 40s  71.4 %   failed   62 % of the rows would be deleted, ...
@@ -112,9 +113,9 @@ No setting is added to the definition.
 18. As an operator, I want the status view to have a column `late`: the age above the maximum age, empty when the promise is kept, so that "is anything late" is one condition.
 19. As an operator, I want `late` filled whatever the status (`ok`, `loading`, `failed`), so that a long run and a failing table do not hide it.
 20. As an operator, I want `rowvioli status` to show `late` in a column after `age`, in the form of the other durations, so that I see it where I already look.
-21. As an operator, I want a table whose usual run takes more than half its maximum age to say so in the reason column although its status is `ok`: `runs usually take 3m, so the mirror gets 6m old before the next run can publish: more than max_age 5m`, so that I learn it from the first slow run on and not from a consumer.
+21. As an operator, I want a table whose usual run taken twice plus ten seconds exceeds its maximum age to say so in the reason column although its status is `ok`: `runs usually take 3m, so the mirror gets 6m 10s old before the next run can publish: more than max_age 5m`, so that I learn it from the first slow run on and not from a consumer.
 22. As an operator, I want that sentence shown whether the table is late at this moment or not, so that the warning does not blink with the cycle.
-23. As an operator, I want a table that is late, due and not loading to say `due for 24m and no worker has taken it`, so that I can tell missing workers (none running, too few slots, `parallel` or `max_running` reached) from slow runs.
+23. As an operator, I want a table that is late, due and not loading to say `due for 24m and no worker has taken it`, and `due for 24m, waiting for a free slot of its source: parallel = 1` when as many tables of its source are loading as `parallel` allows (added in review), so that I can tell missing workers (none running, too few slots, `parallel` or `max_running` reached) from slow runs.
 24. As an operator, I want a failure's reason and a loading table's progress to keep the reason column as today, with `late` beside them, so that the more urgent text wins and the lateness is still there.
 25. As an operator, I want the warning as a column of its own in the status view (`warning`), apart from `reason`, so that `reason` keeps meaning "why the last run failed" for everything that reads it.
 26. As an operator with a role that may read only the status view, I want `late` and `warning` to work with that right alone.
@@ -135,7 +136,7 @@ No setting is added to the definition.
 33. As a reader of the glossary, I want Maximum age, Age and Due to say what the program does now, and the new terms Late and Usual run time, so that the words carry the model.
 34. As a reader of `docs/decisions.md`, I want a new decision with the alternatives that were rejected and its price, and decisions 20 and 22 marked as changed by it.
 35. As a reader of `docs/loading.md`, I want the table of facts and the due rule to show the two new facts and the new rule.
-36. As a reader of the README and `docs/definition.md`, I want the sentence about freshness to be true as written: a mirror is never older than its `max_age` while a worker is free and its runs take at most half of it.
+36. As a reader of the README and `docs/definition.md`, I want the sentence about freshness to be true as written: a mirror is never older than its `max_age` while a worker is free and twice its usual run time and ten seconds fit into it.
 37. As a reader of `docs/operation.md`, I want the paragraph on `status` to explain `late` and the two warnings, with the way out for each (raise `max_age` or speed up the read; start workers or raise `parallel`).
 38. As a reader of the changelog, I want it said that `age` now counts from the read, that tables load somewhat more often, and that every worker is updated with the step of the schema.
 
@@ -154,7 +155,7 @@ No setting is added to the definition.
   - the due rule after a success: `read_at + max_age - (2 x usual_run + 10 seconds)`. The other branches (never
     attempted, requested, the pause, the next load time) are untouched. A due time that lies before `loaded_at` is
     simply due now: no floor is needed.
-  - `warning`: the slow-run sentence when `usual_run` is more than half of `max_age`; else the no-worker sentence
+  - `warning`: the slow-run sentence when `2 x usual_run + 10 seconds` is more than `max_age`; else the no-worker sentence
     when the table is late, due, not loading and not failed; else null. `reason` is untouched.
   - `read_at` and `usual_run` as columns.
 - **The claim order** keeps its formula (time since due, in maximum ages). It reads the new due time and needs no
@@ -217,7 +218,7 @@ No new seam. Four existing ones, the view first:
    - due at `read_at + max_age - 2 x usual_run - 10s`; without a usual run time only the ten seconds;
    - `late` null inside the maximum age, the difference beyond it, and filled while the table lock is held and for a
      failed table;
-   - the slow-run warning above half the maximum age and not at half; shown when the table is not late;
+   - the slow-run warning when twice the usual run and ten seconds exceed the maximum age, not when they equal it; shown when the table is not late;
    - the no-worker warning only when late, due, not loading and not failed;
    - a request, a load time and the pause give the due time they give today (the existing tests stay as they are);
    - a shortened `max_age` makes a table late without a run;
@@ -252,8 +253,9 @@ Nothing here needs a table large enough for `bench/`.
     target and the start of a run process; without them every table with fast runs would be late by a second or two
     in every cycle.
   - Each older run counts half as much (the newest run is half of the estimate).
-  - The slow-run warning begins above half the maximum age, the point from which the promise cannot be kept even
-    with no margin. Between a third and a half the table loads continuously and keeps it.
+  - The slow-run warning begins where twice the usual run and the ten seconds exceed the maximum age, the lead of
+    the due rule: from there the table is late in every cycle (changed in review from "above half"). Between about
+    a third and that point the table loads continuously and keeps it.
   - A maximum age under about twenty seconds cannot be kept by this rule and warns once its runs are known.
 - **The price.** Every table is read a little more often. A table whose runs take a third of its maximum age or more
   is read without a break. After one very slow run (a first load of two hours on an hourly table) the table is read
