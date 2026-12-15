@@ -92,7 +92,7 @@ def test_one_or_several_requests_before_a_run_cause_one_run(erp):
     assert run(erp)[1]["tables"] == {}
 
 
-def test_a_request_during_a_run_causes_one_more_run_afterwards(erp):
+def test_a_request_during_a_run_causes_one_more_run_by_the_next_run(erp):  # a run tries each table once
     ok(erp)
     request(erp)
     with psycopg.connect(erp.target_url) as holder:
@@ -102,7 +102,8 @@ def test_a_request_during_a_run_causes_one_more_run_afterwards(erp):
         request(erp)
         holder.rollback()
     assert worker.wait(timeout=30) == 0
-    assert runs(erp) == 1 + 2
+    assert runs(erp) == 1 + 1
+    assert list(run(erp)[1]["tables"]) == ["raw_erp.customers"]
     assert run(erp)[1]["tables"] == {}
 
 

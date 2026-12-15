@@ -698,9 +698,8 @@ def test_two_workers_and_a_run_on_a_table_whose_shape_changes_publish_each_chang
     from test_columns_go_and_come import columns, log_replays
     ready.source("create table customers (id int primary key, v int, city text);"
                  "insert into customers select g, g, 'c' || g from generate_series(1, 30) g")
-    # due a few seconds after each publish: the workers load it again and again, and `run` beside them ends; with a
-    # max_age the lead of ten seconds swallows, the table is always due and `run` would never end
-    apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }').replace('"1h"', '"15s"'))
+    # always due: the workers load it again and again, and a `run` beside them tries it once and ends
+    apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }').replace('"1h"', '"1s"'))
     workers = [ready.start("work", "--slots", "2") for _ in range(2)]
     shape = "select format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'raw_erp.customers'::regclass" \
             " and attname = 'v'"

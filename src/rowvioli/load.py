@@ -41,7 +41,7 @@ PRIMARY_KEY = """SELECT a.attname FROM pg_index i, unnest(i.indkey) WITH ORDINAL
                     AND a.attnum = k.attnum ORDER BY k.n"""
 
 
-def claim(conn, worker, source, table):
+def claim(conn, worker, source, table, since=""):
     """In one transaction under the counting lock (docs/target.md "How Postgres counts"): takes the table lock of a
     claimable table in scope never tried, else of the most overdue, counts the attempt and opens the run's row with
     the hash of the definition. Returns the run's facts, as the definition says at this moment, or None."""
@@ -49,7 +49,7 @@ def claim(conn, worker, source, table):
     try:
         sql(conn, "SELECT pg_advisory_xact_lock(0, 0)")
         picked = sql(conn, f"SELECT id, source_id FROM ({CLAIMABLE}) c ORDER BY overdue DESC NULLS FIRST LIMIT 1",
-                     [source, table])
+                     [source, table, since])
         if not picked:
             sql(conn, "ROLLBACK")
             return None
@@ -1705,7 +1705,7 @@ def orphaned():
     os._exit(1)
 
 
-def main(worker, source, table):
+def main(worker, source, table, since=""):
     global CHANNEL
     if hasattr(signal, "SIGBREAK"):  # Ctrl+Break reaches the run processes too, and they are to finish (decision 33)
         signal.signal(signal.SIGBREAK, signal.SIG_IGN)
@@ -1715,7 +1715,7 @@ def main(worker, source, table):
     threading.Thread(target=orphaned, daemon=True).start()
     try:
         conn = target.connect(pooler=False)  # the worker that started this process checked for a pooler
-        t = claim(conn, worker, source, table)
+        t = claim(conn, worker, source, table, since)
     except (Exception, SystemExit) as e:  # nothing to record it on: the worker says it (decision 54, item 8: by the
         # one rule), also what connect() refuses, such as a schema version another program's init brought
         say(error="connection to the target lost" if lost(e) else reason_line(target_secrets(), e, "claiming"))

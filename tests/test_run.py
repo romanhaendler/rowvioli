@@ -519,3 +519,14 @@ def test_a_publish_notifies_rowvioli_published_with_its_counts_also_when_nothing
     erp.target("update _rowvioli.tables set requested_at = now()")
     assert run(erp)[0] == 1
     assert heard() == []
+
+
+def test_a_run_tries_each_table_once_also_one_that_is_always_due(erp):  # decision 20
+    # its lead of ten seconds reaches its max_age: due again the moment it publishes
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"] }\n"public.notes" = {}\n')
+          .replace('max_age = "1h"', 'max_age = "5s"'))
+    ok(erp)
+    assert erp.target('select count(*) from _rowvioli.runs group by "table"') == [(1,), (1,)]
+    assert erp.target("select count(*) from _rowvioli.status where due_at <= now()") == [(2,)]
+    ok(erp)  # the next run tries them again
+    assert erp.target('select count(*) from _rowvioli.runs group by "table"') == [(2,), (2,)]
