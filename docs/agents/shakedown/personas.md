@@ -26,7 +26,7 @@ a local HTTP server that answers slowly, with a 500, and with a changed shape. R
 ### H4 Operation
 `work` under systemd-like stops (SIGTERM, then SIGKILL after a timeout), the target restarted during a
 run, the network to the source cut (`docker network disconnect`), the clock of the worker container set
-forward and back, two definitions applied from two places at once, a full disk on a small volume only. Run: 2026-11-24.
+forward and back, two definitions applied from two places at once, a full disk on a small volume only. Run: 2026-12-15.
 
 ### U1 Upgrade from the released version
 A fleet on the last released wheel (the coordinator builds it from its tag beside the wheel under test):
@@ -34,7 +34,7 @@ a target with tables that load, tables stuck on each reason the old version stop
 person changed by hand, a key changed in the definition, grants for a worker and a consumer. Then the
 upgrade as `docs/operation.md` says it, and as people get it wrong: `init` as the wrong role, an old worker
 left running, the grants forgotten. Every table must load or give a reason with its way out, the history at
-every moment before the upgrade must stay what it was, and the change log replayed must give the mirror. Run: 2026-11-24.
+every moment before the upgrade must stay what it was, and the change log replayed must give the mirror. Run: 2026-12-15.
 `tests/test_upgrade.py` does this with 0.4.1 in the suite (its source from the tag, run with the suite's
 libraries); the host adds what the suite has not: the wheel as released, a fleet over days, an old worker left
 running, a worker's role of least rights. When 0.5.0 is released, the test moves to its tag.
@@ -52,7 +52,7 @@ mirrored table. Run: 2026-11-15.
 ### P3 Dr. Petra Brandt, staff engineer
 Evaluates for a five-year commitment and trusts no README claim until measured: every line under
 "Guarantees" and every number in `docs/measurements.md` checked against the wheel; upgrade risk; escape
-hatches for month 3 (a table that needs a `WHERE`, a source the connectors do not cover).
+hatches for month 3 (a table that needs a `WHERE`, a source the connectors do not cover). Run: 2026-12-15.
 
 ### P4 Jonas, vibe coder
 A product owner whose coding agent may read only the README, the pages under `docs/` it links to
