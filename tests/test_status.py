@@ -89,14 +89,15 @@ def test_a_shortened_max_age_makes_a_table_late_without_a_run(rv, table):
     assert at_now(rv, id, "read_at = now() - interval '30 minutes', max_age = '5m'", "late, status") == (timedelta(minutes=25), "ok")
 
 
-SLOW = "runs usually take 3m, so the mirror gets 6m old before the next run can publish: more than max_age 5m"
+SLOW = "runs usually take 2m 28s, so the mirror gets 5m 6s old before the next run can publish: more than max_age 5m"
 
 
-def test_runs_longer_than_half_the_max_age_warn_also_when_the_table_is_not_late(rv, table):
+def test_runs_whose_double_and_ten_seconds_exceed_the_max_age_warn_also_when_the_table_is_not_late(rv, table):
     id = table(max_age="5m", attempts=0, attempted_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z")
-    assert at_now(rv, id, "read_at = now(), usual_run = '3m'", "late, warning, reason") == (None, SLOW, None)
+    assert at_now(rv, id, "read_at = now(), usual_run = '2m 28s'", "late, warning, reason") == (None, SLOW, None)
     assert at_now(rv, id, "read_at = now() - interval '9 minutes'", "warning") == (SLOW,)
-    assert at_now(rv, id, "read_at = now(), usual_run = '2m 30s'", "warning") == (None,)  # half the max_age can be kept
+    # twice 2m 25s and ten seconds are 5m: they fit, the promise can be kept
+    assert at_now(rv, id, "read_at = now(), usual_run = '2m 25s'", "warning") == (None,)
 
 
 def test_a_late_table_due_and_waiting_says_no_worker_has_taken_it(rv, table):
@@ -107,6 +108,20 @@ def test_a_late_table_due_and_waiting_says_no_worker_has_taken_it(rv, table):
     assert at_now(rv, id, "read_at = now() - interval '59 minutes'", "warning") == (None,)  # due, not late
     assert at_now(rv, id, late, "status, warning", holding=True) == ("loading", None)
     assert at_now(rv, id, late + ", attempts = 1, reason = 'zero rows'", "status, warning") == ("failed", None)
+
+
+def test_a_late_table_waiting_for_a_slot_of_its_source_says_so(rv, table):
+    id = table("a", max_age="1h", attempts=0, attempted_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z",
+               usual_run="1m")
+    other = table("b")
+    late = "read_at = now() - interval '1 hour 20 minutes'"
+    rv.target("update _rowvioli.sources set parallel = 1")
+    with psycopg.connect(rv.target_url, autocommit=True) as holder:  # a worker loads the other table of the source
+        holder.execute("select pg_advisory_lock(source_id, id) from _rowvioli.status where id = %s", [other])
+        assert at_now(rv, id, late, "warning") == (
+            "due for 22m 10s, waiting for a free slot of its source: parallel = 1",)
+        rv.target("update _rowvioli.sources set parallel = 2")
+        assert at_now(rv, id, late, "warning") == ("due for 22m 10s and no worker has taken it",)
 
 
 def test_failed_shows_its_reason_or_worker_lost(rv, table):
