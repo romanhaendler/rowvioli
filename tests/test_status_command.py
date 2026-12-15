@@ -257,7 +257,8 @@ def test_late_is_a_column_after_age_and_empty_while_the_promise_is_kept(rv, add)
     got = {line.split()[1]: line for line in out[1:]}
     assert out[0].split()[4:6] == ["age", "late"]
     assert got["kept"][cols[5]:cols[6]].strip() == ""
-    assert got["late"][cols[5]:cols[6]].strip() == "2h"  # 3h old, 1h allowed
+    # 3h old, 1h allowed; the seconds the program takes to start under load are shown too
+    assert re.fullmatch(r"2h( \d+s)?", got["late"][cols[5]:cols[6]].strip()), got["late"]
 
 
 def test_the_last_column_shows_the_reason_else_the_progress_else_the_warning(rv, add):
