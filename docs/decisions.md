@@ -2,7 +2,7 @@
 
 Every decision of the concept with its reason, its price and what was rejected. The order follows the discussion of 2026-11-11, so the document also shows how the design got to where it is.
 
-There were two rounds on that day. Decisions 1 to 19 are the first round. The second round (decisions 20 to 30) replaced the model of orders, a jobs repo and an external scheduler with a maximum age per table, definitions in the target and stateless workers. Decisions of the first round that no longer hold are marked and kept, with their text unchanged. A third round (decisions 32 to 35) followed on 2026-11-12, after a throwaway prototype had tried out the model of the second round. A fourth round (decision 36) added load times, a fifth (decision 37) the lines of a worker, a sixth (decision 38) the rule for licences, a seventh (decisions 39 and 40) target names and history. An eighth (decisions 41 to 43) followed on 2026-11-15, after the shakedown of the built wheel, a ninth (decisions 44 to 46) on 2026-11-17, after the first mirror out of the box, and a tenth (decisions 47 to 49) on 2026-11-17, after the shakedown of the second wave. An eleventh (decisions 54 and 55) followed on 2026-11-24, after the design of schema changes and its shakedown.
+There were two rounds on that day. Decisions 1 to 19 are the first round. The second round (decisions 20 to 30) replaced the model of orders, a jobs repo and an external scheduler with a maximum age per table, definitions in the target and stateless workers. Decisions of the first round that no longer hold are marked and kept, with their text unchanged. A third round (decisions 32 to 35) followed on 2026-11-12, after a throwaway prototype had tried out the model of the second round. A fourth round (decision 36) added load times, a fifth (decision 37) the lines of a worker, a sixth (decision 38) the rule for licences, a seventh (decisions 39 and 40) target names and history. An eighth (decisions 41 to 43) followed on 2026-11-15, after the shakedown of the built wheel, a ninth (decisions 44 to 46) on 2026-11-17, after the first mirror out of the box, and a tenth (decisions 47 to 49) on 2026-11-17, after the shakedown of the second wave. An eleventh (decisions 54 and 55) followed on 2026-11-24, after the design of schema changes and its shakedown. Decision 60 followed on 2026-12-15, after the owner asked what a mirror's age is.
 
 Evidence refers to `docs/measurements.md`.
 
@@ -259,6 +259,8 @@ The second round therefore looked for ideas that make rules disappear instead of
 > **Changed by decision 36.** A table may name times of day as well.
 >
 > **Changed by decision 55.** A table that was never tried is taken before the overdue ones.
+>
+> **Changed by decision 60.** A table is due one maximum age after its read began, less twice its usual run time and ten seconds, and the age counts from the read.
 
 **Decision.** The definition says how old each table may be (`max_age`). A worker loads whatever is older than allowed, starting with the table that misses its target the most. There are no orders, no queue and no submitters. `rowvioli run` loads what is due once, `rowvioli work` does not stop.
 
@@ -293,6 +295,8 @@ The idea is not new. Snowflake does the same with `TARGET_LAG` for dynamic table
 Patterns can be added later as a second job of the worker without changing the model.
 
 ## 22. The definition lives in the target, workers are stateless
+
+> **Changed by decision 60.** The target also keeps `read_at` and `usual_run` per table, and `apply` resets them where it resets `loaded_at`. The due time is still computed from stored facts on every query.
 
 **Decision.** `rowvioli apply <directory>` writes the definition into the target: one row per source, one row per table. A worker brings its connectors, the address of the target and the private key, and nothing else. It has no checkout and no file that describes a source.
 
@@ -510,6 +514,8 @@ On 2026-11-12 a throwaway prototype tried out the model of the second round as a
 On 2026-11-12 the owner asked for tables that are loaded at a fixed time of day (`.scratch/load-times/spec.md`).
 
 ## 36. A load time is a request the clock makes
+
+> **Changed by decision 60.** The maximum age makes a table due early by its usual run time, so a `max_age` equal to the gap between load times reads the table once more before each load time; a `max_age` above the gap does not.
 
 **Decision.** A table may name times of day (`at`) in a time zone (`timezone`). It is due at its next load time after the last run began, or by its maximum age, whichever comes first. The times are part of the definition. The due time is still computed from stored facts on every query.
 
@@ -900,6 +906,25 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 - *A word in the definition that skips the comparison for a table that changes entirely.* Its cost is accepted until a user has such a table at a size that hurts.
 
 **Evidence.** Experiment 18 of `docs/measurements.md`, at 10⁷ rows with 1 % changed: a fifth of the WAL (0.8 GB against 3.9 GB), 4.2 GB written against 10.3 GB, a transaction of 2.6 s against 16.3 s, a mirror of 1.65 GB that keeps its size against 3.29 GB; nothing changed writes nothing to the mirror. Five runs under a held snapshot took a mirror of 164 MB to 983 MB. `.scratch/keyless-bloat/research.md`.
+
+## 60. The age counts from the read, a run begins early, and a table that cannot keep its `max_age` says so
+
+**Decision.** `age > max_age` means the promise is broken, and nothing else does. Three steps make it true. The age of a mirror is the time since the run that published it began: the target keeps that moment as `read_at` beside `loaded_at`, which stays the moment of publishing. A table is due when a run twice as long as its usual run time, plus ten seconds for a worker to take it, would still publish before the mirror reaches its maximum age: `read_at + max_age - (2 x usual_run + 10 s)`. The usual run time is the mean of this run's time (claim to publish) and the value before, so each older run counts half as much; only successful runs count. Both facts are written in the publishing transaction and computed into the due time on every query, so a changed `max_age` takes effect at once. The status view has a column `late` (the age above `max_age`, empty when kept, whatever the status) and a column `warning`, apart from `reason`: when twice the usual run time and ten seconds, the lead of the due rule, no longer fit into the `max_age` it says that the mirror gets older than its `max_age` before the next run can publish, since the table is then late in every cycle; when a table is late, due, not loading and not failed it says that it waits for a free slot of its source, if as many of the source's tables are loading as `parallel` allows, and else that no worker is free to take it. `rowvioli status --check` breaks on a late table too, with no grace time. The freshness view counts a mirror as late from `max_age` after the read of a publish began until the next publish, so a table that keeps its promise reads 100 %. The schema is version 6. There is no setting; the constants are in the view and the publishing statement.
+
+**Why.** A mirror was older than `status` said: `loaded_at` is the end of the run, the rows are as the source had them when it began. A run of 3 minutes on a table of `5m` left rows of 11 minutes just before a publish, with an age shown of 8. Nothing said that a run took too long, `status` showed `due now` whether by two seconds or two hours, and "older than `max_age`" was no alarm, because every table is older than it in every cycle. With the age from the read and the start early by the run, a mirror is never older than its `max_age` while a worker is free and twice the usual run time and ten seconds fit into it, and anything else is one condition a monitoring system asks.
+
+**Price.** Every table is read a little more often: every `max_age` minus the lead. A table whose runs take a third of its `max_age` or more is read without a break. After one very slow run (a first load of two hours on an hourly table) the table is read without a break for some runs, until the estimate has halved its way down. A `max_age` under about twenty seconds cannot be kept and warns once its runs are known. The read moment is the claim, before the first row is read, so the age errs on the old side. A table that cannot keep its `max_age` breaks `--check` in every cycle until `max_age` is raised or the read is made faster. A table loaded at times of day whose `max_age` equals the gap between its load times (`at = ["02:00"]`, `max_age = "1d"`) is read twice per gap, early by the lead for its `max_age` and again at the load time: both promises are kept, and a `max_age` above the gap reads it once. Every worker is updated with schema version 6, and so is every machine that runs `status --check`.
+
+**Rejected.**
+- *Only the words changed* ("due after `max_age`", the run comes on top). Honest, and leaves no condition that means "promise broken".
+- *The age from the read, the due time unchanged.* The age is honest, and every table is late in every cycle by its run.
+- *The last run alone as the estimate.* One first load or one rewrite decides the next start.
+- *Due at half the maximum age, no estimate.* Needs no stored run time and doubles the reads of every source.
+- *The lead measured from due to published* (the wait for a worker included). Busy workers would make every table due earlier, which makes them busier.
+- *A new status `late`.* Lateness comes with every status, so it is a column.
+- *A setting for the lead, the weighting or the ten seconds.* One more thing to get wrong for no case that asks for it.
+
+**Evidence.** `tests/test_status.py`, `tests/test_status_command.py`, `tests/test_upgrade.py`; `.scratch/freshness/spec.md`.
 
 ## Corrections after the prototype
 

@@ -38,6 +38,11 @@ def released_0_5_2(tmp_path_factory):
     return release(tmp_path_factory, "v0.5.2")
 
 
+@pytest.fixture(scope="session")
+def released_0_7_0(tmp_path_factory):
+    return release(tmp_path_factory, "v0.7.0")
+
+
 def old(rv, released, *args, env=None):
     """`rowvioli` of 0.4.1: its package first on the path, also for the run processes its worker starts."""
     return subprocess.run([sys.executable, "-m", "rowvioli", *args], cwd=rv.dir, capture_output=True, text=True,
@@ -133,7 +138,7 @@ def test_a_target_of_the_released_0_4_1_with_every_stuck_state_is_upgraded_by_in
 
     # the new program refuses the old target, and the old program the new one
     r = rv.run("run")
-    assert r.returncode == 1 and "this program works with version 5; rowvioli init brings it to 5" in r.stderr
+    assert r.returncode == 1 and "this program works with version 6; rowvioli init brings it to 6" in r.stderr
     catalogue = [rv.target(q) for q in CATALOGUE]
     role = f"reader_{rv.target_url.rsplit('/', 1)[1]}"
     rv.target(f"create role {role} login password 'r'")
@@ -148,7 +153,7 @@ def test_a_target_of_the_released_0_4_1_with_every_stuck_state_is_upgraded_by_in
     assert rv.run("init", env={"ROWVIOLI_TARGET_URL": rv.source_url}).returncode == 0
     assert [rv.source(q) for q in CATALOGUE] == [rv.target(q) for q in CATALOGUE]
     r = old(rv, released, "run")
-    assert r.returncode == 1 and "5" in r.stderr and "3" in r.stderr, r.stderr
+    assert r.returncode == 1 and "6" in r.stderr and "3" in r.stderr, r.stderr
 
     rv.target("update _rowvioli.tables set requested_at = now()")
     assert subprocess.run([ROWVIOLI, "run"], cwd=rv.dir, env=rv._env(None), capture_output=True,
@@ -373,7 +378,7 @@ def test_a_comment_on_op_naming_columns_the_change_log_has_several_rows_of_at_on
     assert rv.target("select count(*) from raw_erp.b__log where _run = (select max(run) from _rowvioli.runs)") == [(0,)]
 
 
-def test_a_target_of_the_released_0_5_2_is_brought_to_version_5_by_init_and_a_second_init_changes_nothing(
+def test_a_target_of_the_released_0_5_2_is_brought_to_version_6_by_init_and_a_second_init_changes_nothing(
         rv, released_0_5_2):
     for args in (["init"], ["key", "new"]):
         assert old(rv, released_0_5_2, *args).returncode == 0
@@ -387,7 +392,7 @@ def test_a_target_of_the_released_0_5_2_is_brought_to_version_5_by_init_and_a_se
     shown = lambda out: re.findall(r"public\.customers\s+raw_erp\.customers", out)  # noqa: E731 (the due time moves)
     r = rv.run("init")
     assert r.returncode == 0 and "GRANT SELECT ON _rowvioli.freshness TO worker;" in r.stdout, r.stdout + r.stderr
-    assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]
+    assert rv.target("select schema_version from _rowvioli.meta") == [(6,)]
     assert shown(rv.run("status").stdout) == shown(status.stdout) != []
     # the freshness view measures from the run of 0.5.2 on
     assert rv.target("select target_table, since = finished_at from _rowvioli.freshness, _rowvioli.runs "
@@ -399,3 +404,42 @@ def test_a_target_of_the_released_0_5_2_is_brought_to_version_5_by_init_and_a_se
     catalogue = [rv.target(q) for q in CATALOGUE]
     assert rv.run("init").stdout == "the schema _rowvioli is ready in the target\n"
     assert [rv.target(q) for q in CATALOGUE] == catalogue
+
+
+def test_a_target_of_the_released_0_7_0_gets_each_tables_read_and_usual_run_from_its_last_successful_run(
+        rv, released_0_7_0):
+    for args in (["init"], ["key", "new"]):
+        assert old(rv, released_0_7_0, *args).returncode == 0
+    for statement in SOURCE.strip().split(";\n")[:4]:  # customers and dropped
+        rv.source(statement)
+    definition(rv, {"customers": TABLES["customers"], "dropped": TABLES["dropped"]})
+    assert old(rv, released_0_7_0, "apply", "sources").returncode == 0
+    assert old(rv, released_0_7_0, "run").returncode == 0
+    rv.target("update _rowvioli.tables set requested_at = now() where target_table = 'customers'")
+    assert old(rv, released_0_7_0, "run").returncode == 0
+    rv.source("drop table customers")
+    rv.target("update _rowvioli.tables set requested_at = now() where target_table = 'customers'")
+    assert old(rv, released_0_7_0, "run").returncode == 1  # a failed run is no read of the mirror's rows
+    # a table whose runs are gone, as after someone deleted old ones, takes its publish
+    rv.target("""delete from _rowvioli.runs where "table" = (select id from _rowvioli.tables
+                                                             where target_table = 'dropped')""")
+    assert rv.target("select schema_version from _rowvioli.meta") == [(5,)]
+    # `status` works before `init`: no `late` on a target of version 5, and --check asks what it can
+    status = rv.run("status")
+    assert status.returncode == 0 and "raw_erp.dropped" in status.stdout, status.stdout + status.stderr
+    check = rv.run("status", "--check")
+    assert check.returncode == 1 and "raw_erp.customers" in check.stdout, check.stdout + check.stderr
+    assert "raw_erp.dropped" not in check.stdout
+    r = rv.run("init")
+    assert r.returncode == 0 and "GRANT" not in r.stdout, r.stdout + r.stderr
+    assert rv.target("""select t.read_at = r.started_at, t.usual_run = r.finished_at - r.started_at
+                          from _rowvioli.tables t join _rowvioli.runs r on r."table" = t.id
+                         where t.target_table = 'customers'
+                         order by r.run desc limit 1 offset 1""") == [(True, True)]
+    assert rv.target("select read_at = loaded_at, usual_run from _rowvioli.tables "
+                     "where target_table = 'dropped'") == [(True, None)]
+    assert rv.target("select target_table, status, age is not null, late from _rowvioli.status order by 1") == [
+        ("raw_erp.customers", "failed", True, None), ("raw_erp.dropped", "ok", True, None)]
+    rv.source(SOURCE.strip().split(";\n")[0] + ";\n" + SOURCE.strip().split(";\n")[1])
+    rv.target("update _rowvioli.tables set requested_at = now()")
+    assert rv.run("run").returncode == 0, reasons(rv)

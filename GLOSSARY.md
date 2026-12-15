@@ -21,12 +21,14 @@ The binding vocabulary of the concept. If a term changes, it changes here, in `R
 | **Connection** | Everything a connector needs to reach its source: address, user, password or token. A block in the definition, stored in the target as one ciphertext per source. |
 | **Secret** | A single value that must not be in the definition, such as a password or a token. It comes from the environment when `apply` runs and replaces a `$NAME` placeholder in a connection. |
 | **Worker key** | The key pair for connections. The public key is a file next to the definition and encrypts. The private key is a file on each worker and decrypts. |
-| **Maximum age** | `max_age`: how old a mirror may get. Set per source or per table. |
+| **Maximum age** | `max_age`: how old a mirror may get, counted from the moment the read of its rows began. Set per source or per table. |
 | **Load time** | `at`: a time of day at which a table is due, in the table's time zone (`timezone`). Set per source or per table. A request the clock makes. |
-| **Age** | The time since a table was last published. |
-| **Promise** | That a mirror is no older than its maximum age, give or take the wait for a worker and the run. A table breaks it for `rowvioli status --check` when it is `failed`, or due for longer than the grace time without loading. |
+| **Age** | The time since the run that published a table began: the age of its rows, not of its publishing. |
+| **Promise** | That a mirror is never older than its maximum age, as long as a worker is free and twice its usual run time and ten seconds fit into it. `age > max_age` means the promise is broken, and nothing else does. A table breaks it for `rowvioli status --check` when it is late or `failed`, or due for longer than the grace time without loading. |
+| **Late** | A table is late when its age is above its maximum age: the promise is broken. The status view shows the excess in the column `late`, empty when the promise is kept, whatever the status. |
+| **Usual run time** | The average time of a table's successful runs, claim to publish, in which each older run counts half as much as the one after it. Kept per table in the target. |
 | **Kept** | The share of the last 30 days (or of the time since a table's first publish, if later) in which its mirror was within its maximum age, from the view `_rowvioli.freshness`. `rowvioli status` shows it in percent. |
-| **Due** | A table is due when the time computed from its facts has come: at once if never attempted, at the request if one came after the last run began, one maximum age after the last success, or one pause after the last unsuccessful run. Or at the next load time after the last run began, if that is earlier. Computed on every query, never stored. |
+| **Due** | A table is due when the time computed from its facts has come: at once if never attempted, at the request if one came after the last run began, after the last success, early enough to publish in time: one maximum age after its read began, less twice the usual run time and ten seconds; or one pause after the last unsuccessful run. Or at the next load time after the last run began, if that is earlier. Computed on every query, never stored. |
 | **Pause** | The wait after a run that did not succeed: one minute, then doubling, never longer than the maximum age. |
 | **Request** | Asking for a load now by setting `requested_at` on a table. |
 | **Run** | Loading one table once, in a process of its own. One row in `_rowvioli.runs`. |

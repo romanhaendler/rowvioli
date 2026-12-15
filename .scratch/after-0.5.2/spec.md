@@ -457,3 +457,9 @@ and volumes are removed after the session, and free disk and Docker's usage are 
   definition; `log_keep` and `group` are one word each and absent by default. If a part needs a second setting while
   it is built, that is the sign to stop and ask.
 - The five extensions were proposed on 2026-12-02 and checked against the pages and the code that day: none existed.
+
+## Comments
+
+- 2026-12-15: The owner answered the question left open under "The promise measured": a table becomes due earlier
+  by its usual run time, and the age counts from the read. See `.scratch/freshness/spec.md`, "What this changes in
+  what 0.6.0 built".

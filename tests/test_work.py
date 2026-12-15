@@ -88,8 +88,8 @@ def test_one_slot_loads_the_tables_in_the_order_of_how_far_they_miss_their_maxim
     ok(ready)
     # a misses 1h by 1h (1x), b misses 10m by 20m (2x), c misses 1h by 30m (0.5x)
     for name, loaded in (("a", "2 hours"), ("b", "30 minutes"), ("c", "90 minutes")):
-        ready.target("update _rowvioli.tables set loaded_at = now() - %s::interval where source_table = %s",
-                     [loaded, f"public.{name}"])
+        ready.target("update _rowvioli.tables set loaded_at = now() - %s::interval, read_at = now() - %s::interval"
+                     " where source_table = %s", [loaded, loaded, f"public.{name}"])
     first = ready.target("select max(run) from _rowvioli.runs")[0][0]
     ok(ready, "--slots", "1")
     assert ready.target("select t.source_table from _rowvioli.runs r join _rowvioli.tables t on t.id = r.table "
@@ -107,8 +107,8 @@ def loads_in_order(ready, settings):
     apply(ready, source(ready, "erp", settings, first))
     ok(ready)
     for name, loaded in (("a", "2 hours"), ("b", "30 minutes"), ("c", "90 minutes")):
-        ready.target("update _rowvioli.tables set loaded_at = now() - %s::interval where source_table = %s",
-                     [loaded, f"public.{name}"])
+        ready.target("update _rowvioli.tables set loaded_at = now() - %s::interval, read_at = now() - %s::interval"
+                     " where source_table = %s", [loaded, loaded, f"public.{name}"])
     apply(ready, source(ready, "erp", settings, first + "\n" + tables.format("d", "")))
     before = ready.target("select max(run) from _rowvioli.runs")[0][0]
     ok(ready, "--slots", "1")
@@ -531,10 +531,10 @@ def test_a_run_process_whose_target_the_program_refuses_says_why_before_its_clai
     worker = ready.start("work")
     until(lambda: ready.target("select 1 from pg_stat_activity where datname = current_database() and query like "
                                "'%The claimable tables%' and pid <> pg_backend_pid()"))  # it asks what is claimable
-    ready.target("update _rowvioli.meta set schema_version = 6; update _rowvioli.tables set requested_at = now()")
+    ready.target("update _rowvioli.meta set schema_version = 7; update _rowvioli.tables set requested_at = now()")
     time.sleep(4)  # shortcut: a time, not a condition: the run process says it on the worker's stderr alone
     worker.send_signal(signal.SIGTERM)
-    assert ("before it claimed anything: the target has schema version 6, this program works with version 5"
+    assert ("before it claimed anything: the target has schema version 7, this program works with version 6"
             in worker.communicate(timeout=20)[1])
 
 
@@ -698,6 +698,7 @@ def test_two_workers_and_a_run_on_a_table_whose_shape_changes_publish_each_chang
     from test_columns_go_and_come import columns, log_replays
     ready.source("create table customers (id int primary key, v int, city text);"
                  "insert into customers select g, g, 'c' || g from generate_series(1, 30) g")
+    # always due: the workers load it again and again, and a `run` beside them tries it once and ends
     apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }').replace('"1h"', '"1s"'))
     workers = [ready.start("work", "--slots", "2") for _ in range(2)]
     shape = "select format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'raw_erp.customers'::regclass" \

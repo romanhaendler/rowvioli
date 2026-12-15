@@ -1,7 +1,8 @@
 -- The claimable tables, the never tried first, then the most overdue: due, not loading, and within `parallel` per
 -- source and `max_running` in total, counted from the table locks held in this database (docs/target.md "How
 -- Postgres counts"). Asked by the worker to know how many run processes to start, and by the claim under the counting
--- lock (decision 34). $1 and $2 narrow it to a source and a source table; '' means all.
+-- lock (decision 34). $1 and $2 narrow it to a source and a source table; '' means all. $3, the moment a `run` began
+-- ('' for `work`), leaves out the tables tried since: a `run` tries each table once (decision 20).
 WITH held AS (
     SELECT l.classid::int AS source_id FROM pg_locks l
      WHERE l.locktype = 'advisory' AND l.objsubid = 2 AND l.granted AND l.classid <> 0
@@ -15,7 +16,8 @@ due AS (
                 THEN extract(epoch FROM now() - st.due_at) / extract(epoch FROM st.max_age) END AS overdue
       FROM _rowvioli.status st JOIN _rowvioli.sources src ON src.id = st.source_id
      WHERE st.status <> 'loading' AND st.due_at <= now()
-       AND ($1::text = '' OR st.source = $1::text) AND ($2::text = '' OR st.source_table = $2::text)),
+       AND ($1::text = '' OR st.source = $1::text) AND ($2::text = '' OR st.source_table = $2::text)
+       AND coalesce(st.attempted_at < nullif($3::text, '')::timestamptz, true)),
 ranked AS (
     SELECT *, row_number() OVER (PARTITION BY source_id ORDER BY overdue DESC NULLS FIRST) AS n FROM due)
 SELECT id, source_id, overdue FROM ranked

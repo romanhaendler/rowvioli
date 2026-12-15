@@ -19,10 +19,12 @@ from . import definition, load, target
 from .target import CLAIMABLE, sql
 
 SCOPE = "($1::text = '' OR source = $1::text) AND ($2::text = '' OR source_table = $2::text)"
-# how many runs may start now, whether anything in scope is due or loading, and how many wait out their pause after a
-# failure, until when the first
+# how many runs may start now, whether anything in scope is due or loading and not tried since a `run` began ($3: a
+# table somebody claimed since does not keep the `run`, its own runs it waits for anyway; one loading when it began
+# does), and how many wait out their pause after a failure, until when the first
 CLAIMABLE_AND_BUSY = f"""SELECT (SELECT count(*) FROM ({CLAIMABLE}) c),
-                                count(*) FILTER (WHERE status = 'loading' OR due_at <= now()),
+                                count(*) FILTER (WHERE (status = 'loading' OR due_at <= now())
+                                                 AND coalesce(attempted_at < nullif($3::text, '')::timestamptz, true)),
                                 coalesce(max(length(target_table)), 0),
                                 count(*) FILTER (WHERE status = 'failed' AND due_at > now()),
                                 min(due_at) FILTER (WHERE status = 'failed' AND due_at > now())
@@ -126,7 +128,7 @@ def say(text, mark=""):
 def loop(slots, source="", table="", once=False):
     """Every two seconds, or as soon as a run process ends, asks what in scope is claimable and starts a run
     process for each, up to `slots` at a time. With `once` it returns ({target table: answer}, crashed) when
-    nothing in scope is due or loading. `crashed`: a run process died before it claimed anything; `once` then
+    nothing in scope is due or loading, a table tried since it began counting as not due: each is tried once. `crashed`: a run process died before it claimed anything; `once` then
     starts no more, so it cannot start processes forever. Without `once`, SIGTERM (Ctrl+Break on Windows) makes it
     start nothing new and return once its runs have ended (decision 33). SIGINT (Ctrl+C), with or without `once`,
     and SIGTERM with `once`, kill the run processes, say so in one line and exit with 130 (143 for SIGTERM); nothing
@@ -146,6 +148,7 @@ def loop(slots, source="", table="", once=False):
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), lambda *_: HEARD.append(None))
     conn, started, requesting = None, once, bool(source)
+    since = ""  # when a `run` began, as the target's clock says: it tries each table once (decision 20)
     stopped, down = False, None  # down: when the target became unreachable
     while True:
         # signals first: the next question may wait a minute for a silent target
@@ -163,9 +166,14 @@ def loop(slots, source="", table="", once=False):
             return answers, crashed
         try:
             conn = conn or ask(target.connect)
-            if requesting:  # `run <source>`, before anything is claimed
+            # `run <source>` requests before it begins: the other way round, a worker's claim in between served the
+            # request and the run skipped the table
+            if requesting:
                 ask(request, conn, source, table)
                 requesting = False
+            if once and not since:
+                # in UTC and ISO, so the run processes read it back whatever DateStyle and TimeZone their session has
+                since = ask(sql, conn, """SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')""")[0][0]
             if not started:
                 if sys.stderr and sys.stderr.isatty():
                     out(MASCOT + "\n")
@@ -175,7 +183,7 @@ def loop(slots, source="", table="", once=False):
             while ended:
                 answers[ended[0]["claimed"]] = record(conn, ended[0])
                 ended.pop(0)
-            claimable, busy, width, pausing, first = ask(sql, conn, CLAIMABLE_AND_BUSY, [source, table])[0]
+            claimable, busy, width, pausing, first = ask(sql, conn, CLAIMABLE_AND_BUSY, [source, table, since])[0]
             WIDTH = max(WIDTH, width)
             end_lost(conn, runs)
             if down:
@@ -209,7 +217,7 @@ def loop(slots, source="", table="", once=False):
             return answers, crashed
         # a signal heard since the top, between two questions, starts nothing new either
         for _ in range(0 if HEARD or (once and crashed) else min(claimable, slots - len(runs))):
-            p = subprocess.Popen([sys.executable, "-m", "rowvioli.load", worker, source, table],
+            p = subprocess.Popen([sys.executable, "-m", "rowvioli.load", worker, source, table, since],
                                  # nothing unscrubbed on stderr: a driver may print a connection value there
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                                  stdin=subprocess.PIPE,  # ends with the worker: the run's sign of its death

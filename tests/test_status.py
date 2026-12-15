@@ -7,11 +7,14 @@ import pytest
 
 @pytest.fixture
 def table(rv):
-    """Creates source 'erp' and returns a function that adds a table with the given facts."""
+    """Creates source 'erp' and returns a function that adds a table with the given facts. A table given loaded_at
+    and no read_at was read when it was published, as the step to version 6 has it without a run."""
     assert rv.run("init").returncode == 0
     rv.target("insert into _rowvioli.sources (name, type) values ('erp', 'postgres')")
 
     def add(name="t", max_age="1h", **facts):
+        if "loaded_at" in facts:
+            facts.setdefault("read_at", facts["loaded_at"])
         cols = ", ".join(["source", "source_table", "target_schema", "target_table", "max_age", *facts])
         vals = ", ".join(["'erp'", "%s", "'raw_erp'", "%s", "%s", *(["%s"] * len(facts))])
         return rv.target(f"insert into _rowvioli.tables ({cols}) values ({vals}) returning id",
@@ -27,23 +30,98 @@ def pause(rv, id):
     return row(rv, id, "due_at - attempted_at")[0]
 
 
+def at_now(rv, id, facts, cols, holding=False):
+    """Sets facts given as SQL, moments relative to now(), and reads the status view in the same transaction, so
+    that now() is one moment for both. holding: while another session holds the table lock."""
+    with psycopg.connect(rv.target_url, autocommit=True) as holder, psycopg.connect(rv.target_url) as c:
+        if holding:
+            holder.execute("select pg_advisory_lock(source_id, id) from _rowvioli.status where id = %s", [id])
+        c.execute(f"update _rowvioli.tables set {facts} where id = %s", [id])
+        return c.execute(f"select {cols} from _rowvioli.status where id = %s", [id]).fetchone()
+
+
 def test_the_view_has_the_columns_people_look_at(rv, table):
     table()
     cols = {r[0] for r in rv.target("select column_name from information_schema.columns"
                                     " where table_schema = '_rowvioli' and table_name = 'status'")}
-    assert {"source", "source_table", "target_table", "max_age", "age", "due_at", "status", "attempts",
-            "reason"} <= cols
+    assert {"source", "source_table", "target_table", "max_age", "age", "late", "due_at", "status", "attempts",
+            "reason", "warning", "read_at", "usual_run"} <= cols
 
 
 def test_never_attempted_is_new_and_due_now(rv, table):
     id = table()
-    assert row(rv, id, "status, reason, due_at = now()") == ("new", None, True)
+    assert row(rv, id, "status, reason, due_at = now(), age, late, warning") == ("new", None, True, None, None, None)
 
 
-def test_succeeded_is_ok_and_due_one_max_age_after_loading(rv, table):
-    id = table(max_age="10m", loaded_at="2026-01-01 00:00Z", attempted_at="2026-01-01 00:00Z", attempts=0)
+def test_the_age_counts_from_the_read_not_from_the_publish(rv, table):
+    id = table(max_age="10m", attempts=0)
+    published = "attempted_at = now() - interval '13 minutes', read_at = now() - interval '13 minutes', " \
+                "loaded_at = now() - interval '10 minutes'"
+    assert at_now(rv, id, published, "age, late, loaded_at = now() - interval '10 minutes'") == (
+        timedelta(minutes=13), timedelta(minutes=3), True)
+
+
+def test_succeeded_is_ok_and_due_twice_its_usual_run_and_ten_seconds_before_its_max_age(rv, table):
+    id = table(max_age="5m", read_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00:30Z",
+               attempted_at="2026-01-01 00:00Z", attempts=0, usual_run="30s")
     assert row(rv, id) == ("ok", None)
-    assert row(rv, id, "due_at - loaded_at")[0] == timedelta(minutes=10)
+    assert row(rv, id, "due_at - read_at")[0] == timedelta(minutes=3, seconds=50)
+    rv.target("update _rowvioli.tables set usual_run = null where id = %s", [id])  # not known: only the ten seconds
+    assert row(rv, id, "due_at - read_at")[0] == timedelta(minutes=4, seconds=50)
+
+
+def test_late_is_empty_within_max_age_and_the_age_above_it_beyond(rv, table):
+    id = table(max_age="5m", attempts=0, attempted_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z")
+    assert at_now(rv, id, "read_at = now() - interval '5 minutes'", "late") == (None,)
+    assert at_now(rv, id, "read_at = now() - interval '7 minutes'", "late") == (timedelta(minutes=2),)
+
+
+def test_late_is_shown_while_the_table_loads_and_when_it_failed(rv, table):
+    id = table(max_age="5m", attempts=1, read_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z")
+    old = "read_at = now() - interval '7 minutes', attempted_at = now() - interval '1 minute'"
+    assert at_now(rv, id, old, "status, late") == ("failed", timedelta(minutes=2))
+    assert at_now(rv, id, old, "status, late", holding=True) == ("loading", timedelta(minutes=2))
+
+
+def test_a_shortened_max_age_makes_a_table_late_without_a_run(rv, table):
+    id = table(max_age="1h", attempts=0, attempted_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z")
+    assert at_now(rv, id, "read_at = now() - interval '30 minutes'", "late") == (None,)
+    assert at_now(rv, id, "read_at = now() - interval '30 minutes', max_age = '5m'", "late, status") == (timedelta(minutes=25), "ok")
+
+
+SLOW = "runs usually take 2m 28s, so the mirror gets 5m 6s old before the next run can publish: more than max_age 5m"
+
+
+def test_runs_whose_double_and_ten_seconds_exceed_the_max_age_warn_also_when_the_table_is_not_late(rv, table):
+    id = table(max_age="5m", attempts=0, attempted_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z")
+    assert at_now(rv, id, "read_at = now(), usual_run = '2m 28s'", "late, warning, reason") == (None, SLOW, None)
+    assert at_now(rv, id, "read_at = now() - interval '9 minutes'", "warning") == (SLOW,)
+    # twice 2m 25s and ten seconds are 5m: they fit, the promise can be kept
+    assert at_now(rv, id, "read_at = now(), usual_run = '2m 25s'", "warning") == (None,)
+
+
+def test_a_late_table_due_and_waiting_says_no_worker_has_taken_it(rv, table):
+    id = table(max_age="1h", attempts=0, attempted_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z",
+               usual_run="1m")
+    late = "read_at = now() - interval '1 hour 20 minutes'"  # due 2m 10s before its max_age ended
+    assert at_now(rv, id, late, "status, warning") == ("ok", "due for 22m 10s and no worker is free to take it")
+    assert at_now(rv, id, "read_at = now() - interval '59 minutes'", "warning") == (None,)  # due, not late
+    assert at_now(rv, id, late, "status, warning", holding=True) == ("loading", None)
+    assert at_now(rv, id, late + ", attempts = 1, reason = 'zero rows'", "status, warning") == ("failed", None)
+
+
+def test_a_late_table_waiting_for_a_slot_of_its_source_says_so(rv, table):
+    id = table("a", max_age="1h", attempts=0, attempted_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z",
+               usual_run="1m")
+    other = table("b")
+    late = "read_at = now() - interval '1 hour 20 minutes'"
+    rv.target("update _rowvioli.sources set parallel = 1")
+    with psycopg.connect(rv.target_url, autocommit=True) as holder:  # a worker loads the other table of the source
+        holder.execute("select pg_advisory_lock(source_id, id) from _rowvioli.status where id = %s", [other])
+        assert at_now(rv, id, late, "warning") == (
+            "due for 22m 10s, waiting for a free slot of its source: parallel = 1",)
+        rv.target("update _rowvioli.sources set parallel = 2")
+        assert at_now(rv, id, late, "warning") == ("due for 22m 10s and no worker is free to take it",)
 
 
 def test_failed_shows_its_reason_or_worker_lost(rv, table):
@@ -91,13 +169,13 @@ def test_a_request_after_the_last_attempt_makes_it_due_at_the_request(rv, table)
                requested_at="2026-01-01 00:05Z")
     assert row(rv, id, "due_at = requested_at")[0]
     rv.target("update _rowvioli.tables set attempted_at = '2026-01-01 00:06Z' where id = %s", [id])
-    assert row(rv, id, "due_at - loaded_at")[0] == timedelta(hours=1)
+    assert row(rv, id, "due_at - read_at")[0] == timedelta(minutes=59, seconds=50)
 
 
 def test_a_shortened_max_age_changes_due_at_without_a_run(rv, table):
     id = table(max_age="1h", loaded_at="2026-01-01 00:00Z", attempted_at="2026-01-01 00:00Z", attempts=0)
     rv.target("update _rowvioli.tables set max_age = '5m' where id = %s", [id])
-    assert row(rv, id, "due_at - loaded_at")[0] == timedelta(minutes=5)
+    assert row(rv, id, "due_at - read_at")[0] == timedelta(minutes=4, seconds=50)
 
 
 def test_disabled_tables_are_not_in_the_status(rv, table):
@@ -107,7 +185,7 @@ def test_disabled_tables_are_not_in_the_status(rv, table):
 
 def due(rv, id):
     due_at = row(rv, id, "due_at AT TIME ZONE 'UTC'")[0]
-    return f"{due_at:%Y-%m-%d %H:%M}"
+    return f"{due_at:%Y-%m-%d %H:%M:%S}".removesuffix(":00")
 
 
 def test_loaded_before_a_load_time_is_due_at_that_load_time(rv, table):
@@ -119,7 +197,7 @@ def test_loaded_before_a_load_time_is_due_at_that_load_time(rv, table):
 def test_a_max_age_that_ends_before_the_next_load_time_makes_it_due_first(rv, table):
     id = table(max_age="30m", at="{14:00}", timezone="Europe/Berlin",
                loaded_at="2026-06-01 11:00Z", attempted_at="2026-06-01 11:00Z", attempts=0)
-    assert due(rv, id) == "2026-06-01 11:30"
+    assert due(rv, id) == "2026-06-01 11:29:50"
 
 
 def test_the_earliest_load_time_after_the_last_run_began_counts_also_across_midnight(rv, table):
@@ -134,7 +212,7 @@ def test_the_earliest_load_time_after_the_last_run_began_counts_also_across_midn
 def test_a_load_time_before_the_last_run_began_does_not_make_it_due(rv, table):
     id = table(max_age="1h", at="{14:00}", timezone="Europe/Berlin",
                loaded_at="2026-06-01 12:01Z", attempted_at="2026-06-01 12:01Z", attempts=0)
-    assert due(rv, id) == "2026-06-01 13:01"
+    assert due(rv, id) == "2026-06-01 13:00:50"
 
 
 def test_several_missed_load_times_give_one_run(rv, table):
@@ -142,7 +220,7 @@ def test_several_missed_load_times_give_one_run(rv, table):
                loaded_at="2026-06-01 03:00Z", attempted_at="2026-06-01 03:00Z", attempts=0)
     assert due(rv, id) == "2026-06-01 04:00"  # the first one missed, long before the maximum age ends
     assert row(rv, id, "due_at <= now()")[0]
-    rv.target("update _rowvioli.tables set attempted_at = now(), loaded_at = now() where id = %s", [id])
+    rv.target("update _rowvioli.tables set attempted_at = now(), loaded_at = now(), read_at = now() where id = %s", [id])
     assert row(rv, id, "due_at > now()")[0]
 
 
@@ -175,7 +253,7 @@ def test_the_same_local_time_in_two_time_zones_is_two_points_in_time(rv, table):
 
 
 def run_at_due(rv, id):
-    rv.target("update _rowvioli.tables set attempted_at = s.due_at, loaded_at = s.due_at"
+    rv.target("update _rowvioli.tables set attempted_at = s.due_at, loaded_at = s.due_at, read_at = s.due_at"
               " from _rowvioli.status s where s.id = tables.id and s.id = %s", [id])
 
 
@@ -200,17 +278,17 @@ def test_a_load_time_in_the_repeated_hour_gives_one_run(rv, table):
 def test_load_times_without_a_time_zone_do_not_break_the_view(rv, table):
     id = table(max_age="1h", at="{14:00}", loaded_at="2026-06-01 11:00Z", attempted_at="2026-06-01 11:00Z",
                attempts=0)
-    assert due(rv, id) == "2026-06-01 12:00"
+    assert due(rv, id) == "2026-06-01 11:59:50"
 
 
-def freshness(rv, runs):
-    """Writes runs that finished at moments given as SQL relative to now(), (table, status, moments), and reads
-    _rowvioli.freshness in the same transaction, so that now() is one moment for both. By table: how long ago the
-    measure starts, the share kept in percent and the worst age."""
+def freshness(rv, runs, took="0s"):
+    """Writes runs that finished at moments given as SQL relative to now(), (table, status, moments), each begun
+    `took` before, and reads _rowvioli.freshness in the same transaction, so that now() is one moment for both. By
+    table: how long ago the measure starts, the share kept in percent and the worst age."""
     with psycopg.connect(rv.target_url) as c:
         for id, status, moments in runs:
             c.execute("insert into _rowvioli.runs (\"table\", worker, started_at, finished_at, status) "
-                      f"select %s, 'w', m, m, %s from ({moments}) s(m) order by m", [id, status])
+                      f"select %s, 'w', m - %s::interval, m, %s from ({moments}) s(m) order by m", [id, took, status])
         return {r[0]: r[1:] for r in c.execute("select id, now() - since, kept, worst_age from _rowvioli.freshness")}
 
 
@@ -235,6 +313,30 @@ def test_freshness_is_the_share_of_30_days_within_max_age_and_the_worst_age(rv, 
     assert measured[young][::2] == (timedelta(days=10), timedelta(hours=3))
     assert float(measured[young][1]) == pytest.approx(100 * (1 - 2 / 240))
     assert measured[never] == (None, None, None)
+
+
+def test_a_mirror_is_late_from_one_max_age_after_its_read_began_so_a_table_that_keeps_its_promise_reads_100(
+        rv, table):
+    keeps, slow = table("keeps", max_age="1h"), table("slow", max_age="1h")
+    every = every_half_hour("31 days", "10 minutes")  # the last publish 30 minutes ago
+    assert freshness(rv, [(keeps, "ok", every)], took="20 minutes")[keeps] == (timedelta(days=30), 100,
+                                                                              timedelta(minutes=50))
+    # read 40 minutes before each publish: 70 minutes old at the next one, late for 10 minutes in every 30
+    measured = freshness(rv, [(slow, "ok", every)], took="40 minutes")[slow]
+    assert measured[::2] == (timedelta(days=30), timedelta(minutes=70))
+    assert float(measured[1]) == pytest.approx(100 * (1 - 1 / 3))
+
+
+def test_runs_longer_than_max_age_count_each_late_moment_once(rv, table):
+    id = table(max_age="1h")
+    # runs of 10 minutes every half hour until three days ago, then runs of two hours back to back until now
+    freshness(rv, [(id, "ok", "select generate_series(now() - interval '31 days', now() - interval '3 days', "
+                              "interval '30 minutes')")], took="10 minutes")
+    measured = freshness(rv, [(id, "ok", "select generate_series(now() - interval '3 days' + interval '2 hours', "
+                                         "now(), interval '2 hours')")], took="2 hours")[id]
+    # late from 50 minutes after the last short run until the first long one publishes, and from then on always
+    assert float(measured[1]) == pytest.approx(100 * (1 - (70 + 70 / 60) / 720), abs=0.01)
+    assert measured[2] == pytest.approx(timedelta(hours=4), abs=timedelta(seconds=1))
 
 
 def test_a_gap_across_the_start_of_the_measure_counts_only_its_part_within_the_30_days(rv, table):
@@ -268,3 +370,12 @@ def test_the_right_to_read_the_freshness_view_is_all_a_consumer_needs(rv, table)
     finally:
         rv.target(f"drop owned by {role}")
         rv.target(f"drop role {role}")
+
+
+def test_a_max_age_equal_to_the_gap_between_load_times_reads_early_by_the_lead_and_again_at_the_load_time(rv, table):
+    # the price of decision 60: both promises are kept, the max_age and the rows as of 02:00
+    id = table(max_age="1d", at="{02:00}", timezone="Europe/Berlin", usual_run="1m", read_at="2026-06-01 00:00Z",
+               loaded_at="2026-06-01 00:01Z", attempted_at="2026-06-01 00:00Z", attempts=0)
+    assert due(rv, id) == "2026-06-01 23:57:50"
+    run_at_due(rv, id)
+    assert due(rv, id) == "2026-06-02 00:00"

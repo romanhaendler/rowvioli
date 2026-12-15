@@ -36,7 +36,7 @@ Unchanged from the first round:
 - **No multi-core comparison** of a single table, because the staging table is a TEMP table (decision 6).
 - **Change logs only ever grow.** They are on by default and nothing prunes them.
 - **A load after an event in the source** needs a request from outside.
-- **A table that takes longer to load than its `max_age`** is due again the moment it is published and loads without a break.
+- **A table that takes longer to load than a third of its `max_age`** is due again the moment it is published and loads without a break; one whose twice its run time and ten seconds do not fit into it cannot keep its `max_age`, and `status` says so (decision 60).
 - **A table that stays broken** reads the source about ten times on the first day and once per `max_age` after that, and at each load time.
 - **All workers on one target have to be equipped alike** (decision 27).
 - **New tables of a source have to be added by hand.**
@@ -52,6 +52,7 @@ Unchanged from the first round:
 - **No common point in time in the source.** Two tables are not read at the same moment.
 - **A table with a key cannot have a column `_op`**, nor `_run`, `_loaded_at`, `_valid_from` or `_valid_to` with a change log. The diff, the change log and the history view use these names, and `renamed` cannot give them.
 - **Dropping a change log needs `CASCADE`**, or dropping the history view first.
+- **A table that cannot keep its `max_age` stays ahead of the others.** It is due again the moment it publishes, and the claim order ranks by how overdue a table is measured in `max_age`s, so with too few slots tables that could keep their promise wait and get late. Open is whether the order should rank by the age of the mirror against its `max_age` instead, so that such tables take turns with the others.
 - **A clock set back between two runs of one table** by more than the time between them would put their rows in the wrong order in the history.
 - **A table that left the definition and the table that took over its name hold different locks** (a lock is the pair of source and table). A run of the first that is still loading while the second runs can meet it on one mirror: a primary-key failure, or a doubled row in the log, at worst.
 - **A change log left under a name the definition no longer has** keeps a history view that nobody updates.
