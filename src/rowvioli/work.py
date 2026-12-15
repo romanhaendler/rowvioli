@@ -19,10 +19,11 @@ from . import definition, load, target
 from .target import CLAIMABLE, sql
 
 SCOPE = "($1::text = '' OR source = $1::text) AND ($2::text = '' OR source_table = $2::text)"
-# how many runs may start now, whether anything in scope is due (and not tried since a `run` began, $3) or loading,
-# and how many wait out their pause after a failure, until when the first
+# how many runs may start now, whether anything in scope is due or loading and not tried since a `run` began ($3: a
+# table somebody claimed since does not keep the `run`, its own runs it waits for anyway; one loading when it began
+# does), and how many wait out their pause after a failure, until when the first
 CLAIMABLE_AND_BUSY = f"""SELECT (SELECT count(*) FROM ({CLAIMABLE}) c),
-                                count(*) FILTER (WHERE status = 'loading' OR due_at <= now()
+                                count(*) FILTER (WHERE (status = 'loading' OR due_at <= now())
                                                  AND coalesce(attempted_at < nullif($3::text, '')::timestamptz, true)),
                                 coalesce(max(length(target_table)), 0),
                                 count(*) FILTER (WHERE status = 'failed' AND due_at > now()),
@@ -165,12 +166,14 @@ def loop(slots, source="", table="", once=False):
             return answers, crashed
         try:
             conn = conn or ask(target.connect)
+            # `run <source>` requests before it begins: the other way round, a worker's claim in between served the
+            # request and the run skipped the table
+            if requesting:
+                ask(request, conn, source, table)
+                requesting = False
             if once and not since:
                 # in UTC and ISO, so the run processes read it back whatever DateStyle and TimeZone their session has
                 since = ask(sql, conn, """SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')""")[0][0]
-            if requesting:  # `run <source>`, before anything is claimed
-                ask(request, conn, source, table)
-                requesting = False
             if not started:
                 if sys.stderr and sys.stderr.isatty():
                     out(MASCOT + "\n")

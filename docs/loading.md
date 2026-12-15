@@ -96,8 +96,8 @@ UPDATE _rowvioli.tables SET requested_at = now() WHERE source = 'erp';
 | Requested | Consequence |
 |---|---|
 | before a worker starts | one run, however often it was requested |
-| while the table is loading | it loads once more afterwards, because the running read can be older than the request |
-| while the table is loading, and that run fails | one more run at once, because the request was not served. Then the pause. |
+| while the table is loading | it loads once more afterwards, because the running read can be older than the request; under `rowvioli run` that load is the next `run`'s or a worker's |
+| while the table is loading, and that run fails | one more run at once, because the request was not served (under `rowvioli run`, by the next `run` or a worker). Then the pause. |
 | and the run that serves it fails | the normal retry with its pause takes over |
 | by the clock, at load times that passed while no worker ran | one run as soon as a worker runs, however many load times passed |
 | by the clock, at a load time while the table is loading | it loads once more afterwards, as in the second row |

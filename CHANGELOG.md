@@ -13,7 +13,7 @@ Added:
 
 - The status view has the column `late` (the age above `max_age`, empty while the promise is kept, filled whatever the status) and the column `warning`, apart from `reason`: `runs usually take 2m 28s, so the mirror gets 5m 6s old before the next run can publish: more than max_age 5m` when twice the usual run time and ten seconds no longer fit into `max_age`; when a table is late, due, not loading and not failed, `due for 24m, waiting for a free slot of its source: parallel = 1` if its source has as many tables loading as `parallel` allows, else `due for 24m and no worker has taken it`. `rowvioli status` shows `late` after `age` and the warning in its last column, after the reason or the progress.
 - `rowvioli status --check` breaks on a late table as well, with no grace time, beside `failed` and a table due for longer than `--grace` without loading. A table that cannot keep its `max_age` breaks it in every cycle until `max_age` is raised or the read is made faster.
-- `rowvioli run` tries each table at most once and ends: under the new due rule a table whose lead reaches its `max_age` is due again the moment it is published, and a `run` under cron or CI would otherwise never return. `work` is unchanged and loads such a table without a break.
+- `rowvioli run` tries each table at most once and ends: under the new due rule a table whose lead reaches its `max_age` is due again the moment it is published, and a `run` under cron or CI would otherwise never return. `work` is unchanged and loads such a table without a break. A request made while a `run` is loading the table is served by the next `run` or a worker, no longer by the same `run`.
 
 Upgrade:
 

@@ -530,3 +530,20 @@ def test_a_run_tries_each_table_once_also_one_that_is_always_due(erp):  # decisi
     assert erp.target("select count(*) from _rowvioli.status where due_at <= now()") == [(2,)]
     ok(erp)  # the next run tries them again
     assert erp.target('select count(*) from _rowvioli.runs group by "table"') == [(2,), (2,)]
+
+
+def test_a_run_beside_a_work_does_not_wait_for_a_table_the_work_took_after_the_run_began(erp):
+    erp.source("create function slowly(i int) returns int language sql as 'select pg_sleep(4); select i';"
+               "create view slow as select slowly(1) as id")
+    apply(erp, definition(erp, '"public.slow" = { key = ["id"] }\n"public.customers" = { key = ["customer_no"] }\n')
+          .replace('"1h"', '"5s"'))  # always due
+    ok(erp)
+    erp.target("update _rowvioli.tables set read_at = read_at - interval '1 hour' where source_table = 'public.slow'")
+    loading = "select status = 'loading' from _rowvioli.status where source_table = %s"
+    with psycopg.connect(erp.source_url) as holder:
+        holder.execute("lock table customers in access exclusive mode")
+        run = erp.start("run", "--slots", "1")  # takes the more overdue slow, for four seconds
+        until(lambda: erp.target(loading, ["public.slow"])[0][0])
+        erp.start("work", "--slots", "1")  # takes customers after the run began, and waits for the lock
+        until(lambda: erp.target(loading, ["public.customers"])[0][0])
+        assert run.wait(timeout=15) == 0

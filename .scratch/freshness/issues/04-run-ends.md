@@ -16,9 +16,9 @@ took runs as long as the `max_age` itself. `run` under cron or CI would hang.
 ## What to build
 
 `run` loads what is due once (decision 20 says so): within one `run`, a table that this `run` or anybody else
-has tried since the `run` began is not taken again and does not keep the `run` waiting, except while it is still
-loading. `work` is unchanged. A request (`requested_at`) that comes after the `run` began is the worker's or the
-next `run`'s.
+has tried since the `run` began is not taken again and does not keep the `run` waiting (the `run` waits for its own
+runs; a table that was already loading when the `run` began keeps it waiting until that run ends). `work` is
+unchanged. A request (`requested_at`) that comes after the `run` began is the worker's or the next `run`'s.
 
 ## Acceptance
 
