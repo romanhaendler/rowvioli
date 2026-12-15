@@ -38,7 +38,8 @@ def apply(rv, files, env=ENV):
 
 def tables(rv):
     return rv.target("""select t.id, t.source, source_table, target_schema, target_table, key, max_age, log,
-                               max_delete_share, max_seconds, options, t.enabled, loaded_at, attempted_at, attempts, requested_at, reason
+                               max_delete_share, max_seconds, options, t.enabled, loaded_at, attempted_at, attempts, requested_at, reason,
+                               read_at, usual_run
                           from _rowvioli.tables t order by source_table""")
 
 
@@ -58,7 +59,8 @@ def test_apply_writes_sources_and_tables_and_new_tables_are_due_at_once(ready):
 def test_apply_twice_gives_the_same_rows_and_keeps_what_the_workers_experienced(ready):
     assert apply(ready, {"erp.toml": ERP}).returncode == 0
     ready.target("""update _rowvioli.tables set loaded_at = '2026-01-01 00:00Z', attempted_at = '2026-01-01 00:05Z',
-                           attempts = 2, requested_at = '2026-01-01 00:06Z', reason = 'zero rows'""")
+                           attempts = 2, requested_at = '2026-01-01 00:06Z', reason = 'zero rows',
+                           read_at = '2025-12-31 23:59Z', usual_run = '1 minute'""")
     sources = "select id, name, type, parallel, options, key_id, enabled from _rowvioli.sources"
     before = tables(ready), ready.target(sources)
     r = apply(ready, {"erp.toml": ERP})
@@ -147,11 +149,12 @@ def test_a_table_that_comes_back_is_enabled_again_and_keeps_its_id(ready):
 
 def test_a_shortened_max_age_changes_due_at_without_a_run(ready):
     assert apply(ready, {"erp.toml": ERP}).returncode == 0
-    ready.target("update _rowvioli.tables set loaded_at = '2026-01-01 00:00Z', attempted_at = '2026-01-01 00:00Z'")
-    due = "select due_at - loaded_at from _rowvioli.status where source_table = 'dbo.Customers'"
-    assert ready.target(due) == [(timedelta(hours=1),)]
-    assert apply(ready, {"erp.toml": ERP.replace('max_age = "1h"', 'max_age = "10s"')}).returncode == 0
-    assert ready.target(due) == [(timedelta(seconds=10),)]
+    ready.target("update _rowvioli.tables set loaded_at = '2026-01-01 00:00Z', attempted_at = '2026-01-01 00:00Z', "
+                 "read_at = '2026-01-01 00:00Z'")
+    due = "select due_at - read_at from _rowvioli.status where source_table = 'dbo.Customers'"
+    assert ready.target(due) == [(timedelta(minutes=59, seconds=50),)]  # ten seconds for a worker to take it
+    assert apply(ready, {"erp.toml": ERP.replace('max_age = "1h"', 'max_age = "1m"')}).returncode == 0
+    assert ready.target(due) == [(timedelta(seconds=50),)]
 
 
 def test_the_stored_connection_and_the_output_do_not_contain_the_password(ready):
@@ -275,11 +278,11 @@ def test_apply_stores_the_load_times_and_the_time_zone_of_the_source_or_the_tabl
 def test_changed_load_times_change_due_at_without_a_run_and_leave_what_the_workers_experienced(ready):
     assert apply(ready, {"erp.toml": ERP}).returncode == 0
     ready.target("""update _rowvioli.tables set loaded_at = '2026-01-01 00:00Z', attempted_at = '2026-01-01 00:00Z',
-                           attempts = 0, requested_at = '2025-12-31 00:00Z'""")
-    facts = "select loaded_at, attempted_at, attempts, requested_at from _rowvioli.tables order by id"
-    due = "select due_at - loaded_at from _rowvioli.status where source_table = 'dbo.Customers'"
+                           read_at = '2026-01-01 00:00Z', attempts = 0, requested_at = '2025-12-31 00:00Z'""")
+    facts = "select loaded_at, attempted_at, read_at, attempts, requested_at from _rowvioli.tables order by id"
+    due = "select due_at - read_at from _rowvioli.status where source_table = 'dbo.Customers'"
     before = ready.target(facts)
-    assert ready.target(due) == [(timedelta(hours=1),)]
+    assert ready.target(due) == [(timedelta(minutes=59, seconds=50),)]
     # 01:30 in Berlin is 00:30 UTC in winter
     late = ERP.replace("parallel = 4", 'parallel = 4\nat = ["01:30", "01:45"]\ntimezone = "Europe/Berlin"')
     assert apply(ready, {"erp.toml": late}).returncode == 0
@@ -287,7 +290,7 @@ def test_changed_load_times_change_due_at_without_a_run_and_leave_what_the_worke
     assert apply(ready, {"erp.toml": late.replace("01:30", "01:40")}).returncode == 0
     assert ready.target(due) == [(timedelta(minutes=40),)]
     assert apply(ready, {"erp.toml": late.replace("Europe/Berlin", "Europe/London")}).returncode == 0
-    assert ready.target(due) == [(timedelta(hours=1),)]  # 01:30 in London is after the maximum age
+    assert ready.target(due) == [(timedelta(minutes=59, seconds=50),)]  # 01:30 in London is after the maximum age
     assert ready.target(facts) == before
 
 
