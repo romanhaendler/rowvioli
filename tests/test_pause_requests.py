@@ -122,13 +122,14 @@ def last_publish(rv):
 
 
 def test_a_publish_keeps_when_its_read_began_and_the_usual_run_time_with_each_older_run_counting_half(slow):
+    # 300 ms: usual_run ends at the publishing transaction's moment, the run's row some milliseconds later under load
     read_at, usual, started, took = last_publish(slow)  # the fixture's first run
-    assert read_at == started and abs(usual - took) < timedelta(milliseconds=100)
+    assert read_at == started and abs(usual - took) < timedelta(milliseconds=300)
     slow.source("update delay set seconds = 0.4")  # five rows: two seconds
     ok(slow)
     read_at, usual, started, second = last_publish(slow)
     assert read_at == started and second > timedelta(seconds=2)
-    assert abs(usual - (took + second) / 2) < timedelta(milliseconds=100)
+    assert abs(usual - (took + second) / 2) < timedelta(milliseconds=300)
     slow.source("drop view slow")  # a failed run changes neither
     request(slow)
     assert run(slow)[0] == 1
