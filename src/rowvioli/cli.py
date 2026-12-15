@@ -36,7 +36,8 @@ def main():
     sp = sub.add_parser("status", help="print the state of the enabled tables")
     sp.add_argument("source", nargs="?")
     sp.add_argument("table", nargs="?")
-    sp.add_argument("--check", action="store_true", help="print only the tables that break the promise; exit 1 if any")
+    sp.add_argument("--check", action="store_true", help="print only the tables that are failed, late, or due for longer than --grace "
+                    "without loading (the grace time applies to the last only); exit 1 if any")
     sp.add_argument("--grace", help="with --check: how long a table may be due without loading, a whole number with "
                                     "s, m, h or d (default 5m)")
     sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4)
@@ -123,20 +124,21 @@ def command(a):
 
 
 STATUS = f"""SELECT id, source, source_table, target_table, extract(epoch FROM max_age)::bigint,
-       extract(epoch FROM age)::bigint,
+       extract(epoch FROM age)::bigint, extract(epoch FROM late)::bigint,
        CASE WHEN due_at <= now() THEN NULL ELSE ceil(extract(epoch FROM due_at - now()))::bigint END,
-       status, reason, rows_written, rows_last_run
+       status, reason, rows_written, rows_last_run, warning
   FROM _rowvioli.status
  WHERE {work.SCOPE}
-   AND ($3::text = '' OR status = 'failed' OR (status <> 'loading' AND due_at < now() - $3::interval))
+   AND ($3::text = '' OR status = 'failed' OR late IS NOT NULL OR (status <> 'loading' AND due_at < now() - $3::interval))
  ORDER BY source, source_table"""
 
 
 def print_status(source, table, grace=None):
-    """The status view as an aligned table. It formats; status, due time and progress are the view's. With a grace
-    time (--check) only the tables that are failed or due for longer than it are printed; the exit code is 1 if any."""
+    """The status view as an aligned table. It formats; status, due time and progress are the view's. With --check
+    only the tables that are failed, late, or due for longer than the grace time without loading (the grace time
+    applies to the third only) are printed; the exit code is 1 if any."""
     conn = target.connect(versioned=False)
-    lines = [["source", "table", "target", "max_age", "age", "due", "kept", "status", "reason"]]
+    lines = [["source", "table", "target", "max_age", "age", "late", "due", "kept", "status", "reason"]]
     try:
         # cut, not rounded: a table late for a minute in 30 days must not read 100.0
         kept = dict(target.sql(conn, "SELECT id, trunc(kept, 1) FROM _rowvioli.freshness"))
@@ -144,23 +146,25 @@ def print_status(source, table, grace=None):
         if e.sqlstate not in ("42501", "42P01"):  # insufficient_privilege; undefined_table: a target of version 4
             raise
         kept = {}
-    for id, src, name, target_name, max_age, age, wait, status, reason, written, last in target.sql(
+    for id, src, name, target_name, max_age, age, late, wait, status, reason, written, last, warning in target.sql(
             conn, STATUS, [source, table, grace and grace[:-1] + " " + definition.UNITS[grace[-1]] or ""]):
         if status == "loading":  # progress in place of a reason, none yet: no reason
             reason = "" if written is None else f"{written:,} of about {last:,} rows" if last else f"{written:,} rows"
+        reason = reason or warning  # a failure's reason, else the progress, else the view's warning
         # every cell: a name applied by an older version may hold a control character too
         lines.append([work.plain(c) for c in (src, name, target_name, definition.duration(max_age),
                       "" if age is None else definition.duration(age),
+                      "" if late is None else definition.duration(late),
                       "now" if wait is None else "in " + definition.duration(wait),
                       "" if kept.get(id) is None else f"{kept[id]} %", status, reason or "")])
-    widths = [max(len(line[i]) for line in lines) for i in range(8)]
+    widths = [max(len(line[i]) for line in lines) for i in range(9)]
     if grace and len(lines) == 1:
         # a probe with a mistyped name would say "all well" for ever
         if source and not target.sql(conn, f"SELECT 1 FROM _rowvioli.status WHERE {work.SCOPE}", [source, table]):
             raise SystemExit(f"{source} {table}".strip() + " names no enabled table")
         return 0
     for line in lines:
-        print(("  ".join(c.ljust(w) for c, w in zip(line, widths)) + "  " + line[8]).rstrip())
+        print(("  ".join(c.ljust(w) for c, w in zip(line, widths)) + "  " + line[9]).rstrip())
     return 1 if grace else 0
 
 

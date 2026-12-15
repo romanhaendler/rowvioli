@@ -25,14 +25,14 @@ def rows(rv, *args):
     r = rv.run("status", *args)
     assert r.returncode == 0, r.stderr
     header, *lines = r.stdout.splitlines()
-    assert header.split() == ["source", "table", "target", "max_age", "age", "due", "kept", "status", "reason"]
+    assert header.split() == ["source", "table", "target", "max_age", "age", "late", "due", "kept", "status", "reason"]
     return [line.split() for line in lines]
 
 
 def test_one_row_per_table_with_max_age_due_and_status(rv, add):
     recent = datetime.now(timezone.utc) - timedelta(minutes=1)
-    add("erp", "late", loaded_at="2026-01-01 00:00Z", attempted_at="2026-01-01 00:00Z", attempts=0)
-    add("erp", "fresh", max_age="1d", loaded_at=recent, attempted_at=recent, attempts=0)
+    add("erp", "late", loaded_at="2026-01-01 00:00Z", read_at="2026-01-01 00:00Z", attempted_at="2026-01-01 00:00Z", attempts=0)
+    add("erp", "fresh", max_age="1d", loaded_at=recent, read_at=recent, attempted_at=recent, attempts=0)
     add("erp", "never")
     got = {r[1]: r for r in rows(rv)}
     assert got["late"][-2:] == ["now", "ok"]  # ok, yet due: nobody took it
@@ -172,9 +172,9 @@ def test_names_with_control_characters_are_printed_with_question_marks(rv, add):
 def test_check_prints_exactly_the_tables_that_break_it_and_exits_1(rv, add):
     recent = datetime.now(timezone.utc) - timedelta(minutes=1)
     old = datetime.now(timezone.utc) - timedelta(hours=2)
-    add("erp", "ok", max_age="1d", loaded_at=recent, attempted_at=recent, attempts=0)
+    add("erp", "ok", max_age="1d", loaded_at=recent, read_at=recent, attempted_at=recent, attempts=0)
     add("erp", "failed", attempted_at=recent, attempts=1, reason="zero rows")
-    add("erp", "stale", loaded_at=old, attempted_at=old, attempts=0)  # due since 1h, nobody took it
+    add("erp", "stale", loaded_at=old, read_at=old, attempted_at=old, attempts=0)  # due since 1h, nobody took it
     add("erp", "new")  # due now, which is within the grace time
     r = rv.run("status", "--check")
     assert r.returncode == 1 and r.stderr == "", r.stderr
@@ -186,14 +186,14 @@ def test_check_prints_exactly_the_tables_that_break_it_and_exits_1(rv, add):
 
 def test_check_prints_nothing_and_exits_0_when_all_is_well(rv, add):
     recent = datetime.now(timezone.utc) - timedelta(minutes=1)
-    add("erp", "ok", max_age="1d", loaded_at=recent, attempted_at=recent, attempts=0)
+    add("erp", "ok", max_age="1d", loaded_at=recent, read_at=recent, attempted_at=recent, attempts=0)
     r = rv.run("status", "--check")
     assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
 
 
 def test_grace_moves_the_line_and_a_loading_table_does_not_break_the_check(rv, add):
     old = datetime.now(timezone.utc) - timedelta(minutes=70)  # due for 10 minutes
-    add("erp", "late", loaded_at=old, attempted_at=old, attempts=0)
+    add("erp", "late", loaded_at=old, read_at=old, attempted_at=old, attempts=0)
     assert rv.run("status", "--check", "--grace", "30m").returncode == 0
     assert rv.run("status", "--check", "--grace", "5m").returncode == 1
     [(source_id, id)] = rv.target("select source_id, id from _rowvioli.status")
@@ -224,7 +224,7 @@ def test_grace_0s_counts_every_due_table_and_a_grace_the_target_cannot_hold_is_r
     add("erp", "new")  # due now, which no grace time is over
     assert rv.run("status", "--check", "--grace", "0s").returncode == 0
     old = datetime.now(timezone.utc) - timedelta(minutes=61)  # due for a minute
-    add("erp", "late", loaded_at=old, attempted_at=old, attempts=0)
+    add("erp", "late", loaded_at=old, read_at=old, attempted_at=old, attempts=0)
     assert rv.run("status", "--check").returncode == 0
     r = rv.run("status", "--check", "--grace", "0s")
     assert r.returncode == 1 and [line.split()[1] for line in r.stdout.splitlines()[1:]] == ["late"], r.stdout
@@ -245,3 +245,43 @@ def test_grace_without_check_is_refused_and_the_help_gives_its_form(rv, add):
 def test_check_with_an_unreachable_target_exits_1_with_the_message_on_stderr(rv, add):
     r = rv.run("status", "--check", env={"ROWVIOLI_TARGET_URL": "postgresql://x:y@127.0.0.1:1/postgres"})
     assert r.returncode == 1 and r.stdout == "" and r.stderr.strip() and "Traceback" not in r.stderr
+
+
+def test_late_is_a_column_after_age_and_empty_while_the_promise_is_kept(rv, add):
+    now = datetime.now(timezone.utc)
+    add("erp", "kept", max_age="1h", loaded_at=now, read_at=now - timedelta(minutes=10), attempted_at=now, attempts=0)
+    add("erp", "late", max_age="1h", loaded_at=now, read_at=now - timedelta(hours=3), attempted_at=now, attempts=0)
+    out = rv.run("status").stdout.splitlines()
+    cols = [m.start() for m in re.finditer(r"\S+", out[0])]
+    got = {line.split()[1]: line for line in out[1:]}
+    assert out[0].split()[4:6] == ["age", "late"]
+    assert got["kept"][cols[5]:cols[6]].strip() == ""
+    assert got["late"][cols[5]:cols[6]].strip() == "2h"  # 3h old, 1h allowed
+
+
+def test_the_last_column_shows_the_reason_else_the_progress_else_the_warning(rv, add):
+    now = datetime.now(timezone.utc)
+    slow = dict(loaded_at=now, read_at=now, usual_run="40m", attempted_at=now, attempts=0)
+    add("erp", "slow", max_age="1h", **slow)
+    add("erp", "failed", max_age="1h", **{**slow, "attempts": 1}, reason="zero rows")
+    out = rv.run("status").stdout
+    assert re.search(r"slow .* ok +runs usually take .*max_age 1h", out), out
+    assert re.search(r"failed .* failed +zero rows", out), out
+    [(source_id, id)] = rv.target("select source_id, id from _rowvioli.status where source_table = 'slow'")
+    with psycopg.connect(rv.target_url, autocommit=True) as holder:
+        holder.execute("select pg_advisory_lock(%s, %s)", [source_id, id])
+        out = rv.run("status").stdout
+    assert re.search(r"slow .* loading +runs usually take", out), out  # no progress: the warning stays
+
+
+def test_check_prints_a_late_table_with_no_grace_time_and_status_still_exits_0(rv, add):
+    now = datetime.now(timezone.utc)
+    add("erp", "kept", max_age="1h", loaded_at=now, read_at=now, attempted_at=now, attempts=0)
+    add("erp", "late", max_age="1h", loaded_at=now, read_at=now - timedelta(hours=2), attempted_at=now, attempts=0)
+    [(source_id, id)] = rv.target("select source_id, id from _rowvioli.status where source_table = 'late'")
+    with psycopg.connect(rv.target_url, autocommit=True) as holder:  # loading: the grace time does not apply
+        holder.execute("select pg_advisory_lock(%s, %s)", [source_id, id])
+        r = rv.run("status", "--check", "--grace", "999d")
+        assert r.returncode == 1 and [l.split()[1] for l in r.stdout.splitlines()[1:]] == ["late"], r.stdout
+        assert rv.run("status").returncode == 0
+    assert "late" in " ".join(rv.run("status", "--help").stdout.split())
