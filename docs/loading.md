@@ -50,6 +50,8 @@ The target stores only facts per table. When a table is due is computed from the
 | `max_age` | allowed maximum age | `apply` |
 | `at`, `timezone` | load times and the time zone they are meant in | `apply` |
 | `loaded_at` | when the table was last published | the worker, inside the publishing transaction |
+| `read_at` | when the run whose rows are published began; the age counts from it | the worker, inside the publishing transaction |
+| `usual_run` | the usual run time: the mean of the last run's time and the value before, so each older run counts half as much | the worker, inside the publishing transaction |
 | `attempted_at` | when the last run began | the worker, when it claims the table |
 | `attempts` | runs since the last success | the worker: plus one when claiming, zero on success |
 | `requested_at` | when somebody asked for a load now | a person or another system |
@@ -57,7 +59,8 @@ The target stores only facts per table. When a table is due is computed from the
 ```
 due_at =  at once                       if never attempted
           requested_at                  if requested after the last run began
-          loaded_at + max_age           if the last run succeeded
+          read_at + max_age - (2 x usual_run + 10 s)
+                                        if the last run succeeded
           attempted_at + pause          otherwise
 
           or the next load time after the last run began, if that is earlier
@@ -65,10 +68,11 @@ due_at =  at once                       if never attempted
 
 - **Load times.** A load time is a request the clock makes. Everything said about a request under [Loading now](#loading-now) holds for it.
 
+- **Early by the run.** A table is due early enough that a run twice as long as usual, and the ten seconds a worker needs to take it, still publishes before the mirror reaches its `max_age`. A table of `5m` with runs of 30 seconds is due at 3m 50s. Without a usual run time (never published) only the ten seconds count; a due time before `loaded_at` is simply due now. So a table is read every `max_age` minus the lead, a little more often than once per `max_age`, and without a break when its runs take a third of `max_age` or more. A table can keep its `max_age` only if its usual run takes at most half of it; otherwise `status` says so ([Operation](operation.md)). A load time stays the moment the read begins.
 - **Order.** A worker takes a table that was never tried (`new`) first, then the table that is the most overdue measured against its own `max_age`. A five-minute table that is two minutes late overtakes hourly tables that are ten minutes late, and a new table does not wait behind tables that stay overdue: it is due the moment it comes and would count as hardly late at all. Once tried, a table that failed takes its turn by how overdue it is, so tables that always fail cannot take every slot.
 - **Retry.** After a run that did not succeed, the pause is one minute, then 2, 4, 8 minutes and so on, but never longer than `max_age`. A success resets it. A nightly table that fails at 02:00 is tried again at 02:01, 02:03, 02:07, 02:15, 02:31, 03:03 and so on.
 - **A crash needs no bookkeeping.** The attempt was counted when the table was claimed and the success never came. The pause follows from that. A crashed worker and a failed check go through the same formula.
-- **A changed `max_age`, `at` or `timezone` takes effect at once**, because nothing derived is stored.
+- **A changed `max_age`, `at` or `timezone` takes effect at once**, because nothing derived is stored. A shortened `max_age` makes a table late at once if its age is above it.
 - **All times come from the clock of the target.** Clocks of workers and callers do not matter.
 
 A table that loads only at night still has the `max_age` of its source, and is due when that is over as well. Give the table a long one of its own:
@@ -355,7 +359,7 @@ stateDiagram-v2
     due --> loading: a worker claims it
     loading --> fresh: published
     loading --> pausing: failed or worker lost
-    fresh --> due: older than max_age, load time, or requested
+    fresh --> due: one max_age after the read, less the usual run; load time, or requested
     pausing --> due: pause is over, load time, or requested
 ```
 
