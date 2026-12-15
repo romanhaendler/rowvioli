@@ -1,4 +1,5 @@
 """The pause after a failed run and requests by other systems, with real runs (spec tests 11, 12)."""
+import time
 from datetime import timedelta
 
 import psycopg
@@ -122,7 +123,7 @@ def last_publish(rv):
 
 
 def test_a_publish_keeps_when_its_read_began_and_the_usual_run_time_with_each_older_run_counting_half(slow):
-    # 300 ms: usual_run ends at the publishing transaction's moment, the run's row some milliseconds later under load
+    # 300 ms: usual_run ends at the publishing statement, the run's row some milliseconds later under load
     read_at, usual, started, took = last_publish(slow)  # the fixture's first run
     assert read_at == started and abs(usual - took) < timedelta(milliseconds=300)
     slow.source("update delay set seconds = 0.4")  # five rows: two seconds
@@ -134,3 +135,19 @@ def test_a_publish_keeps_when_its_read_began_and_the_usual_run_time_with_each_ol
     request(slow)
     assert run(slow)[0] == 1
     assert slow.target("select read_at, usual_run from _rowvioli.tables") == [(read_at, usual)]
+
+
+def test_the_usual_run_time_counts_the_publish_with_its_wait_for_a_consumers_lock(erp):
+    ok(erp)
+    erp.target("update _rowvioli.tables set usual_run = null")  # this run's time alone
+    erp.source("update customers set city = 'Bonn' where customer_no = 1")  # a change for the change log
+    request(erp)
+    with psycopg.connect(erp.target_url) as holder:
+        holder.execute("lock table raw_erp.customers__log in access exclusive mode")  # a consumer holds the publish
+        worker = erp.start("run")
+        until(lambda: waiting_on(erp, "raw_erp.customers__log", "RowExclusiveLock"))
+        time.sleep(2)
+        holder.rollback()
+    assert worker.wait(timeout=30) == 0
+    _, usual, _, took = last_publish(erp)
+    assert took > timedelta(seconds=2) and abs(usual - took) < timedelta(milliseconds=300)

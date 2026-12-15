@@ -863,9 +863,11 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     record_columns(conn, t, delivered, mirror, log_columns, changes)
     # the table lock guards the table, not its name, which an apply may have given to another table meanwhile
     # (decision 53). Last, so the row lock that holds off an apply until COMMIT is taken after every wait on a mirror.
-    # The rows are as of the claim, which precedes the read; the usual run time halves the weight of each older run
+    # The rows are as of the claim, which precedes the read; the usual run time halves the weight of each older run and
+    # ends now, not at the start of this transaction, so that it counts the publish and a wait for a consumer's lock
     if not (claimed := sql(conn, """UPDATE _rowvioli.tables SET loaded_at = now(), attempts = 0, read_at = attempted_at,
-                                           usual_run = (coalesce(usual_run, now() - attempted_at) + now() - attempted_at) / 2
+                                           usual_run = (coalesce(usual_run, clock_timestamp() - attempted_at)
+                                                        + clock_timestamp() - attempted_at) / 2
                                      WHERE id = $1 AND enabled AND target_schema = $2 AND target_table = $3
                                  RETURNING (options -> 'renamed')::text""", [t["id"], t["schema"], t["table"]])):
         [(name, enabled)] = sql(conn, "SELECT target_schema || '.' || target_table, enabled FROM _rowvioli.tables"
