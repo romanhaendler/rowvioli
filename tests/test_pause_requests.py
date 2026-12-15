@@ -91,7 +91,7 @@ def test_one_or_several_requests_before_a_run_cause_one_run(erp):
     assert run(erp)[1]["tables"] == {}
 
 
-def test_a_request_during_a_run_causes_one_more_run_afterwards(erp):
+def test_a_request_during_a_run_causes_one_more_run_by_the_next_run(erp):  # a run tries each table once
     ok(erp)
     request(erp)
     with psycopg.connect(erp.target_url) as holder:
@@ -101,7 +101,8 @@ def test_a_request_during_a_run_causes_one_more_run_afterwards(erp):
         request(erp)
         holder.rollback()
     assert worker.wait(timeout=30) == 0
-    assert runs(erp) == 1 + 2
+    assert runs(erp) == 1 + 1
+    assert list(run(erp)[1]["tables"]) == ["raw_erp.customers"]
     assert run(erp)[1]["tables"] == {}
 
 
@@ -115,20 +116,21 @@ def test_a_request_followed_by_a_failure_leaves_the_table_in_its_pause(erp):
 
 
 def last_publish(rv):
-    """When the read of the last publish began and the usual run time, and that run's start and length."""
-    return rv.target("""select t.read_at, t.usual_run, r.started_at, r.finished_at - r.started_at
+    """When the read of the last publish began and the usual run time, and that run's start and length from claim to
+    publish (loaded_at, the moment of publishing; the run's finished_at follows it within the same transaction)."""
+    return rv.target("""select t.read_at, t.usual_run, r.started_at, t.loaded_at - r.started_at
                           from _rowvioli.tables t join _rowvioli.runs r on r."table" = t.id
                          where r.status = 'ok' order by r.run desc limit 1""")[0]
 
 
 def test_a_publish_keeps_when_its_read_began_and_the_usual_run_time_with_each_older_run_counting_half(slow):
     read_at, usual, started, took = last_publish(slow)  # the fixture's first run
-    assert read_at == started and abs(usual - took) < timedelta(milliseconds=100)
+    assert read_at == started and usual == took
     slow.source("update delay set seconds = 0.4")  # five rows: two seconds
     ok(slow)
     read_at, usual, started, second = last_publish(slow)
     assert read_at == started and second > timedelta(seconds=2)
-    assert abs(usual - (took + second) / 2) < timedelta(milliseconds=100)
+    assert abs(usual - (took + second) / 2) <= timedelta(microseconds=1)  # halves round to the microsecond
     slow.source("drop view slow")  # a failed run changes neither
     request(slow)
     assert run(slow)[0] == 1
