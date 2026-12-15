@@ -1,6 +1,6 @@
 # 03: Glossary, decision 60, the pages, the changelog, version 0.8.0
 
-Status: ready-for-agent
+Status: resolved
 Model: Sonnet
 Blocked by: 01
 

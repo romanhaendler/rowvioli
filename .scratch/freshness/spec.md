@@ -1,6 +1,6 @@
 # Freshness: `max_age` is kept, and a table that cannot keep it says so
 
-Status: ready-for-agent
+Status: resolved
 
 Written 2026-12-15 from the owner's question of that day ("we start the job after 5 minutes although it takes 3, so
 we are 8 minutes old") and his three choices: the age counts from the start of the read, a run begins early by the

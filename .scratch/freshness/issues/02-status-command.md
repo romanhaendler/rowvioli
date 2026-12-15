@@ -1,6 +1,6 @@
 # 02: `rowvioli status` shows `late` and the warning, `--check` breaks on a late table
 
-Status: ready-for-agent
+Status: resolved
 Model: Sonnet
 Blocked by: 01
 

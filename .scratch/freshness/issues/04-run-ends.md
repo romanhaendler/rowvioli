@@ -1,6 +1,6 @@
 # 04: `rowvioli run` tries each table once and ends
 
-Status: ready-for-agent
+Status: resolved
 Model: Opus
 Blocked by: 01
 

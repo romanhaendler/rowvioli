@@ -1,6 +1,6 @@
 # 01: The two facts, the due rule, `late` and `warning`, the freshness view, schema version 6
 
-Status: ready-for-agent
+Status: resolved
 Model: Opus
 
 Spec: `../spec.md`. Stories 1 to 19, 21 to 23, 25, 26, 29 to 32a.
