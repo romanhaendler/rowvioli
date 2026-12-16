@@ -61,8 +61,7 @@ view's column.
   drop it. As for every change of family (decision 54).
 - A multi-dimensional array that arrived flattened is written again once, in its shape.
 - An array with a lower bound other than 1, and an array of timestamps with `infinity`, load.
-- An array's `NaN` and `Infinity` arrive as they are. A single `numeric` with them still fails the run, since it
-  travels as an Arrow decimal.
+- `NaN` and `Infinity` of a numeric arrive, in an array and single.
 
 ## Measured
 
@@ -106,10 +105,8 @@ its dimensions. Scripts: not kept in the repository.
 
 ## Not in this
 
-- A single value of a type the driver reads as raw bytes (`inet`, a range, `xml`) stays text; so does an array
-  of such a type and of a domain, whose type the target may not have. The same way would carry them: a later
-  decision.
-- A single `numeric` with `NaN` or `Infinity`, and a single timestamp with `infinity`, still fail the run.
+- What the sections added below take in (a single numeric, a timestamp's infinity, the types the driver cannot
+  name) was first left out here.
 - Arrays from the `file` and `odbc` connectors are as before.
 
 ## Who implements
@@ -128,9 +125,39 @@ rows of 16 columns, two of them `numeric(12,2)` and one `integer[]`, read, write
 together: lists and decimals 5.8 s, the array as text 5.2 s, the numerics as text too 5.0 s.
 A `money` is read as `numeric` and goes with it.
 
-A single timestamp with `infinity` stays a failure: every timestamp column would pay the cast (1.9 times).
+## Added on 2026-12-16: a single timestamp's infinity arrives
 
-## Measured for a later step: every type the driver cannot name
+Decided by the owner. Not through text: a million rows with two timestamp columns of five took 1.3 s as today and
+3.5 s as text with the cast. Through a placeholder instead:
+
+- The driver reads `infinity` of a `timestamp` and `timestamptz` as -9222425352054775809 (Postgres's largest number
+  moved to Arrow's epoch, wrapped) and cannot write it; `-infinity` and a date's `infinity` it reads and writes
+  right. It writes Arrow's largest timestamp, 2**63 - 1, as `294247-01-10 04:00:54.775807` (measured).
+- The connector puts 2**63 - 1 in place of the wrapped value and marks the field (`rowvioli:infinity`); in a run
+  that saw one, staging sets the columns marked back with one UPDATE of `_stage`
+  (`SET c = 'infinity' WHERE c = '294247-01-10 04:00:54.775807'`), after the ingest and before anything reads
+  `_stage`. A run that saw none sends nothing: the run counts while the batches pass.
+- Exact or a failure: a source that holds `294247-01-10 04:00:54.775807` itself, or any later moment (the driver
+  reads those wrapped too, and fails writing them today), fails the run with a reason that names the column, as
+  infinity does today.
+- A timestamp inside an array goes through text and needs none of this.
+
+## Added on 2026-12-16: the types the driver cannot name, where it is safe
+
+Decided by the owner ("there is time to do all of it"). A single value and an array of: `inet`, `cidr`, `macaddr`,
+`macaddr8`, `bit`, `varbit` (with their length), `timetz`, `tsvector`, `tsquery`, `pg_lsn`, `xid8`, and the
+ranges and multiranges Postgres brings (`int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange`
+and their multiranges) arrive with their type, through text and `rowvioli:type`. A fixed list in the connector, by
+the type's name in `pg_catalog`: nothing a person created. Every other type the driver cannot name stays text, and
+docs/connectors.md says why for each group below.
+
+A working set-up notices: a mirror's `text` column of one of these is of another family and goes and comes back, or
+stops the run without a change log, as for `numeric[]`. The changelog names the list.
+
+Tests: the list as one table, single and as an array, types and values equal to the source, a second run changes
+nothing, a table without a key too; an `xml`, a `box`, a `citext`, an enum and a domain stay text.
+
+## What was measured for it
 
 46 single types through text and back: each value exact. What stands against doing it for all of them:
 
@@ -144,5 +171,4 @@ A single timestamp with `infinity` stays a failure: every timestamp column would
 
 Safe are the built-in types with a default btree operator class whose equality is identity: `inet`, `cidr`,
 `macaddr`, `macaddr8`, `bit`, `varbit`, `timetz`, `tsvector`, `tsquery`, `pg_lsn`, `xid8`, the ranges and
-multiranges of built-in types. Every mirror that holds one of them as text today would change the column's family.
-Not decided.
+multiranges of built-in types.
