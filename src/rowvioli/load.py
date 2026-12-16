@@ -11,6 +11,7 @@ import importlib.metadata
 import itertools
 import json
 import os
+import queue
 import re
 import signal
 import sys
@@ -631,7 +632,7 @@ def stage(conn, t):
             sql(conn, "DROP TABLE _driver")
         raised = []
         try:
-            rows_read = c.adbc_ingest("_stage", without_nul(batches, raised), mode="append", temporary=True)
+            rows_read = aside(c, without_nul(batches, raised))
         except Exception as e:  # the driver gives what the connector raised in its stream as its own error, wrapped
             if raised:
                 raise raised[0] from None
@@ -690,6 +691,56 @@ def whole(batches, t):
                                                         "cut it to microseconds in a view of the source")) from None
     return pa.RecordBatchReader.from_batches(schema, (pa.record_batch(
         [cast(c, f) for c, f in zip(b.columns, schema)], schema=schema) for b in batches))
+
+
+def aside(c, batches):
+    """The driver's ingest of `batches` into _stage in a thread of its own, so that reading the source and writing the
+    target overlap; returns its rows or raises what it raised. The source stays read here, in the main thread: a
+    connector may use a library bound to its thread (sqlite3), and SIGINT cancels the source's statement only here.
+    What ends the reading here, the connector's exception or SIGINT, is raised in the ingest's stream, as when the
+    driver read it itself, so that the driver ends the COPY before the connection is used again."""
+    handed, ended, out = queue.Queue(2), threading.Event(), []
+
+    def pulled():
+        while (b := handed.get()) is not None:
+            if isinstance(b, BaseException):
+                raise b
+            yield b
+
+    def ingest():
+        try:
+            out.append(c.adbc_ingest("_stage", pa.RecordBatchReader.from_batches(batches.schema, pulled()),
+                                     mode="append", temporary=True))
+        except BaseException as e:
+            out.append(e)
+        finally:
+            ended.set()
+
+    def hand(item):  # False once the ingest has ended, which then takes nothing more from the queue
+        while not ended.is_set():
+            with contextlib.suppress(queue.Full):
+                return handed.put(item, timeout=0.1) or True
+        return False
+    thread = threading.Thread(target=ingest, daemon=True)
+    thread.start()
+    end = None
+    try:
+        for b in batches:
+            if not hand(b):  # the target refused a row, or its connection is lost
+                break
+    except BaseException as e:
+        end = e
+    while thread.is_alive():  # the end goes through: the ingest takes from the queue until it, or has ended
+        try:
+            hand(end)
+            thread.join()
+        except BaseException as e:  # SIGINT while it waits: the ingest ends with it
+            end = e
+    if isinstance(out[0], BaseException):
+        raise out[0]
+    if end is not None:
+        raise end
+    return out[0]
 
 
 def without_nul(batches, raised):
