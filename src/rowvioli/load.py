@@ -115,8 +115,9 @@ def load(conn, t):
                  f"{' and '.join(plan['gone'])}; raise max_seconds once, until a run has written them"
                  if plan["gone"] else None)
     with long(t["long"]):
-        # without a key: compared by the copies of its rows, unless a widened column rewrites the mirror and moves them
-        counts = diff(conn, t, staged, mirror, plan) if t["key"] or mirror and not plan["key"] and not plan["widen"] \
+        # a first load has nothing to compare with. Without a key: compared by the copies of its rows, unless a widened
+        # column rewrites the mirror and moves them
+        counts = diff(conn, t, staged, mirror, plan) if mirror and (t["key"] or not plan["key"] and not plan["widen"]) \
             else None
     if mirror:  # without a key or under another key the mirror may be replaced as a whole: only its shrinkage counts
         before = check_delete_share(conn, t, rows_read, None if plan["key"] or not t["key"] else counts)
@@ -768,10 +769,9 @@ def diff(conn, t, staged, mirror, plan):
         return {"inserted": int(inserted), "updated": 0, "deleted": int(deleted)}
     first = quote(read.get(t["key"][0], t["key"][0]))
     on = " AND ".join(f"s.{quote(k)} = m.{quote(read.get(k, k))}" for k in t["key"])
-    if not mirror or plan["key"].get("by") == "definition":  # under another key: every old row goes, every new comes
-        old = f"SELECT 'D'::text, {m} FROM ONLY {t['mirror']} m UNION ALL " if mirror else ""
+    if plan["key"].get("by") == "definition":  # under another key: every old row goes, every new comes
         sql(conn, f"CREATE TEMP TABLE _diff (_op, {', '.join(quote(c) for c, _ in columns)}) AS "
-                  f"{old}SELECT 'I'::text, {s} FROM _stage s")
+                  f"SELECT 'D'::text, {m} FROM ONLY {t['mirror']} m UNION ALL SELECT 'I'::text, {s} FROM _stage s")
     else:
         sql(conn, f"""CREATE TEMP TABLE _diff (_op, {', '.join(quote(c) for c, _ in columns)}) AS
             SELECT 'D'::text AS _op, {m} FROM ONLY {t['mirror']} m WHERE NOT EXISTS (SELECT FROM _stage s WHERE {on})
@@ -811,11 +811,10 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     if t["long"]:  # the rows of the mirror and the change log, under the lock that load() named
         say(long=t["long"])
     if new:  # created inside publishing, so a mirror never exists empty
-        key = f", PRIMARY KEY ({', '.join(quote(k) for k in t['key'])})" if t["key"] else ""
-        sql(conn, f"CREATE TABLE {t['mirror']} (LIKE _stage{key})")
+        sql(conn, f"CREATE TABLE {t['mirror']} (LIKE _stage)")
     else:
         add_columns(conn, t["mirror"], staged, [(moved.get(n, n), type) for n, type in mirror if n not in plan["gone"]])
-    if t["key"] and plan["key"].get("by") != "definition":
+    if t["key"] and not new and plan["key"].get("by") != "definition":
         on = " AND ".join(f"d.{quote(k)} = m.{quote(k)}" for k in t["key"])
         kept = ""
         if plan["gone"]:  # a row that differs only in a column that went keeps its place in the mirror (story 5)
@@ -855,10 +854,11 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         if counts["inserted"]:
             sql(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series(1, {n}) AS _g({i}) WHERE {n} > 0")
     else:  # a first run, a widened column, more than half gone without a key, or under another key (decision 54): replaced as a whole
-        deleted = rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
+        deleted = 0 if new else rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
         counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _stage"),
                   "updated": 0, "deleted": deleted}
-    if t["key"] and plan["key"]:  # once the old rows are gone, which may hold the new key twice
+    # once the old rows are gone, which may hold the new key twice; a new mirror's after its rows, which is faster
+    if t["key"] and (new or plan["key"]):
         sql(conn, f"ALTER TABLE {t['mirror']} ADD PRIMARY KEY ({', '.join(quote(k) for k in t['key'])})")
     if t["key"] and t["log"]:  # the change log's columns under the names the plan gave them
         write_log(conn, t, staged, [(moved.get(n, n), type) for n, type in log_columns], logged,

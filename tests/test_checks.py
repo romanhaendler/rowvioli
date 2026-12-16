@@ -52,6 +52,14 @@ def test_a_check_fails_the_run_and_leaves_the_mirror_unchanged(erp, change, expe
     assert rows(erp.target, MIRROR) == before
 
 
+def test_a_key_that_occurs_twice_fails_a_first_load_before_its_mirror_exists(erp):
+    erp.source("alter table customers drop constraint customers_pkey")  # the mirror's primary key comes after its rows
+    erp.source("insert into customers values (1, 'Anna2', null)")
+    assert failed(erp) == ('a key combination of ("customer_no") occurs twice in the source: make it unique there, or '
+                           "give the table a key that identifies a row")
+    assert erp.target("select to_regclass('raw_erp.customers')") == [(None,)]
+
+
 def test_another_key_that_does_not_identify_a_row_fails_the_run_and_leaves_the_mirror_unchanged(erp):  # story 22
     ok(erp)
     before = rows(erp.target, MIRROR)
