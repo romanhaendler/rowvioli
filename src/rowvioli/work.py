@@ -3,19 +3,17 @@ import json
 import math
 import os
 import queue
-import re
 import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
-import unicodedata
 from datetime import datetime
 
 import adbc_driver_postgresql.dbapi as adbc
 
-from . import definition, load, target
+from . import definition, reason, target
 from .target import CLAIMABLE, sql
 
 SCOPE = "($1::text = '' OR source = $1::text) AND ($2::text = '' OR source_table = $2::text)"
@@ -109,17 +107,10 @@ def out(text):
         pass
 
 
-def plain(text):
-    """The text with every control character (C0, DEL, C1) and format character (Cf: U+202E, zero width) as `?`: a
-    table name or a reason quoting source data cannot clear the screen, set the title, forge a line or read reversed."""
-    # 2028, 2029: splitlines() splits there
-    return "".join("?" if c in "\u2028\u2029" or unicodedata.category(c) in ("Cc", "Cf") else c for c in text)
-
-
 def say(text, mark=""):
     """One line on stderr: local date and time to the second, a mark or a space, the text. Nothing but scrubbed
     text. The same line everywhere; colour() adds colour."""
-    when, body = time.strftime("%Y-%m-%d %H:%M:%S"), f"{mark or ' '} {plain(text)}"
+    when, body = time.strftime("%Y-%m-%d %H:%M:%S"), f"{mark or ' '} {reason.plain(text)}"
     if colour():
         when, body = f"\033[2m{when}\033[0m", f"\033[{COLOURS[mark]}m{body}\033[0m" if mark in COLOURS else body
     out(f"{when} {body}\n")
@@ -207,7 +198,7 @@ def loop(slots, source="", table="", once=False):
                     down = time.monotonic()
                     say("the target is unreachable, connecting again every two seconds: " + (
                         f"it gave {e.args[0]}" if isinstance(e, Silent)
-                        else load.reason_line(load.target_secrets(), e, "asking the target")), "⚠")
+                        else reason.reason_line(reason.target_secrets(), e, "asking the target")), "⚠")
                 conn, claimable = None, 0
         if (once and not runs and (crashed or not busy)) or (stopping and not runs):
             if conn:

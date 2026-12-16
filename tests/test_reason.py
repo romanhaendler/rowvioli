@@ -1,7 +1,7 @@
 """The reason line from real driver messages, without a database."""
 import pytest
 
-from rowvioli.load import reason_line
+from rowvioli.reason import reason_line
 from test_checks import MISSING
 
 TRACEBACK = ('. Detail: Python exception: Traceback (most recent call last):\n'
@@ -153,6 +153,6 @@ def test_an_odbc_drivers_message_is_shown_by_its_sqlstate_or_with_it_a_native_er
     "IO: Failed to prepare query: server closed the connection unexpectedly",
     "IO: Failed to prepare query: no connection to the server\n\nQuery was: select 2"])
 def test_a_connection_the_target_ended_is_known_without_a_sqlstate(message):
-    from rowvioli.load import lost
+    from rowvioli.reason import lost
     assert lost(RuntimeError(message))
     assert not lost(RuntimeError("IO: Failed to prepare query: ERROR:  relation \"x\" does not exist"))

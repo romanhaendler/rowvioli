@@ -3,7 +3,7 @@ and TimeZone, the planner's costs, a role whose name needs quotes, transaction_t
 import time
 
 from test_run import apply, definition, erp, ok, run  # noqa: F401  (erp is a fixture)
-from rowvioli.load import reason_line
+from rowvioli.reason import reason_line
 
 UPDATE = "UNAUTHORIZED: [libpq] Failed to execute query 'UPDATE t SET x = $1': "
 

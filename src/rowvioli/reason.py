@@ -1,0 +1,253 @@
+"""The reason of a failure as it is stored, shown and logged: without a secret of a connection, without a value of a row."""
+import os
+import re
+import unicodedata
+from urllib.parse import unquote
+
+from .definition import CONTROL
+
+
+# the password of an ODBC connection string: `PWD=secret` or `PWD={se;cret}` with `}}` for a `}`
+ODBC_PASSWORD = re.compile(r"(?:^|;)\s*(?:PWD|Password)\s*=\s*(\{(?:[^}]|\}\})*\}|[^;]*)", re.I)
+
+
+def url_password(url):
+    """The password of a URL; urlsplit refuses a `[` in the host part (Invalid IPv6 URL), so the user info is cut by hand."""
+    userinfo = re.split(r"[/?#]", url.partition("://")[2])[0].rpartition("@")[0]
+    return userinfo.partition(":")[2] or None
+
+
+# the values of a connection that stay readable in a reason: a file source's directory, region and endpoint are no
+# secret, and a reason without them is not readable (decision 47)
+READABLE = {"file": ("path", "region", "endpoint")}
+
+
+def connection_values(value, readable=()):
+    """Every text of a connection, and the password of a URL or an ODBC string in it as written and decoded, since a
+    driver may quote either (docs/connections.md "What happens to the decrypted connection")."""
+    if isinstance(value, dict):
+        return [s for k, v in value.items() for s in connection_values(v) if k not in readable or s != v]
+    if isinstance(value, list):
+        return [s for v in value for s in connection_values(v)]
+    if not isinstance(value, str):
+        return []
+    password = url_password(value) if "://" in value else None
+    odbc = [m[1].strip() for m in ODBC_PASSWORD.finditer(value)]
+    return ([value] + ([password, unquote(password)] if password else [])
+            + odbc + [p[1:-1].replace("}}", "}") for p in odbc if p.startswith("{")])
+
+
+def target_secrets():
+    """The password of the target's URL, written and decoded: its user and host stay readable in an error."""
+    password = url_password(os.environ.get("ROWVIOLI_TARGET_URL") or "")
+    return [password, unquote(password)] if password else []
+
+
+# what ADBC and nanoarrow put before the server's message: the call that failed with its errno and Arrow's status,
+# the statement (its SQL may hold quotes and lines); a source's error while its rows are read
+WRAPPER = re.compile(r"^(?:[A-Z_]+: )?(?:\[libpq\] )?(?:Execution error \[PGRES_[A-Z_]+\]: )?"
+                     r"(?:nanoarrow call failed: )?(?:[A-Za-z]+\(.*?\) = \(\d+\) [^.]*\. [A-Za-z ]+: )?"
+                     r"(?:Failed to (?:prepare query|execute query(?: '.*?')?|execute prepared statement|execute COPY statement): )?"
+                     r"(?:PGRES_[A-Z_]+ )?(?:ERROR:\s+)?", re.S)
+
+
+# a value quoted in a message without a SQLSTATE, a connector's of one's own say: last, after a colon (`invalid input
+# syntax for type integer: "abc"`), or before `is out of range` (`value "…"`, bare for a float), as Postgres quotes them
+VALUE = re.compile(r'(?<=: )"[^\n]*"$|(?:^|(?<=\s))"[^\n]*"(?= is out of range)')
+# the SQLSTATE in arrow-odbc's text of a driver's diagnostic record, the ODBC standard's for every driver
+# (`ODBC emitted an error calling 'SQLExecDirect': State: 22P02, Native error: 1, Message: ...`); a driver that sets
+# none leaves five NULs there. Before it the ODBC call that failed: a failure to connect (SQLDriverConnect) comes before
+# any row and is shown, whatever its SQLSTATE (the driver manager's `Can't open lib` is a 01000)
+ODBC_STATE = re.compile(r"(?:\bcalling '(\w+)':\s*)?\bState: ([^,]{5}), Native error: (-?\d+), Message: ")
+OWN = os.path.dirname(os.path.abspath(__file__)) + os.sep  # the program's code, its shipped connectors among it
+
+
+def unseen(c):
+    """A control character, or a format character (Cf: U+202E, zero width): a reason is read in psql or a dashboard
+    too, where either would garble or hide its text, so it shows as ? there as on a terminal (story 22)."""
+    return bool(CONTROL.match(c)) or unicodedata.category(c) == "Cf"
+
+
+def plain(text):
+    """The text with every control character (C0, DEL, C1) and format character (Cf: U+202E, zero width) as `?`: a
+    table name or a reason quoting source data cannot clear the screen, set the title, forge a line or read reversed."""
+    return "".join("?" if unseen(c) else c for c in text)
+
+
+def reason_line(values, e, step, source=None, name=None, keyless=False):
+    """The reason as it is stored, shown and logged: the first line of the driver's message without its wrapper,
+    joined with the next when it ends in a colon, without a value of a row (VALUE), scrubbed last, so that a password
+    that occurs in the wrapper (`x`, `query`) does not keep the wrapper from being cut. A message that holds a
+    traceback gives the text before it, or the exception's own line (the traceback's last) when nothing is before it;
+    ADBC cuts long messages, so the end may be missing. A line saying so, with the exception's type, when there is no
+    message. A database's message that may hold a row's value is withheld (withheld); `source` is the source table,
+    `name` the source's; `keyless`: the table has no key."""
+    if reason := withheld(e, step, source, name):
+        return scrub(values, plain(reason))
+    # first only a value with a line break or another control character, which the cut and the ? would break up
+    text = scrub([v for v in values if v and any(map(unseen, v))], str(e)).strip()
+    raised = e.__traceback__
+    while raised and raised.tb_next:
+        raised = raised.tb_next
+    # the program's own reason is one line: a name in it may hold a control character. A plain Exception raised
+    # elsewhere, by a connector of one's own, is cut as a driver's message is, since its next lines may quote a row
+    if type(e) is Exception and raised and os.path.abspath(raised.tb_frame.f_code.co_filename).startswith(OWN):
+        # a name its way out quotes with one is written with Unicode escapes, so that the statement works when pasted
+        text = re.sub(r'"(?:[^"]|"")*"', lambda m: "U&" + "".join(
+            (f"\\{ord(c):04X}" if ord(c) < 0x10000 else f"\\+{ord(c):06X}") if unseen(c) else c
+            for c in m[0].replace("\\", "\\\\")) if any(map(unseen, m[0])) else m[0], text)
+        text = plain(text)
+    before, _, traceback = text.partition("Traceback (most recent call last)")
+    before = re.sub(r"\s*Detail: Python exception:\s*$", "", before)
+    first, *rest = (WRAPPER.sub("", before).strip() or traceback.strip().split("\n")[-1]).split("\n")
+    line = f"{first} {rest[0].strip()}" if first.endswith(":") and rest else first
+    line = VALUE.sub('"***"', line).strip()
+    where = "source" if step == "reading the source" else "target"
+    line = re.sub(r"canceling statement due to statement timeout$", rf"\g<0>: the statement_timeout of the role in the "
+                  rf"{where} ended it; to let a run take longer, ALTER ROLE <its role> IN DATABASE <its database> SET "
+                  "statement_timeout = 0", line)
+    # a failed connection to a source, through ADBC or ODBC: a variable changed since apply is not in it (ticket 17)
+    if step == "reading the source" and (re.search(r"\bFailed to connect\b|\bcalling 'SQLDriverConnect'", str(e))
+                                         or str(getattr(e, "sqlstate", None) or "").startswith("28")):
+        line += ("; the connection is the one the last apply stored: after changing a variable it reads, run apply "
+                 "again")
+    if step == "publishing":  # a row of the mirror is updated in place, deleted only where the source deleted it
+        line = re.sub(r'^update or delete on table "[^"]*" violates foreign key constraint "[^"]*" on table ("[^"]*")$',
+                      r"\g<0>: the source deleted a row that table \1 refers to, or changed a column of it, which "
+                      "deletes and inserts a row of a table without a key; delete the rows there that refer to it, or "
+                      "name a key for the table, which updates the row in place" if keyless else
+                      r"\g<0>: the source deleted a row that table \1 refers to, or changed the value it refers to; "
+                      "delete the rows there that refer to it, or give the constraint ON DELETE CASCADE or ON DELETE "
+                      "SET NULL (ON UPDATE CASCADE for a changed value)", line)
+        # and the update checks a unique index per row, where values swapped between rows passed a delete and insert
+        line = re.sub(r'^duplicate key value violates unique constraint "[^"]*"$', r"\g<0>: Postgres checks a unique "
+                      "index on the mirror row by row, so it refuses a value that moves from one row to another within "
+                      "a run, as well as one the source holds twice; drop it, or put in its place a constraint that "
+                      "Postgres checks at the end of the statement: ALTER TABLE <the mirror> ADD UNIQUE (<its "
+                      "columns>) DEFERRABLE", line)
+        line = re.sub(r'^conflicting key value violates exclusion constraint "[^"]*"$', r"\g<0>: Postgres checks an "
+                      "exclusion constraint on the mirror row by row, so it refuses a value that moves from one row to "
+                      "another within a run, as well as one the source holds twice; drop it, or put it in again so that "
+                      "Postgres checks it at the end of the statement: ALTER TABLE <the mirror> ADD EXCLUDE (<its "
+                      "elements>) DEFERRABLE", line)
+    if step != "reading the source":  # a source may have a table of that name
+        line = re.sub(r"must be owner of table \S+$", r"\g<0>: the worker's role must own it, or be a member of the "
+                      r"role that owns it, to change its columns with the mirror's (ALTER TABLE <it> OWNER TO <the "
+                      r"worker's role>)", line)
+        # a target schema: without USAGE even the look for the mirror is refused (_rowvioli's rights are init's)
+        line = re.sub(r"permission denied for schema (?!_rowvioli$)(\S+)$", r"\g<0>: the worker's role needs USAGE "
+                      r"and CREATE on it (GRANT USAGE, CREATE ON SCHEMA \1 TO <the worker's role>)", line)
+        line = re.sub(r"permission denied for table (columns(?:__log)?)$", r"\g<0>: the worker's role lacks a right on "
+                      r"_rowvioli.\1, which rowvioli init printed with the upgrade to version 4 "
+                      '(docs/operation.md "The target")', line)
+    return scrub(values, line) or f"the driver gave no message while {step} ({type(e).__name__})"
+
+
+# a frame of a function in the context Postgres gives an error, in every language that names its frames:
+# `PL/pgSQL function guard() line 3 at RAISE`, `SQL function "f" statement 1`, `PL/Python function "guard"`
+FRAME = re.compile(r'(?:PL/\w+|SQL) (?:function|procedure) ("(?:[^"]|"")*"|(?:"[^"]*"|[^\s(])+\(.*?\))')
+# Postgres's own messages of a violated constraint, which show names and no value (of class 23, not under a function)
+CONSTRAINT = re.compile(r'duplicate key value violates unique constraint "[^"]*"'
+                        r'|(?:insert or update|update or delete) on table "[^"]*" violates foreign key constraint '
+                        r'"[^"]*"(?: on table "[^"]*")?'
+                        r'|null value in column "[^"]*" of relation "[^"]*" violates not-null constraint'
+                        r'|new row for relation "[^"]*" violates check constraint "[^"]*"'
+                        r'|conflicting key value violates exclusion constraint "[^"]*"'
+                        # and those of a change of a table that re-checks its rows (a widening, a new primary key)
+                        r'|check constraint "[^"]*" of relation "[^"]*" is violated by some row'
+                        r'|column "[^"]*" of relation "[^"]*" contains null values'
+                        r'|could not create (?:unique index|exclusion constraint) "[^"]*"')
+
+
+# the SQLSTATEs whose messages name objects, users or limits and never a value of a row, and which an operator needs.
+# Codes, not classes: in a class, some code's message quotes what a cast or a function was given (`relation "Anna" does
+# not exist` 42P01, `syntax error in tsquery: "…"` 42601, `could not open file "…"` 58P01, `cross-database references
+# are not implemented: …` 0A000). A code comes in only with the reason why its message holds no value. A constraint's
+# message (class 23) is known by its words (CONSTRAINT); an ODBC driver's failure to connect is the connector's own
+SHOWN = {"08000", "08001", "08003", "08004", "08006", "08P01", "08S01",  # a connection lost or refused: a host
+         "28000", "28P01",  # a refused login: the user
+         "25006",  # a read-only transaction, as on a standby: the statement's kind
+         "2BP01",  # objects that depend on one to be dropped: the objects
+         "40001", "40P01",  # a serialization failure, a deadlock: fixed words
+         "42501",  # a missing right: an object that exists
+         "53000", "53100", "53200", "53300", "53400",  # resources, a full disk: a file, a size, a role
+         "55006", "55P03",  # an object in use: the object
+         "57014", "57P01", "57P02", "57P03", "57P04", "57P05"}  # a cancel, a timeout, a shutdown: fixed words
+
+# SQL Server's missing right on an object (229) or a column (230) and Informix's missing SELECT right (-272, names the
+# table) come with the catch-all 42000, which also carries `Incorrect syntax near '<value>'`, so it is told by the native
+# error: names alone. Code in the source can raise these numbers only as it can raise a SQLSTATE of SHOWN (an Informix
+# SPL routine may `RAISE EXCEPTION -272` with its own text; SQL Server's own code raises 50000 and up)
+SHOWN_NATIVE = {("42000", "229"), ("42000", "230"), ("42000", "-272")}
+
+
+# an object a statement names that does not exist: a table, a column, a type or a function; ODBC's for a table and a
+# column. Its message may name a row's value (`relation "Anna" does not exist` of ::regclass), so the program says it
+MISSING = {"42P01", "42703", "42704", "42883", "42S02", "42S22"}
+
+
+def withheld(e, step, source, name=None):
+    """Decision 54, item 8, the one rule for a database's message, of the source or the target, through ADBC or ODBC:
+    it reaches a reason only where the SQLSTATE the driver gives says that it holds names alone (SHOWN, or through
+    ODBC with the native error that tells it, SHOWN_NATIVE),
+    or as Postgres's own message of a violated constraint, and never from under a consumer's function. Every other is
+    withheld: a value's (class 22), a consumer's RAISE or ASSERT (P0001, P0004) or a function in C (it names no frame),
+    a code the program does not know, a driver's HY000 or none. Returns the reason, which names what the program
+    knows: the function its frame names in the context the driver gives, in whatever language (`PL/pgSQL function
+    guard() line 3 at RAISE`, `SQL function "f" statement 1`, `PL/Python function "guard"`), the SQLSTATE, the source
+    table or the target. None for a message to show, and for one without a SQLSTATE: the program's own, a connector's,
+    libpq's before a server answered, which reason_line shows without a quoted value."""
+    details = {k.decode(): v.decode(errors="replace") for k, v in getattr(e, "details", None) or []}
+    text = str(e)
+    odbc = ODBC_STATE.search(text)
+    if not details and odbc and odbc[1] == "SQLDriverConnect":
+        return None
+    state = details.get("PG_DIAG_SQLSTATE") or (odbc and odbc[2])
+    function = FRAME.search(details.get("PG_DIAG_CONTEXT") or text.partition("\nCONTEXT:  ")[2])
+    message = details.get("PG_DIAG_MESSAGE_PRIMARY") or WRAPPER.sub("", text).split("\n")[0]
+    # a server whose lc_messages is not English writes its severity in its language (`FEHLER:  ` for `ERROR:  `), and
+    # its frames too (`PL/pgSQL-Funktion`), which FRAME cannot read: its message is withheld whatever its SQLSTATE
+    foreign = bool(details) and f"{details.get('PG_DIAG_SEVERITY_NONLOCALIZED', 'ERROR')}:  {message}" not in text
+    # a constraint's words count only as Postgres's own: of class 23 and not under a consumer's code, which may copy them
+    if not foreign and (not function and str(state).startswith("23") and CONSTRAINT.fullmatch(message)
+                        or not (function or state and state not in SHOWN
+                                and not (not details and odbc and (state, odbc[3]) in SHOWN_NATIVE))):
+        return None
+    who = f"function {function[1]}" if function else "a function" if state in ("P0001", "P0004") else "a statement"
+    where = "source" if step == "reading the source" else "target"
+    if state == "25P04":  # Postgres 17's transaction_timeout, told by its code in any language
+        return (f"terminating connection due to transaction timeout (SQLSTATE 25P04): the transaction_timeout of the "
+                f"role in the {where} ended it; to let a run take longer, ALTER ROLE <its role> IN DATABASE <its "
+                "database> SET transaction_timeout = 0")
+    language = (f"; the {where}'s server writes its messages in a language other than English, which rowvioli cannot "
+                "read: ALTER ROLE " + ("<the worker's role>" if where == "target" else "<its role>") + " SET "
+                "lc_messages = 'C', by a superuser, brings the precise reasons back") if foreign else ""
+    if state == "57014":  # in English only the words tell the statement_timeout from a cancel
+        return (f"a statement in the {where} was canceled (SQLSTATE 57014): the statement_timeout of the role in the "
+                f"{where} ended it, or a cancel (pg_cancel_backend); to let a run take longer, ALTER ROLE <its role> IN "
+                f"DATABASE <its database> SET statement_timeout = 0{language}")
+    if state in MISSING and where == "source" and not function:  # the program's own words, which hold no value
+        return (f"an object the statement reading {source} names does not exist (SQLSTATE {state}): the table itself, "
+                f"a column, or one a view of it reads; rowvioli list {name} shows the tables, and a table renamed or "
+                "moved in the source keeps its mirror and history when the definition names it anew and keeps its "
+                "target_table")
+    return (f"{who} raised an error{f' (SQLSTATE {state})' if state and state.isalnum() else ''} in the {where}"
+            f"{f', reading {source}' if source and where == 'source' else ''}; its message may hold a row's values, "
+            f"so it is left out here: the {where}'s server log{' or a trace' if where == 'source' else ''} has it"
+            f"{language}")
+
+
+def scrub(values, text):
+    """`text` with each of `values` replaced by `***`: as written, stripped, and as repr writes it in quotes."""
+    values = [w for v in values if v for w in (v, v.strip(), repr(v)[1:-1], repr(v.strip())[1:-1])]
+    for value in sorted(filter(None, values), key=len, reverse=True):  # a whole URL before its parts
+        text = text.replace(value, "***")
+    return text
+
+
+def lost(e):
+    """Whether Postgres ended the connection (a restart, pg_terminate_backend), which a reason says in our words. The
+    driver gives no SQLSTATE where the server ended it between two statements, only libpq's words."""
+    return getattr(e, "sqlstate", None) in ("57P01", "57P02") or not getattr(e, "sqlstate", None) and bool(re.search(
+        r"terminating connection due to administrator command|server closed the connection unexpectedly"
+        r"|no connection to the server", str(e)))

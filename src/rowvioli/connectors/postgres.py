@@ -1,5 +1,4 @@
 """The postgres connector: expects `url` and knows no option; reads the whole table through ADBC as a stream of batches."""
-import adbc_driver_postgresql.dbapi as adbc
 import pyarrow as pa
 import pyarrow.compute as pc
 

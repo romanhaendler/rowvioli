@@ -11,7 +11,7 @@ from pathlib import Path
 
 import adbc_driver_postgresql.dbapi as adbc
 
-from . import apply, contract, definition, load, seal, target, work
+from . import apply, contract, definition, reason, seal, target, work
 
 
 def main():
@@ -56,8 +56,8 @@ def main():
     except adbc.Error as e:  # the target refused or is unreachable: its message in one line, not a traceback
         if a.command == "init" and e.sqlstate == "57014":  # Ctrl+C: the driver cancelled, the step is rolled back
             stop("init was interrupted; nothing was changed")
-        stop("connection to the target lost" if load.lost(e) else
-             load.reason_line(load.target_secrets(), e, "asking the target"))
+        stop("connection to the target lost" if reason.lost(e) else
+             reason.reason_line(reason.target_secrets(), e, "asking the target"))
     except SystemExit as e:
         if not isinstance(e.code, str):
             raise
@@ -154,16 +154,16 @@ def print_status(source, table, grace=None):
         if e.sqlstate != "42703":  # undefined_column: a target of version 3 to 5, which `status` is allowed on
             raise
         rows = target.sql(conn, STATUS.format(late="NULL::interval", warning="NULL::text"), params)
-    for id, src, name, target_name, max_age, age, late, wait, status, reason, written, last, warning in rows:
+    for id, src, name, target_name, max_age, age, late, wait, status, why, written, last, warning in rows:
         if status == "loading":  # progress in place of a reason, none yet: no reason
-            reason = "" if written is None else f"{written:,} of about {last:,} rows" if last else f"{written:,} rows"
-        reason = reason or warning  # a failure's reason, else the progress, else the view's warning
+            why = "" if written is None else f"{written:,} of about {last:,} rows" if last else f"{written:,} rows"
+        why = why or warning  # a failure's reason, else the progress, else the view's warning
         # every cell: a name applied by an older version may hold a control character too
-        lines.append([work.plain(c) for c in (src, name, target_name, definition.duration(max_age),
+        lines.append([reason.plain(c) for c in (src, name, target_name, definition.duration(max_age),
                       "" if age is None else definition.duration(age),
                       "" if late is None else definition.duration(late),
                       "now" if wait is None else "in " + definition.duration(wait),
-                      "" if kept.get(id) is None else f"{kept[id]} %", status, reason or "")])
+                      "" if kept.get(id) is None else f"{kept[id]} %", status, why or "")])
     widths = [max(len(line[i]) for line in lines) for i in range(9)]
     if grace and len(lines) == 1:
         # a probe with a mistyped name would say "all well" for ever
@@ -177,7 +177,7 @@ def print_status(source, table, grace=None):
 
 def shown(text):
     """A message for a terminal: control characters as `?`, line breaks kept. stop() applies it to every message."""
-    return "\n".join(map(work.plain, text.split("\n")))
+    return "\n".join(map(reason.plain, text.split("\n")))
 
 
 def print_tables(directory, name):
@@ -205,10 +205,10 @@ def print_tables(directory, name):
     try:
         tables = connector.tables(s["connection"])
     except Exception as e:  # a driver may quote the connection in its message
-        values = load.connection_values(s["connection"], load.READABLE.get(s["type"], ()))
+        values = reason.connection_values(s["connection"], reason.READABLE.get(s["type"], ()))
         if isinstance(e, KeyError) and e.args and isinstance(e.args[0], str) and e.args[0] not in s["connection"]:
-            raise SystemExit(load.scrub(values, f"the connection of source {name} has no {e.args[0]}"))
-        raise SystemExit(load.scrub(values, str(e) or type(e).__name__))
+            raise SystemExit(reason.scrub(values, f"the connection of source {name} has no {e.args[0]}"))
+        raise SystemExit(reason.scrub(values, str(e) or type(e).__name__))
     for table, key in tables.items():
         # a JSON string and a JSON list of strings are TOML as well
         print(f"{json.dumps(table)} = {{ key = {json.dumps(key)} }}" if key else f"{json.dumps(table)} = {{}}")

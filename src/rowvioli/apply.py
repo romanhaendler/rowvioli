@@ -6,7 +6,7 @@ from importlib.resources import files
 
 import adbc_driver_postgresql.dbapi as adbc
 
-from . import definition, seal, target, work
+from . import definition, reason, seal, target
 
 
 def apply(directory, key_file, init=False):
@@ -51,5 +51,5 @@ def apply(directory, key_file, init=False):
     except adbc.Error as e:  # Postgres names what it refused, for example a time zone it does not know
         raise SystemExit("the target refused the definition, nothing was changed: "
                          + str(e))
-    print(*map(work.plain, changed), sep="\n", end="\n" if changed else "")  # an old name may hold a control character
+    print(*map(reason.plain, changed), sep="\n", end="\n" if changed else "")  # an old name may hold a control character
     print(f"applied {len(sources)} sources with {len(tables)} tables")
