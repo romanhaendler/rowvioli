@@ -270,7 +270,7 @@ def test_a_consumers_event_trigger_that_needs_the_search_path_sees_the_run_chang
     ok(erp)  # a trigger on every change of a table's definition, whose function finds its table on the search path
     erp.target("create table public.changes (tag text);"
                "create function public.note() returns event_trigger language plpgsql as "
-               "$$ begin insert into changes values (tg_tag); end $$;"
+               "$$ begin insert into public.changes values (tg_tag); end $$;"
                "create event trigger note on ddl_command_end execute function public.note()")
     erp.source("alter table customers drop column city")
     again(erp)

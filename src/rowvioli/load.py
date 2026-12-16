@@ -25,7 +25,7 @@ import pyarrow.compute as pc
 
 from . import contract, seal, target
 from .definition import CONTROL, RESERVED
-from .target import CLAIMABLE, literal, quote, sql
+from .target import CLAIMABLE, UNBOUNDED, literal, quote, sql
 
 TABLE = """SELECT t.id, s.name AS source, s.type, s.connection, s.key_id, t.source_table, t.target_schema AS schema,
                   t.target_table AS "table", t.key, t.log, t.max_seconds, (s.options || t.options)::text AS options,
@@ -47,7 +47,7 @@ def claim(conn, worker, source, table, since=""):
     the hash of the definition. Returns the run's facts, as the definition says at this moment, or None."""
     sql(conn, "BEGIN")
     try:
-        sql(conn, "SELECT pg_advisory_xact_lock(0, 0)")
+        sql(conn, f"SELECT {UNBOUNDED}, pg_advisory_xact_lock(0, 0)")
         picked = sql(conn, f"SELECT id, source_id FROM ({CLAIMABLE}) c ORDER BY overdue DESC NULLS FIRST LIMIT 1",
                      [source, table, since])
         if not picked:
@@ -794,7 +794,7 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     if new:
         # in a transaction of its own under a lock on its name, because two first runs of a source race on
         # IF NOT EXISTS; the one-number lock never counts as a table lock
-        sql(conn, "SELECT pg_advisory_lock(hashtext($1))", [t["schema"]])
+        sql(conn, f"SELECT {UNBOUNDED}, pg_advisory_lock(hashtext($1))", [t["schema"]])
         if not sql(conn, "SELECT 1 FROM pg_namespace WHERE nspname = $1", [t["schema"]]):  # else no CREATE right needed
             sql(conn, f"CREATE SCHEMA IF NOT EXISTS {quote(t['schema'])}")
         sql(conn, "SELECT pg_advisory_unlock(hashtext($1))", [t["schema"]])
@@ -836,13 +836,19 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         mirrors, diffs = (", ".join(f"{a}.{quote(c)}" for c, _ in staged) for a in "md")
         deleted = 0
         if counts["deleted"]:  # a run that takes no copies away sends no empty DELETE: a statement trigger would fire
-            sql(conn, "SET LOCAL enable_hashjoin = off")  # else the planner reads the whole mirror for a few rows
-            sql(conn, "SET LOCAL enable_mergejoin = off")
+            # a Tid Scan per copy: else the planner reads the whole mirror for a few rows, or once per row under a
+            # database's enable_tidscan = off or a large random_page_cost
+            for setting in ("enable_hashjoin = off", "enable_mergejoin = off", "enable_tidscan = on",
+                            "enable_nestloop = on", "random_page_cost = 4"):
+                sql(conn, f"SET LOCAL {setting}")
             deleted = rowcount(conn, f"""DELETE FROM ONLY {t['mirror']} m USING
                 (SELECT {names}, unnest({ctids}[1:(-{n})::int]) AS {ctid} FROM _diff WHERE {n} < 0) d
                  WHERE m.ctid = d.{ctid} AND ROW({mirrors}) IS NOT DISTINCT FROM ROW({diffs})""")
-            sql(conn, "RESET enable_hashjoin")  # the insert, a consumer's trigger and the deferred checks plan as ever
-            sql(conn, "RESET enable_mergejoin")
+            # the insert, a consumer's trigger and the deferred checks plan as ever: with the session's pins (target),
+            # which RESET would leave for the database's, and with the database's random_page_cost, a tuning
+            sql(conn, "SET LOCAL enable_hashjoin = on")
+            sql(conn, "SET LOCAL enable_mergejoin = on")
+            sql(conn, "RESET random_page_cost")
         if deleted != counts["deleted"]:
             raise Exception(f"the mirror of {t['name']} was changed or rewritten while this run compared; nothing "
                             "was published, the next run compares again")
@@ -905,7 +911,7 @@ def lock(conn, t):
     # needs CREATE on the schema; a lock of a view takes its owner's rights on the change log (story 43, ticket 15)
     for owner, me, schema in sql(conn, """
             SELECT relowner::regrole::text, quote_ident(current_user), relnamespace::regnamespace::text FROM pg_class
-             WHERE oid = to_regclass($1) AND relowner <> current_user::text::regrole
+             WHERE oid = to_regclass($1) AND relowner <> quote_ident(current_user)::regrole
                AND NOT (pg_has_role(relowner, 'MEMBER') AND has_schema_privilege(relowner, relnamespace, 'CREATE')
                         AND has_table_privilege(relowner, $2, 'UPDATE, DELETE, TRUNCATE'))""", [t["history"], t["log_table"]]):
         raise Exception(f"the history view {t['history']} is owned by {owner}, which the run cannot keep as its owner "
@@ -964,7 +970,7 @@ KEPT = """
         UNION ALL SELECT 3, format('COMMENT ON RULE %I ON %s IS %L', rulename, $1, obj_description(oid, 'pg_rewrite'))
           FROM pg_rewrite WHERE ev_class = to_regclass($1) AND obj_description(oid, 'pg_rewrite') IS NOT NULL
         UNION ALL SELECT 4, format('ALTER VIEW %s OWNER TO %s', $1, relowner::regrole) FROM pg_class
-         WHERE oid = to_regclass($1) AND relowner <> current_user::text::regrole) k(n, s) ORDER BY n"""
+         WHERE oid = to_regclass($1) AND relowner <> quote_ident(current_user)::regrole) k(n, s) ORDER BY n"""
 ON_COLUMNS = """SELECT attname, col_description(attrelid, attnum), pg_get_expr(d.adbin, d.adrelid)
                   FROM pg_attribute a LEFT JOIN pg_attrdef d ON (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
                  WHERE attrelid = to_regclass($1) AND attnum > 0
@@ -1303,8 +1309,10 @@ def prune(conn, t):
     its last pruning is older than a day: within each stretch of one key (cases J10), a row goes whose version ended
     more than log_keep ago, as the history view's branch computes its end, and a D row older than that. The history
     view answers for every moment within log_keep as before, and the newest row of every key still gives the mirror."""
-    if not (due := sql(conn, """SELECT (now() - log_keep)::text FROM _rowvioli.tables WHERE id = $1 AND log_keep IS
-                                NOT NULL AND (pruned_at IS NULL OR pruned_at < now() - interval '1 day')""", [t["id"]])):
+    # ISO 8601 with its offset, whatever the DateStyle: ::text under SQL and Asia/Shanghai reads CST back as US Central
+    if not (due := sql(conn, """SELECT to_json(now() - log_keep) #>> '{}' FROM _rowvioli.tables WHERE id = $1
+                                AND log_keep IS NOT NULL AND (pruned_at IS NULL OR pruned_at < now() - interval '1 day')""",
+                       [t["id"]])):
         return
     with long(f"pruning the change log {t['name']}__log under log_keep; raise max_seconds once, until a run has "
               "pruned it"):  # decision 54: named, so that a run it outlasts says why every next one fails alike
@@ -1618,13 +1626,27 @@ def withheld(e, step, source, name=None):
     state = details.get("PG_DIAG_SQLSTATE") or (odbc and odbc[2])
     function = FRAME.search(details.get("PG_DIAG_CONTEXT") or text.partition("\nCONTEXT:  ")[2])
     message = details.get("PG_DIAG_MESSAGE_PRIMARY") or WRAPPER.sub("", text).split("\n")[0]
+    # a server whose lc_messages is not English writes its severity in its language (`FEHLER:  ` for `ERROR:  `), and
+    # its frames too (`PL/pgSQL-Funktion`), which FRAME cannot read: its message is withheld whatever its SQLSTATE
+    foreign = bool(details) and f"{details.get('PG_DIAG_SEVERITY_NONLOCALIZED', 'ERROR')}:  {message}" not in text
     # a constraint's words count only as Postgres's own: of class 23 and not under a consumer's code, which may copy them
-    if not function and str(state).startswith("23") and CONSTRAINT.fullmatch(message) \
-            or not (function or state and state not in SHOWN
-                    and not (not details and odbc and (state, odbc[3]) in SHOWN_NATIVE)):
+    if not foreign and (not function and str(state).startswith("23") and CONSTRAINT.fullmatch(message)
+                        or not (function or state and state not in SHOWN
+                                and not (not details and odbc and (state, odbc[3]) in SHOWN_NATIVE))):
         return None
     who = f"function {function[1]}" if function else "a function" if state in ("P0001", "P0004") else "a statement"
     where = "source" if step == "reading the source" else "target"
+    if state == "25P04":  # Postgres 17's transaction_timeout, told by its code in any language
+        return (f"terminating connection due to transaction timeout (SQLSTATE 25P04): the transaction_timeout of the "
+                f"role in the {where} ended it; to let a run take longer, ALTER ROLE <its role> IN DATABASE <its "
+                "database> SET transaction_timeout = 0")
+    language = (f"; the {where}'s server writes its messages in a language other than English, which rowvioli cannot "
+                "read: ALTER ROLE " + ("<the worker's role>" if where == "target" else "<its role>") + " SET "
+                "lc_messages = 'C', by a superuser, brings the precise reasons back") if foreign else ""
+    if state == "57014":  # in English only the words tell the statement_timeout from a cancel
+        return (f"a statement in the {where} was canceled (SQLSTATE 57014): the statement_timeout of the role in the "
+                f"{where} ended it, or a cancel (pg_cancel_backend); to let a run take longer, ALTER ROLE <its role> IN "
+                f"DATABASE <its database> SET statement_timeout = 0{language}")
     if state in MISSING and where == "source" and not function:  # the program's own words, which hold no value
         return (f"an object the statement reading {source} names does not exist (SQLSTATE {state}): the table itself, "
                 f"a column, or one a view of it reads; rowvioli list {name} shows the tables, and a table renamed or "
@@ -1632,7 +1654,8 @@ def withheld(e, step, source, name=None):
                 "target_table")
     return (f"{who} raised an error{f' (SQLSTATE {state})' if state and state.isalnum() else ''} in the {where}"
             f"{f', reading {source}' if source and where == 'source' else ''}; its message may hold a row's values, "
-            f"so it is left out here: the {where}'s server log{' or a trace' if where == 'source' else ''} has it")
+            f"so it is left out here: the {where}'s server log{' or a trace' if where == 'source' else ''} has it"
+            f"{language}")
 
 
 def scrub(values, text):

@@ -445,7 +445,7 @@ def test_a_message_a_consumers_trigger_raises_on_the_target_is_withheld_and_the_
     erp.target("create trigger g before insert or update on raw_erp.customers for each row execute function public.guard()")
     erp.source("update customers set name = 'Anna2' where customer_no = 1")
     erp.target("update _rowvioli.tables set requested_at = now()")
-    assert withheld(erp) == (f"function guard() raised an error (SQLSTATE {sqlstate}) in the target; its message may "
+    assert withheld(erp) == (f"function public.guard() raised an error (SQLSTATE {sqlstate}) in the target; its message may "
                              "hold a row's values, so it is left out here: the target's server log has it")
 
 

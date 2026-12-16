@@ -4,7 +4,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ..contract import known_options, version
-from ..target import quote
+from ..target import quote, unquoted
 
 # the reader's version, so that columns another one delivers are recorded as by = reader (decision 54)
 driver_version = version("adbc-driver-postgresql")
@@ -13,13 +13,22 @@ driver_version = version("adbc-driver-postgresql")
 INFINITY = -2**63 + 946_684_800_000_000 - 1
 # the driver reads text as UTF8: a LATIN1 database's Müller arrived as bytes the target refused
 UTF8 = "SET client_encoding = 'UTF8'"
+# what the source's server, database or role may set must not change what arrives: ISO output without touching the
+# order of input, the rest as Postgres ships it. TimeZone stays the role's, since a view of the source may compute with it
+PINNED = ("SET DateStyle = 'ISO'", "SET IntervalStyle = 'postgres'", "SET extra_float_digits = 1",
+          "SET standard_conforming_strings = on", UTF8)
+
+
+def _pin(cur):
+    for sql in PINNED:
+        cur.execute(sql)
 
 
 def read(connection, table, options):
     known_options("postgres", table, options)
-    conn = adbc.connect(connection["url"])
+    conn = unquoted(connection["url"])
     cur = conn.cursor()
-    cur.execute(UTF8)
+    _pin(cur)
     name = ".".join(quote(p) for p in table.split("."))
     # the schema without running the query; each column is read as the type that arrives faithfully
     columns = ", ".join(_read_as(f) for f in cur.adbc_execute_schema("SELECT * FROM " + name))
@@ -67,8 +76,8 @@ def _cast(table, column, field):
 
 def tables(connection):
     """Every table outside the system schemas as `schema.table`, with its primary key in key order or None."""
-    with adbc.connect(connection["url"]) as conn, conn.cursor() as cur:
-        cur.execute(UTF8)
+    with unquoted(connection["url"]) as conn, conn.cursor() as cur:
+        _pin(cur)
         cur.execute(r"""
             SELECT n.nspname || '.' || c.relname,
                    (SELECT array_agg(a.attname::text ORDER BY k.ord)
