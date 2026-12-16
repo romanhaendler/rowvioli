@@ -47,10 +47,21 @@ def apply(rv, text):
 
 
 def run(rv, *args):
-    """`rowvioli run`, returns (exit code, parsed JSON answer)."""
+    """`rowvioli run`, returns (exit code, parsed JSON answer) once the tables it ran are no longer `loading`."""
     r = rv.run("run", *args)
     assert r.stdout, r.stderr
-    return r.returncode, json.loads(r.stdout)
+    answer = json.loads(r.stdout)
+    if answer.get("tables"):
+        let_go(rv, list(answer["tables"]))
+    return r.returncode, answer
+
+
+def let_go(rv, tables=None):
+    """Waits until none of `tables` (target names, every one for None) shows `loading`: Postgres lets go of a run's
+    table lock once it has processed the disconnect of the run's process, which on a loaded machine comes after the
+    answer."""
+    until(lambda: not rv.target("select 1 from _rowvioli.status where status = 'loading' and target_table = "
+                                "any(coalesce(%s, array[target_table]))", [tables]))
 
 
 def ok(rv, *args):

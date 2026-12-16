@@ -10,6 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from test_columns_go_and_come import log_replays
+from test_run import let_go
 
 CUSTOMERS = [(1, "Anna", 2.5), (2, "Ben", None), (3, "Cleo", 10.0)]
 
@@ -47,6 +48,7 @@ path = "{rv.dir / 'files'}"
     r = rv.run("run", "files")  # naming the source requests every table, so one that is not due loads too
     tables = json.loads(r.stdout)["tables"] if r.stdout else {}
     assert tables, f"no run happened: {r.stderr}"
+    let_go(rv, list(tables))
     return r.returncode, tables
 
 
