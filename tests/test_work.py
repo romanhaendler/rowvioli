@@ -2,6 +2,7 @@
 (spec tests 9, 10, 11, 13, 14, 19)."""
 import contextlib
 import io
+import json
 import os
 import pty
 import re
@@ -525,6 +526,95 @@ def test_work_says_a_failure_before_the_claim_once_with_its_cause_and_not_four_t
     assert len(lines) == 1 and 'violates check constraint "broken"' in lines[0], lines
 
 
+def read_only(rv, on):
+    """Makes new sessions of the target read-only, or no longer, and requests every table, in one transaction."""
+    rv.target(f"""start transaction read write;
+                  do $$ begin execute format('alter database %I {"set default_transaction_read_only = on" if on else
+                  "reset default_transaction_read_only"}', current_database()); end $$;
+                  update _rowvioli.tables set requested_at = now(); commit""")
+
+
+def test_work_says_a_cause_before_the_claim_again_when_it_comes_back_after_a_claim(ready):
+    ready.source("create table customers (id int primary key)")
+    apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
+    ok(ready)
+    worker = ready.start("work")
+    lines = said(worker)
+    until(lambda: any(" started with " in line for line in lines))
+    for runs in (2, 3):  # two episodes of a read-only target with a claim between them
+        read_only(ready, True)
+        time.sleep(5)  # shortcut: a time, not a condition: two run processes fail, and the second must say nothing
+        read_only(ready, False)
+        until(lambda: ready.target("select count(*) from _rowvioli.runs where status = 'ok'") == [(runs,)])
+    worker.send_signal(signal.SIGTERM)
+    assert worker.wait(timeout=20) == 0
+    crashes = [line for line in lines if "before it claimed" in line]
+    assert len(crashes) == 2 and all("read-only transaction" in line for line in crashes), lines
+
+
+def site(rv, code):
+    """PYTHONPATH with a sitecustomize.py that runs `code` in every run process at its start, as a library would."""
+    (rv.dir / "site").mkdir()
+    (rv.dir / "site" / "sitecustomize.py").write_text(f"import sys\nif 'rowvioli.load' in sys.orig_argv:\n    {code}\n")
+    return {"PYTHONPATH": str(rv.dir / "site")}
+
+
+def two_tables(rv):
+    rv.source("create table customers (id int primary key)")
+    rv.source("create table orders (id int primary key)")
+    apply(rv, source(rv, "erp", "", '"public.customers" = { key = ["id"] }\n"public.orders" = { key = ["id"] }'))
+
+
+def test_a_run_process_that_does_not_exit_after_its_answer_is_killed_and_frees_its_slot(ready):
+    two_tables(ready)
+    # a library that leaves a thread behind keeps the process alive after its answer
+    env = site(ready, "import threading, time; threading.Thread(target=time.sleep, args=(3600,)).start()")
+    r = ready.run("run", "--slots", "1", env=env, timeout=40)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["tables"] == {t: {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
+                                              for t in ("raw_erp.customers", "raw_erp.orders")}
+    assert r.stderr.count(" ok ") == 2 and "failed" not in r.stderr, r.stderr  # each answer once
+    assert ready.target("select status, reason from _rowvioli.runs") == [("ok", None), ("ok", None)]
+
+
+def test_lines_of_a_run_process_that_the_worker_does_not_know_are_skipped(ready):
+    two_tables(ready)
+    # what a library may print before the run takes fd 1, or a newer program may say
+    noise = ["some library 1.2: welcome", "[1, 2]", '"text"', "3", '{"new": 1}', '{"long": "a step"}', '{"status": "x"}']
+    r = ready.run("run", env=site(ready, f"print(*{noise!r}, sep='\\n', flush=True)"))
+    assert r.returncode == 0 and "Traceback" not in r.stderr, r.stderr
+    assert r.stderr.count(" ok ") == 2, r.stderr
+
+
+def test_a_run_whose_answer_the_worker_does_not_know_gets_the_answer_of_its_row(ready):
+    two_tables(ready)
+    ready.source("insert into customers values (1)")
+    ready.source("drop table orders")
+    # a newer program's answer, as a worker of the older version reads it
+    env = site(ready, "import json; d = json.dumps; json.dumps = lambda o, **k: d({'answer': o} if 'table' in o else o, **k)")
+    r = ready.run("run", env=env)
+    [(reason,)] = ready.target("select reason from _rowvioli.status where target_table = 'raw_erp.orders'")
+    assert json.loads(r.stdout)["tables"] == {"raw_erp.customers": {"status": "ok", "inserted": 1, "updated": 0, "deleted": 0},
+                                              "raw_erp.orders": {"status": "failed", "reason": reason}}, r.stderr
+    assert re.search(r"✔ raw_erp\.customers +ok +\d+\.\ds +\+1 ", r.stderr), r.stderr
+    assert re.search(rf"✘ raw_erp\.orders +failed +\d+\.\ds  {re.escape(reason)}", r.stderr), r.stderr
+
+
+@pytest.mark.parametrize("command", ["run", "work"])
+def test_a_run_process_that_cannot_start_is_said_once_as_a_crash(ready, command):
+    two_tables(ready)
+    if command == "run":  # it starts no more and exits 1
+        r = ready.run("run", "--slots", "4", open_files=10, timeout=20)
+        assert r.returncode == 1
+        err = r.stderr
+    else:  # it goes on
+        with pytest.raises(subprocess.TimeoutExpired) as e:
+            ready.run("work", "--slots", "4", open_files=10, timeout=8)
+        err = e.value.stderr.decode()  # bytes, what it had said by then
+    assert "Traceback" not in err, err
+    assert err.count("✘ a run process could not start: [Errno 24] Too many open files") == 1, err
+
+
 def test_a_run_process_whose_target_the_program_refuses_says_why_before_its_claim(ready):  # ticket 15, I1
     ready.source("create table customers (id int primary key)")
     apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
@@ -620,6 +710,14 @@ def test_a_write_that_fails_once_loses_only_its_own_line():
     with os.fdopen(r, "rb") as f:
         err = f.read()
     assert p.returncode == 0 and b"written" in err, err
+
+
+def test_a_question_without_a_thread_to_ask_in_is_one_the_target_did_not_answer(monkeypatch):
+    def start(self):
+        raise RuntimeError("can't start new thread")  # a pids limit
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with pytest.raises(work.Silent, match="no answer: no thread to ask it could start: can't start new thread"):
+        work.ask(print)
 
 
 def test_say_without_a_stderr_does_not_raise(monkeypatch):

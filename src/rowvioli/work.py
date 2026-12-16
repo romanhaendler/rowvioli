@@ -65,7 +65,10 @@ def ask(call, *args):
         except BaseException as e:
             answer.append((None, e))
     asker = threading.Thread(target=asking, daemon=True)
-    asker.start()
+    try:
+        asker.start()
+    except RuntimeError as e:  # a pids limit: `work` asks again in two seconds, `run` ends with it
+        raise Silent(f"no answer: no thread to ask it could start: {e}") from None
     end = time.monotonic() + BOUND
     while asker.is_alive():
         asker.join(0.1)  # a signal is handled within this tenth
@@ -128,7 +131,7 @@ def loop(slots, source="", table="", once=False):
     global WIDTH
     worker = f"{socket.gethostname()}:{os.getpid()}"
     answers, runs, crashed = {}, {}, False  # runs: process -> what it said after its claim, None until then
-    said_crash = None
+    said = []  # the cause of a crash before the claim last said: a cause that stays is said once, until a claim
     ended = []  # runs that ended without an answer the worker takes: their row is read, the worker's reason recorded
     signal.signal(signal.SIGINT, lambda *_: HEARD.append(("Ctrl+C", 130)))
     lines = queue.Queue()  # what the run processes say, from one reader thread each
@@ -207,22 +210,31 @@ def loop(slots, source="", table="", once=False):
                 say_waiting(pausing, first)
             return answers, crashed
         # a signal heard since the top, between two questions, starts nothing new either
+        crash = None
         for _ in range(0 if HEARD or (once and crashed) else min(claimable, slots - len(runs))):
-            p = subprocess.Popen([sys.executable, "-m", "rowvioli.load", worker, source, table, since],
-                                 # nothing unscrubbed on stderr: a driver may print a connection value there
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                 stdin=subprocess.PIPE,  # ends with the worker: the run's sign of its death
-                                 # out of the terminal's foreground group, so Ctrl+C reaches the worker alone and the
-                                 # driver's SIGINT handler in the run cannot cancel its statement. Windows ignores it:
-                                 # its console gives Ctrl+C to every process, and a run may record the interrupt as its
-                                 # reason before the worker ends it
-                                 process_group=0)
+            p = None
+            try:
+                p = subprocess.Popen([sys.executable, "-m", "rowvioli.load", worker, source, table, since],
+                                     # nothing unscrubbed on stderr: a driver may print a connection value there
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                     stdin=subprocess.PIPE,  # ends with the worker: the run's sign of its death
+                                     # out of the terminal's foreground group, so Ctrl+C reaches the worker alone and
+                                     # the driver's SIGINT handler in the run cannot cancel its statement. Windows
+                                     # ignores it: its console gives Ctrl+C to every process, and a run may record the
+                                     # interrupt as its reason before the worker ends it
+                                     process_group=0)
+                threading.Thread(target=pump, args=(p, lines), daemon=True).start()
+            except (OSError, RuntimeError) as e:  # EAGAIN under a pids limit, EMFILE, ENOMEM: a crash before the claim
+                if p:  # nobody would read it: it ends before it claims, or as `worker lost`
+                    with p:
+                        p.kill()
+                crash = f"a run process could not start: {e}"
+                break
             runs[p] = None
-            threading.Thread(target=pump, args=(p, lines), daemon=True).start()
-        if crash := listen(runs, answers, ended, 2, lines):
-            if crash != said_crash:  # a cause that stays is said once, not with every run process
+        if crash := crash or listen(runs, answers, ended, 2, lines, said):
+            if crash not in said:  # a cause that stays is said once, not with every run process
                 say(crash, "✘")
-            said_crash, crashed = crash, True
+            said[:], crashed = [crash], True
             if not once:  # and the next run process starts after the usual two seconds
                 time.sleep(2)
 
@@ -253,16 +265,16 @@ def say_answer(claim, answer):
         say_run(claim, "failed", answer["reason"])
 
 
-def listen(runs, answers, ended, seconds, lines):
+def listen(runs, answers, ended, seconds, lines, said):
     """Reads what the run processes say, for `seconds` or until one ends, and asks a run that exceeds its
-    `max_seconds` to end. A run that ended without an answer the worker takes (it was asked, lost its target
-    connection, or died) goes to `ended`, whose row tells. Returns the line to say if one died before it claimed
-    anything, with the cause it said."""
+    `max_seconds` to end; one that has answered gets 5 seconds to end, then it is killed. A run that ended without an
+    answer the worker takes (it was asked, lost its target connection, or died) goes to `ended`, whose row tells.
+    Returns the line to say if one died before it claimed anything, with the cause it said; a claim empties `said`."""
     end = time.monotonic() + seconds
     while (now := time.monotonic()) < end:
         for p, claim in runs.items():
             if claim and claim["deadline"] <= now:
-                if "reason" in claim:  # asked the grace ago and not ended
+                if "reason" in claim or "answer" in claim:  # asked the grace ago, or answered, and not ended
                     p.kill()
                     claim["deadline"] = math.inf
                     continue
@@ -274,21 +286,30 @@ def listen(runs, answers, ended, seconds, lines):
         except queue.Empty:
             continue
         if line:
-            said = json.loads(line)
-            if "error" in said:  # before its claim
-                p.error = said["error"]
-            elif "claimed" in said:  # the clock for max_seconds starts here
-                runs[p] = said | {"deadline": time.monotonic() + said["max_seconds"], "started": time.monotonic()}
-                say_run(runs[p], "started", f"run {said['run']}")
-            elif "long" in said:  # a step of a change that may outlast max_seconds, or its end (decision 54)
-                runs[p]["long"] = said["long"]
-            elif said["status"] != "ok" and ("reason" in runs[p] or said["reason"] == "connection to the target lost"):
+            try:
+                says = json.loads(line)
+            except ValueError:
+                says = None
+            # a line the worker does not know is skipped: a library's before the run took fd 1, a newer program's
+            known = {"long", "status"} if runs[p] else {"error", "claimed"}  # after its claim, before it
+            if not isinstance(says, dict) or not says.keys() & known:
+                continue
+            if "error" in says:  # before its claim
+                p.error = says["error"]
+            elif "claimed" in says:  # the clock for max_seconds starts here
+                runs[p] = says | {"deadline": time.monotonic() + says["max_seconds"], "started": time.monotonic()}
+                say_run(runs[p], "started", f"run {says['run']}")
+                said.clear()  # a cause before the claim that comes back is said again
+            elif "long" in says:  # a step of a change that may outlast max_seconds, or its end (decision 54)
+                runs[p]["long"] = says["long"]
+            elif says["status"] != "ok" and ("reason" in runs[p] or says["reason"] == "connection to the target lost"):
                 # asked by the worker, whose reason wins, or unable to record its own: its row tells once it has ended
-                runs[p].setdefault("reason", said["reason"])
+                runs[p].setdefault("reason", says["reason"])
             else:
-                answers[said.pop("table")] = runs[p]["answer"] = said
-                say_answer(runs[p], said)
-                runs[p]["deadline"] = math.inf
+                answers[says.pop("table")] = runs[p]["answer"] = says
+                say_answer(runs[p], says)
+            if "status" in says:  # its answer: 5 seconds to end
+                runs[p]["deadline"] = min(runs[p]["deadline"], time.monotonic() + 5)
             continue
         p.wait()  # end of its output: the process has ended
         claim = runs.pop(p)
@@ -323,7 +344,8 @@ def record(conn, claim):
     """The answer and line of a run the worker did not hear finish (it ended it, lost it, or saw it die): its row is the
     truth, since the publishing transaction writes the `ok`. The worker's reason goes on the run, unless it published,
     and on its table, unless a later claim owns it: the reason the run wrote when asked, or the `worker lost` of a claim
-    that found its lock free, gives way to it. A run that died without one keeps `worker lost` from the view."""
+    that found its lock free, gives way to it. A run that died without one keeps `worker lost` from the view; one whose
+    answer the worker did not understand, the reason it wrote."""
     if "reason" in claim:  # waits for a publish still committing, then leaves its `ok`
         ask(sql, conn, """WITH r AS (UPDATE _rowvioli.runs SET status = 'failed', reason = $2,
                                        finished_at = coalesce(finished_at, clock_timestamp())
@@ -332,18 +354,12 @@ def record(conn, claim):
                       WHERE t.id = r."table" AND NOT EXISTS (SELECT FROM _rowvioli.runs n WHERE n."table" = t.id AND n.run > $1)""",
             [claim["run"], claim["reason"]])
     # FOR SHARE waits for a publish still committing (a run killed at COMMIT), as the UPDATE above does
-    [(status, *counts)] = ask(sql, conn, "SELECT status, inserted, updated, deleted FROM _rowvioli.runs WHERE run = $1"
-                                         " FOR SHARE", [claim["run"]])
+    [(status, cause, *counts)] = ask(sql, conn, "SELECT status, reason, inserted, updated, deleted FROM _rowvioli.runs"
+                                                " WHERE run = $1 FOR SHARE", [claim["run"]])
     answer = ({"status": "ok"} | dict(zip(("inserted", "updated", "deleted"), counts)) if status == "ok"
-              else {"status": "failed", "reason": claim.get("reason", "worker lost")})
+              else {"status": "failed", "reason": cause or "worker lost"})
     say_answer(claim, answer)
     return answer
-
-
-def run(source, table, slots):
-    """`rowvioli run [<source> [<table>]]`: naming something requests it (request), then loads until nothing in scope
-    is due or loading. Returns ({target table: answer}, crashed)."""
-    return loop(slots, source, table, once=True)
 
 
 def request(conn, source, table):

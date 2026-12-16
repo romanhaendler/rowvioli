@@ -116,7 +116,7 @@ def command(a):
             work.loop(a.slots)
             return
         started = time.monotonic()
-        answers, crashed = work.run(a.source or "", a.table or "", a.slots)
+        answers, crashed = work.loop(a.slots, a.source or "", a.table or "", once=True)
         print(json.dumps({"seconds": round(time.monotonic() - started, 1), "tables": answers}))
         sys.exit(1 if crashed or any(answer["status"] != "ok" for answer in answers.values()) else 0)
 
