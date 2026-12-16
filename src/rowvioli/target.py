@@ -71,14 +71,16 @@ def check_address(url, name="ROWVIOLI_TARGET_URL", way=""):
 def unquoted(url, **options):
     """A connection to Postgres, a target or a source, with quote_all_identifiers off from its start: on, it breaks
     the driver's type lookup, which runs before any SET, and every column arrived as bytea. A connection with options
-    of its own keeps them, and one that fails with the startup option is tried without: a pooler may refuse it."""
+    of its own keeps them, and one that fails with the startup option is tried without: a pooler may refuse it, but
+    not for a refused login or a connect timeout."""
     if re.search(r"options\s*=", url):
         return adbc.connect(url, **options)
-    option = ("&" if "?" in url else "?") + "options=-c%20quote_all_identifiers%3Doff" if "://" in url else \
-        " options='-c quote_all_identifiers=off'"
+    option = ("&" if "?" in url else "?") + "options=-c%20quote_all_identifiers%3Doff"
     try:
         return adbc.connect(url + option, **options)
-    except adbc.Error:
+    except adbc.Error as e:
+        if re.search(r"authentication failed|timeout expired", str(e)):  # a second try would count against a lockout
+            raise  # or wait out the timeout again
         return adbc.connect(url, **options)  # its error is the one to show: the connection as it was given
 
 

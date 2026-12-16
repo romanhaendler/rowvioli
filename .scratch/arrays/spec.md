@@ -1,0 +1,118 @@
+# Arrays of a Postgres source arrive as they are
+
+Status: ready-for-agent
+
+Decided by the owner on 2026-12-16, for 0.10.0: whoever has a `numeric[]` in the source expects a `numeric[]`
+in the mirror. The rule: the mirror has the source's type and value, or the run fails and says why.
+
+## What is wrong today
+
+Measured on 2026-12-16 by loading a table with arrays of twenty types through 0.9.3 (Postgres 16):
+
+| Source | Mirror today |
+|---|---|
+| `numeric[]`, `numeric(10,2)[]` | `text[]`, `NaN` written `nan`; docs/connectors.md says otherwise |
+| `money[]` | `text[]` (pinned by a test) |
+| `{{1,2},{3,4}}`, any type | `{1,2,3,4}`, in a run that ends `ok` (a known limit) |
+| `'[5:6]={7,8}'` | the run fails: `Array value with lower bound not in {0, 1} is not supported` |
+| `timestamp[]` or `timestamptz[]` with `infinity` | the run fails, as for a single timestamp |
+
+The driver reads an array as an Arrow list, which has neither dimensions nor bounds, and a `numeric` in it as a
+string.
+
+## The way
+
+An array travels as the text Postgres writes for it and is made the array again in the target, the way a
+`numeric` without precision travels since 0.9.3:
+
+1. The `postgres` connector selects an array column as `col::text` (a `money[]` as `col::numeric[]::text`) and
+   delivers a string column whose Arrow field says the Postgres type it is, in its metadata:
+   `rowvioli:type` = `numeric(10,2)[]`.
+2. `stage()` writes the strings and makes the column that type in the one `ALTER TABLE _stage` it already sends
+   for `json` and for decimals of more than 38 digits: `ALTER col TYPE <type> USING col::<type>`.
+3. From there on nothing changes: the diff compares arrays in the target, where two arrays of other dimensions
+   or bounds are not equal.
+
+The metadata is part of the contract (`contract.py`, docs/connector-guide.md): a connector may deliver a column
+as text and name the Postgres type the target casts it to. The run checks the type's text against a pattern
+before it reaches SQL (a name with an optional modifier and `[]`), as the `file` connector does for `columns`.
+
+## Which type the mirror gets
+
+The type the mirror has today, so that an existing mirror keeps its columns, but for the two that were wrong:
+
+| Source's element | Mirror | Changed |
+|---|---|---|
+| `smallint`, `integer`, `bigint`, `real`, `double precision`, `boolean`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `uuid`, `bytea`, `jsonb` | the same, as an array, without a modifier (`timestamp(3)[]` is `timestamp[]`, as the driver made it) | no |
+| `json` | `jsonb[]`, as staging made it | no |
+| `text`, `varchar`, `char`, `name`, an enum | `text[]` | no |
+| `numeric` | `numeric[]`, with the source's precision and scale where it has them (`numeric(10,2)[]`) | yes, was `text[]` |
+| `money` | `numeric[]` | yes, was `text[]` |
+| any other (`inet[]`, a range, a domain, `oid[]`) | as today | no |
+
+The precision and scale of a `numeric(p,s)[]` are not in what the driver says of a column (it says `_numeric`
+and no typmod): the connector reads them from the catalogue, `format_type(atttypid, atttypmod)` of the table's or
+view's column.
+
+## What a working set-up notices
+
+- A mirror's `text[]` column of a `numeric[]` or `money[]` is of another family than `numeric[]`: with a change
+  log it goes and comes back, its old values kept in the change log; without one the run stops and says how to
+  drop it. As for every change of family (decision 54).
+- A multi-dimensional array that arrived flattened is written again once, in its shape.
+- An array with a lower bound other than 1, and an array of timestamps with `infinity`, load.
+- An array's `NaN` and `Infinity` arrive as they are. A single `numeric` with them still fails the run, since it
+  travels as an Arrow decimal.
+
+## Measured
+
+2026-12-16, by hand at the driver, Postgres 16 in Docker on a laptop under load from other work, 200,000 rows of
+arrays of two or three elements, best of three, seconds for read, write and the cast together, the way through
+text against the driver's lists:
+
+| Array of | Lists | Text | |
+|---|---|---|---|
+| `integer` (3) | 0.33 | 0.27 | faster |
+| `integer` (20) | 0.78 | 0.70 | faster |
+| `text` | 0.44 | 0.37 | faster |
+| `numeric(12,2)` | 0.62 | 0.43 | faster |
+| `date`, `boolean` | 0.35, 0.43 | 0.31, 0.36 | faster |
+| `double precision` | 0.37 | 0.56 | 1.5 times |
+| `timestamptz` | 0.33 | 0.63 | 1.9 times |
+| `uuid` | 0.33 | 0.59 | 1.8 times |
+| `double precision` holding `1e300` | 0.37 | 2.2 | Postgres parses such a number slowly |
+
+The cast in the target is what costs for floats, timestamps and uuids. It is paid by array columns only, and
+buys that no array arrives in another shape.
+
+Fidelity: arrays of 28 types with nulls, empty arrays, two dimensions, lower bounds, quotes, backslashes, braces
+and commas in text, `NaN`, `Infinity`, a number of 45 digits, `infinity` in dates and timestamps, `24:00:00`,
+4713 BC: read under `bytea_output = escape` and `TimeZone = America/New_York` with the connector's pins
+(`DateStyle` ISO, `IntervalStyle` postgres, `extra_float_digits` 1), cast under `DateStyle = German, DMY`,
+`IntervalStyle = sql_standard`, `TimeZone = Asia/Kolkata`, `extra_float_digits = 0`: every value equal, with
+its dimensions. Scripts: not kept in the repository.
+
+## Tests
+
+- The table of twenty types of the measurement, as a test: types and values of the mirror equal the source,
+  with nulls, an empty array, two dimensions and a lower bound; a second run changes nothing.
+- `numeric(10,2)[]` keeps precision and scale; `NaN` and `Infinity` in a `numeric[]` arrive.
+- A mirror with a `text[]` of 0.9.3 for a `numeric[]`: with a change log the column goes and comes back, without
+  one the run stops with the way out.
+- A flattened array of an older mirror is updated once.
+- A connector of the test package delivers a text column with `rowvioli:type`; a type that is no type's text
+  fails the run with a reason that names the connector and the column.
+- The existing tests that pin `money[]` as `text[]` and the flattened array change with the behaviour.
+
+## Not in this
+
+- A single value of a type the driver reads as raw bytes (`inet`, a range, `xml`) stays text; so does an array
+  of such a type and of a domain, whose type the target may not have. The same way would carry them: a later
+  decision.
+- A single `numeric` with `NaN` or `Infinity`, and a single timestamp with `infinity`, still fail the run.
+- Arrays from the `file` and `odbc` connectors are as before.
+
+## Who implements
+
+Opus: it changes the contract, the connector and staging together. After the packages of the review that touch
+`load.py`, `connectors/postgres.py` and `reason.py`.

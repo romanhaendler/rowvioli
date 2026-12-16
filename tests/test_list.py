@@ -1,5 +1,6 @@
 """`rowvioli list`: the tables of a source as TOML, ready to paste (spec test 17)."""
 import json
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -162,11 +163,48 @@ def test_list_writes_no_control_character_of_a_message_to_the_terminal(ready):
     assert r.returncode == 1 and "no?[2Jdb?" in r.stderr and "\033" not in r.stderr and "\r" not in r.stderr, r.stderr
 
 
-def test_list_of_a_source_whose_connection_lacks_a_field_names_the_field(ready):
-    source(ready, "erp", "postgres", 'host = "x"')
+def test_list_and_run_of_a_source_whose_connection_lacks_a_field_name_the_field(ready):
+    file = source(ready, "erp", "postgres", 'host = "x"')
     for cwd in (None, ready.dir / "worker"):
         if cwd:  # the target path: no sources/ here
             assert ready.run("apply", "sources").returncode == 0
             cwd.mkdir()
         r = ready.run("list", "erp", cwd=cwd)
         assert r.returncode == 1 and r.stderr.strip() == "the connection of source erp has no url", r.stderr
+    file.write_text(file.read_text() + '"public.t" = {}\n')
+    assert ready.run("apply", "sources").returncode == 0
+    r = ready.run("run")
+    assert r.returncode == 1 and json.loads(r.stdout)["tables"]["raw_erp.t"]["reason"] == (
+        "the connection of source erp has no url: it belongs in the source's connection block, which apply stores")
+
+
+def test_list_from_a_definition_hides_a_password_libpq_quotes_and_leaves_the_apply_hint_out(ready):
+    # the percent sign is no valid escape: libpq quotes the whole token in its refusal
+    source(ready, "erp", "postgres", 'url = "postgresql://postgres@127.0.0.1:1/x?password=$PW"')
+    r = ready.run("list", "erp", env={"PW": "ab%zzsecret"})
+    assert r.returncode == 1 and "secret" not in r.stderr and "Traceback" not in r.stderr, r.stderr
+    assert "last apply" not in r.stderr, r.stderr
+    assert ready.run("apply", "sources", env={"PW": "ab%zzsecret"}).returncode == 0
+    worker = ready.dir / "worker"
+    worker.mkdir()
+    r = ready.run("list", "erp", cwd=worker)  # from the target: the stored connection, where the hint fits
+    assert r.returncode == 1 and "secret" not in r.stderr and "last apply" in r.stderr, r.stderr
+
+
+URL_ONLY = ("the url of a postgres source must be a URL, postgresql://user:password@host:port/database, not a "
+            "keyword/value string (host=... dbname=...)")
+
+
+def test_a_postgres_source_written_as_keywords_and_values_fails_list_and_run_with_no_part_of_it(ready):
+    """libpq reads a password with a space in such a string as two words and quotes the second in its refusal."""
+    ready.source("create table t (id int primary key)")
+    url = urlsplit(ready.source_url)
+    file = source(ready, "erp", "postgres", f'url = "host={url.hostname} port={url.port} user={url.username} '
+                                            f'password=$PW dbname={url.path[1:]}"')
+    env = {"PW": "se cret"}
+    r = ready.run("list", "erp", env=env)
+    assert r.returncode == 1 and r.stderr == URL_ONLY + "\n", r.stderr
+    file.write_text(file.read_text() + '"public.t" = {}\n')
+    assert ready.run("apply", "sources", env=env).returncode == 0
+    r = ready.run("run")
+    assert r.returncode == 1 and json.loads(r.stdout)["tables"]["raw_erp.t"]["reason"] == URL_ONLY, r.stdout

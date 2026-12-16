@@ -76,12 +76,10 @@ def command(a):
     if from_target and not os.environ.get("ROWVIOLI_TARGET_URL"):
         raise SystemExit("list reads the source from a definition directory (sources/ here, or --definition <dir>) "
                          "or from the target (ROWVIOLI_TARGET_URL and the key file); neither is here")
-    needs = {"init": ["ROWVIOLI_TARGET_URL"], "status": ["ROWVIOLI_TARGET_URL"],
-             "run": ["ROWVIOLI_TARGET_URL"], "work": ["ROWVIOLI_TARGET_URL"]}
-    missing = [v for v in needs.get(a.command, []) if not os.environ.get(v)]
-    if missing:
-        raise SystemExit(f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not set")
-    if a.command in needs or from_target:
+    needs_target = a.command in ("init", "status", "run", "work")
+    if needs_target and not os.environ.get("ROWVIOLI_TARGET_URL"):
+        raise SystemExit("ROWVIOLI_TARGET_URL is not set")
+    if needs_target or from_target:
         target.check_address(os.environ["ROWVIOLI_TARGET_URL"])  # before the key file: it is the first slip to fix
     if a.command in ("run", "work") or from_target:  # one place for the default; the run processes inherit the absolute path
         key = os.path.abspath(os.environ.get("ROWVIOLI_KEY_FILE") or "worker.key")
@@ -140,13 +138,6 @@ def print_status(source, table, grace=None):
     applies to the third only) are printed; the exit code is 1 if any."""
     conn = target.connect(versioned=False)
     lines = [["source", "table", "target", "max_age", "age", "late", "due", "kept", "status", "reason"]]
-    try:
-        # cut, not rounded: a table late for a minute in 30 days must not read 100.0
-        kept = dict(target.sql(conn, "SELECT id, trunc(kept, 1) FROM _rowvioli.freshness"))
-    except adbc.Error as e:  # a role that may read only the status view: no `kept`, no error
-        if e.sqlstate not in ("42501", "42P01"):  # insufficient_privilege; undefined_table: a target of version 4
-            raise
-        kept = {}
     params = [source, table, grace and grace[:-1] + " " + definition.UNITS[grace[-1]] or ""]
     try:
         rows = target.sql(conn, STATUS.format(late="late", warning="warning"), params)
@@ -154,6 +145,15 @@ def print_status(source, table, grace=None):
         if e.sqlstate != "42703":  # undefined_column: a target of version 3 to 5, which `status` is allowed on
             raise
         rows = target.sql(conn, STATUS.format(late="NULL::interval", warning="NULL::text"), params)
+    kept = {}
+    if rows:  # of the tables to print only: the whole view costs seconds with a month of runs for many tables
+        try:
+            # cut, not rounded: a table late for a minute in 30 days must not read 100.0
+            kept = dict(target.sql(conn, "SELECT id, trunc(kept, 1) FROM _rowvioli.freshness WHERE " + work.SCOPE,
+                                   [source, table]))
+        except adbc.Error as e:  # a role that may read only the status view: no `kept`, no error
+            if e.sqlstate not in ("42501", "42P01"):  # insufficient_privilege; undefined_table: a target of version 4
+                raise
     for id, src, name, target_name, max_age, age, late, wait, status, why, written, last, warning in rows:
         if status == "loading":  # progress in place of a reason, none yet: no reason
             why = "" if written is None else f"{written:,} of about {last:,} rows" if last else f"{written:,} rows"
@@ -208,7 +208,10 @@ def print_tables(directory, name):
         values = reason.connection_values(s["connection"], reason.READABLE.get(s["type"], ()))
         if isinstance(e, KeyError) and e.args and isinstance(e.args[0], str) and e.args[0] not in s["connection"]:
             raise SystemExit(reason.scrub(values, f"the connection of source {name} has no {e.args[0]}"))
-        raise SystemExit(reason.scrub(values, str(e) or type(e).__name__))
+        line = reason.reason_line(values, e, "reading the source")
+        # its hint on a stored connection fits a list from the target, not one from a definition read just now
+        hint = "; the connection is the one the last apply stored"
+        raise SystemExit(line if directory is None else line.partition(hint)[0])
     for table, key in tables.items():
         # a JSON string and a JSON list of strings are TOML as well
         print(f"{json.dumps(table)} = {{ key = {json.dumps(key)} }}" if key else f"{json.dumps(table)} = {{}}")

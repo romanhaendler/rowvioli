@@ -1,6 +1,7 @@
 """Read and check the source files, fill in placeholders."""
 import hashlib
 import json
+import os
 import re
 import tomllib
 import unicodedata
@@ -51,16 +52,19 @@ def read(directory, env=None, only=None):
     if not Path(directory).is_dir():
         raise SystemExit(f"{directory} is not a directory")
     whole, sources, tables, names = {}, [], [], {}
-    files = sorted(Path(directory).rglob("*.toml"))
+    files = toml_files(directory)
     if not files:
         raise SystemExit(f"{directory} holds no source files (*.toml): write one, as the README shows with "
                          "sources/erp.toml; applying none would disable every table")
     for path in files:
         label = path.relative_to(directory).as_posix()
         try:
-            data = tomllib.loads(path.read_text())
-        except tomllib.TOMLDecodeError as e:
+            with open(path, "rb") as f:  # TOML is UTF-8, whatever the platform's encoding is
+                data = tomllib.load(f)
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
             raise SystemExit(f"{label}: {e}")
+        except OSError as e:
+            raise SystemExit(f"{label}: cannot be read: {e.strerror}")
         for name, s in data.items():
             clean(label, "source name", name, invisible=True)
             where = f"{label}: {name}"
@@ -70,7 +74,7 @@ def read(directory, env=None, only=None):
             settings(s, SOURCE_SETTINGS, where)
             typos(s, where)
             if isinstance(s.get("type"), str):
-                clean(where, "type", s["type"])
+                clean(where, "type", s["type"], invisible=True)
                 type_slip(s["type"], where)
             for k in s.keys() - SOURCE_SETTINGS.keys():
                 clean(where, "option", k)
@@ -98,6 +102,8 @@ def read(directory, env=None, only=None):
                 key = t.get("key")
                 if key is not None and not (key and all(isinstance(c, str) and c for c in key)):
                     raise SystemExit(f"{spot}: key must be a list of column names")
+                if len(set(key or [])) < len(key or []):
+                    raise SystemExit(f"{spot}: key must name each column once")
                 for c in key or []:
                     clean(spot, "key", c)
                 renamed = t.get("renamed", {})  # new name = "old name" (decision 54)
@@ -151,6 +157,16 @@ def read(directory, env=None, only=None):
     # of the text as written: placeholders stay unfilled, so the hash says nothing about a secret
     digest = hashlib.sha256(json.dumps(whole, sort_keys=True, default=str).encode()).hexdigest()
     return sources, tables, digest
+
+
+def toml_files(directory):
+    """Every *.toml below the directory, sorted by path (a message names the first of two). A folder that cannot be
+    read stops, since skipping it would disable its sources. Links to folders are not followed. A folder or a dangling
+    link named *.toml is listed too: it cannot be read as a file, which stops there."""
+    def unreadable(e):
+        raise SystemExit(f"{e.filename}: cannot be read: {e.strerror}")
+    return sorted(Path(root, name) for root, dirs, names in os.walk(directory, onerror=unreadable)
+                  for name in [*dirs, *names] if name.endswith(".toml"))
 
 
 def ordered(options):
@@ -214,6 +230,8 @@ def type_slip(type, where):
 
 def interval(value, where, setting="max_age"):
     m = re.fullmatch(r"([1-9][0-9]*)([smhd])", value)
+    if m and len(m[1]) > 6:  # 999999d is 2,700 years; far more and the status view's now() plus it overflows
+        raise SystemExit(f"{where}: {setting} {value!r} is too long: at most 6 digits")
     if not m:
         raise SystemExit(f"{where}: {setting} {value!r} is not a whole number above 0 of the digits 0 to 9 with s, m, "
                          "h or d")

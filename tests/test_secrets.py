@@ -1,5 +1,7 @@
 """A foreign connector, connection values in its failures, key rotation (spec tests 6, 16, 20)."""
 import signal
+import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -180,3 +182,24 @@ def test_a_source_removed_from_the_definition_keeps_no_connection_and_loads_agai
     lab(erp, "rows = [7]")
     ok(erp, "lab")
     assert rows(erp.target, "select * from raw_lab.numbers") == [(7,)]
+
+
+def test_a_wrong_password_reaches_the_server_once(rv, servers):
+    """The retry without the startup option is for a pooler that refuses it, not for a refused login."""
+    role = "once_" + rv.target_url.rsplit("/", 1)[1]
+    rv.target(f"create role {role} login password 'right-pw'")
+    try:
+        r = rv.run("status", env={"ROWVIOLI_TARGET_URL": rv.target_url.replace("postgres:harness-pw-7@", f"{role}:wrong@")})
+        assert r.returncode == 1 and "password authentication failed" in r.stderr, r.stderr
+        log = subprocess.run(["docker", "logs", servers["target"]], capture_output=True, text=True)
+        assert (log.stdout + log.stderr).count(f'password authentication failed for user "{role}"') == 1
+    finally:
+        rv.target(f"drop role {role}")
+
+
+def test_a_connect_timeout_is_waited_out_once(rv):
+    start = time.monotonic()  # an address that does not answer: the retry would wait the 2 s again
+    r = rv.run("status", env={"ROWVIOLI_TARGET_URL": "postgresql://postgres@10.255.255.1/postgres?connect_timeout=2"})
+    if "timeout expired" not in r.stderr:
+        pytest.skip("this network answers 10.255.255.1 at once")
+    assert r.returncode == 1 and time.monotonic() - start < 3.5, r.stderr
