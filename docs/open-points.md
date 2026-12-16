@@ -42,6 +42,7 @@ Unchanged from the first round:
 - **New tables of a source have to be added by hand.**
 - **Column types without equality.** `xml` cannot be compared row by row and has to arrive as text. `json` is not on the list: the staging step turns it into `jsonb` for every connector.
 - **A multi-dimensional array arrives flattened** from a Postgres source: `{{1,2},{3,4}}` becomes `{1,2,3,4}`. The driver reads it so; a view in the source that casts it to text keeps its shape.
+- **An array whose lower bound is not 1 fails the run** from a Postgres source (`'[5:6]={7,8}'`), with the driver's words: `Array value with lower bound not in {0, 1} is not supported`. A view in the source that casts it to text, or rebases it (`a[:]`, a slice, starts at 1), is the way out.
 - **Comparison happens in the target type.** If a connector delivers the same value once as `1.0` and once as `1.00` into a text column, the row counts as updated.
 - **A compromised worker can read every connection.** It holds the private key and a database connection.
 - **The place where `apply` runs holds every secret** in its environment.

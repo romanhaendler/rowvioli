@@ -2,18 +2,20 @@
 and TimeZone, the planner's costs, a role whose name needs quotes, transaction_timeout."""
 import time
 
+import adbc_driver_manager
+
 from test_run import apply, definition, erp, ok, run  # noqa: F401  (erp is a fixture)
 from rowvioli.reason import reason_line
 
 UPDATE = "UNAUTHORIZED: [libpq] Failed to execute query 'UPDATE t SET x = $1': "
 
 
-class Driver(RuntimeError):  # as ADBC's errors are: the server's fields in details
+class Driver(adbc_driver_manager.Error):  # ADBC's error: the server's fields in details
     def __init__(self, text, state, primary, context=None):
-        super().__init__(text)
         fields = {"PG_DIAG_SQLSTATE": state, "PG_DIAG_MESSAGE_PRIMARY": primary, "PG_DIAG_CONTEXT": context,
                   "PG_DIAG_SEVERITY_NONLOCALIZED": "ERROR"}
-        self.details = [(k.encode(), v.encode()) for k, v in fields.items() if v]
+        super().__init__(text, status_code=adbc_driver_manager.AdbcStatusCode.IO,
+                         details=[(k.encode(), v.encode()) for k, v in fields.items() if v])
 
 
 def german(state, primary, context=None):

@@ -56,6 +56,18 @@ def test_a_numeric_without_precision_and_one_beyond_38_digits_arrive_without_tra
     assert run(erp, "erp")[1]["tables"]["raw_erp.prices"] == UNCHANGED
 
 
+def test_a_numeric_of_more_than_76_digits_loads_a_value_that_fits_though_postgres_writes_it_with_every_decimal(erp):
+    # 30 digits before the point and 50 written after it: 80, more than decimal256 holds before its zeros go
+    prices(erp, "w numeric(100, 50)", "(1, 123456789012345678901234567890), (2, 0.5), (3, null)")
+    ok(erp)
+    assert erp.target("select id, w::text from raw_erp.prices order by id") == erp.source(
+        "select id, trim_scale(w)::text from prices order by id")
+    erp.source("update prices set w = 1" + "0" * 38 + " where id = 3")  # 39 digits before the point
+    assert failed(erp, "erp") == ("public.prices: column w has a value of more than 38 digits before or after the "
+                                  "point, the most a numeric without precision holds here; cast it in a view of the "
+                                  "source")
+
+
 def test_an_existing_numeric_10_2_table_with_a_view_takes_an_unconstrained_numeric_whose_values_fit(erp):
     prices(erp, "price numeric", "(1, 137), (2, 1.5), (3, null)")
     erp.target("create schema raw_erp; create table raw_erp.prices (id int primary key, price numeric(10, 2));"

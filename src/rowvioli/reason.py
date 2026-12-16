@@ -4,6 +4,8 @@ import re
 import unicodedata
 from urllib.parse import unquote
 
+import adbc_driver_manager
+
 from .definition import CONTROL
 
 
@@ -48,7 +50,7 @@ def target_secrets():
 WRAPPER = re.compile(r"^(?:[A-Z_]+: )?(?:\[libpq\] )?(?:Execution error \[PGRES_[A-Z_]+\]: )?"
                      r"(?:nanoarrow call failed: )?(?:[A-Za-z]+\(.*?\) = \(\d+\) [^.]*\. [A-Za-z ]+: )?"
                      r"(?:Failed to (?:prepare query|execute query(?: '.*?')?|execute prepared statement|execute COPY statement): )?"
-                     r"(?:PGRES_[A-Z_]+ )?(?:ERROR:\s+)?", re.S)
+                     r"(?:PGRES_[A-Z_]+ )?(?:(?:ERROR|FATAL):\s+)?", re.S)
 
 
 # a value quoted in a message without a SQLSTATE, a connector's of one's own say: last, after a colon (`invalid input
@@ -76,16 +78,23 @@ def plain(text):
 
 def reason_line(values, e, step, source=None, name=None, keyless=False):
     """The reason as it is stored, shown and logged: the first line of the driver's message without its wrapper,
-    joined with the next when it ends in a colon, without a value of a row (VALUE), scrubbed last, so that a password
-    that occurs in the wrapper (`x`, `query`) does not keep the wrapper from being cut. A message that holds a
-    traceback gives the text before it, or the exception's own line (the traceback's last) when nothing is before it;
-    ADBC cuts long messages, so the end may be missing. A line saying so, with the exception's type, when there is no
-    message. A database's message that may hold a row's value is withheld (withheld); `source` is the source table,
-    `name` the source's; `keyless`: the table has no key."""
+    joined with the next when it ends in a colon, without a value of a row (VALUE), scrubbed after the wrapper is
+    cut, so that a password that occurs in the wrapper (`x`, `query`) does not keep it, and with a control or format
+    character as `?`. A message that holds a traceback gives the text before it, or the exception's own line (the
+    traceback's last) when nothing is before it; ADBC cuts long messages, and the line is cut at 1,000 characters, so
+    the end may be missing. A line saying so, with the exception's type, when there is no message. A database's
+    message that may hold a row's value is withheld (withheld); `source` is the source table, `name` the source's;
+    `keyless`: the table has no key."""
     if reason := withheld(e, step, source, name):
-        return scrub(values, plain(reason))
+        return plain(scrub(values, reason))
+    text = str(e)
+    # a value the connector reads and the connection lacks (`url`); a KeyError from deeper in a connector's code reads
+    # alike, which only this step accepts: a key a later step misses is none of the connection's
+    if step == "reading the source" and type(e) is KeyError and len(e.args) == 1 and isinstance(e.args[0], str):
+        text = (f"the connection of source {name} has no {e.args[0]}: it belongs in the source's connection block, "
+                "which apply stores")
     # first only a value with a line break or another control character, which the cut and the ? would break up
-    text = scrub([v for v in values if v and any(map(unseen, v))], str(e)).strip()
+    text = scrub([v for v in values if v and any(map(unseen, v))], text).strip()
     raised = e.__traceback__
     while raised and raised.tb_next:
         raised = raised.tb_next
@@ -101,7 +110,9 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     before = re.sub(r"\s*Detail: Python exception:\s*$", "", before)
     first, *rest = (WRAPPER.sub("", before).strip() or traceback.strip().split("\n")[-1]).split("\n")
     line = f"{first} {rest[0].strip()}" if first.endswith(":") and rest else first
-    line = VALUE.sub('"***"', line).strip()
+    # scrubbed before the cut, which would leave a part of a secret readable; cut before VALUE, which takes time
+    # quadratic in a line without its pattern: an API's error body is one line, which needs no more in a reason
+    line = VALUE.sub('"***"', scrub(values, line)[:1000]).strip()
     where = "source" if step == "reading the source" else "target"
     line = re.sub(r"canceling statement due to statement timeout$", rf"\g<0>: the statement_timeout of the role in the "
                   rf"{where} ended it; to let a run take longer, ALTER ROLE <its role> IN DATABASE <its database> SET "
@@ -140,7 +151,7 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
         line = re.sub(r"permission denied for table (columns(?:__log)?)$", r"\g<0>: the worker's role lacks a right on "
                       r"_rowvioli.\1, which rowvioli init printed with the upgrade to version 4 "
                       '(docs/operation.md "The target")', line)
-    return scrub(values, line) or f"the driver gave no message while {step} ({type(e).__name__})"
+    return plain(scrub(values, line) or f"the driver gave no message while {step} ({type(e).__name__})")
 
 
 # a frame of a function in the context Postgres gives an error, in every language that names its frames:
@@ -197,7 +208,10 @@ def withheld(e, step, source, name=None):
     guard() line 3 at RAISE`, `SQL function "f" statement 1`, `PL/Python function "guard"`), the SQLSTATE, the source
     table or the target. None for a message to show, and for one without a SQLSTATE: the program's own, a connector's,
     libpq's before a server answered, which reason_line shows without a quoted value."""
-    details = {k.decode(): v.decode(errors="replace") for k, v in getattr(e, "details", None) or []}
+    # an ADBC driver's diagnostic fields, also of an error while it reads a stream; another library's `details`
+    # (grpc's a method, google.api_core's a list of objects) is no such list
+    details = {k.decode(): v.decode(errors="replace") for k, v in (e.details or [] if isinstance(
+        e, adbc_driver_manager.Error) else [])}
     text = str(e)
     odbc = ODBC_STATE.search(text)
     if not details and odbc and odbc[1] == "SQLDriverConnect":

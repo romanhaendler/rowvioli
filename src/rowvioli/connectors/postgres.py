@@ -16,6 +16,8 @@ UTF8 = "SET client_encoding = 'UTF8'"
 # order of input, the rest as Postgres ships it. TimeZone stays the role's, since a view of the source may compute with it
 PINNED = ("SET DateStyle = 'ISO'", "SET IntervalStyle = 'postgres'", "SET extra_float_digits = 1",
           "SET standard_conforming_strings = on", UTF8)
+# an unconstrained numeric, and one of more digits than any decimal: 38 digits on either side of the point
+FALLBACK = pa.decimal256(76, 38)
 
 
 def _pin(cur):
@@ -23,9 +25,17 @@ def _pin(cur):
         cur.execute(sql)
 
 
+def _connect(url):
+    # libpq reads a password with a space in a keyword/value string as two words and quotes the second in its refusal
+    if not url.startswith(("postgresql://", "postgres://")):
+        raise Exception("the url of a postgres source must be a URL, postgresql://user:password@host:port/database, "
+                        "not a keyword/value string (host=... dbname=...)")
+    return unquoted(url)
+
+
 def read(connection, table, options):
     known_options("postgres", table, options)
-    conn = unquoted(connection["url"])
+    conn = _connect(connection["url"])
     cur = conn.cursor()
     _pin(cur)
     name = ".".join(quote(p) for p in table.split("."))
@@ -62,12 +72,14 @@ def _cast(table, column, field):
     decimal256 number`) holds the value, which would end up in the status view and the log: the column instead, for
     any failed cast, so that no wording of Arrow's can show a value."""
     column = getattr(column, "storage", column)  # a money arrives as the driver's numeric, its text in an extension
-    digits = max(field.type.precision - field.type.scale, 0)
     try:
-        # Arrow wraps a value of far more digits than the decimal holds without an error (1.5e400 arrived as 0); the
-        # digits from the first that is not 0, since Postgres writes 0.12 for numeric(2,2)
-        if pc.any(pc.match_substring_regex(column, rf"^-?0*[1-9]\d{{{digits}}}")).as_py():
-            raise pa.ArrowInvalid
+        # a constrained column holds what its typmod allows: only the fallback type can be given more digits
+        if field.type == FALLBACK:
+            # Postgres writes numeric(100,50) with 50 decimals, more digits than the cast takes; staging trims them too
+            column = pc.replace_substring_regex(column, r"(\.\d*?)0+$", r"\1")
+            # Arrow wraps a value of far more digits than the decimal holds without an error (1.5e400 arrived as 0)
+            if pc.any(pc.match_substring_regex(column, r"^-?0*[1-9]\d{38}")).as_py():
+                raise pa.ArrowInvalid
         return column.cast(field.type)
     except pa.ArrowInvalid:
         odd = pc.any(pc.match_substring_regex(column, "nan|inf", ignore_case=True)).as_py()
@@ -78,7 +90,7 @@ def _cast(table, column, field):
 
 def tables(connection):
     """Every table outside the system schemas as `schema.table`, with its primary key in key order or None."""
-    with unquoted(connection["url"]) as conn, conn.cursor() as cur:
+    with _connect(connection["url"]) as conn, conn.cursor() as cur:
         _pin(cur)
         cur.execute(r"""
             SELECT n.nspname || '.' || c.relname,
@@ -121,7 +133,5 @@ def _decimal(field):
     # the scale is 11 bits with a sign since Postgres 15: numeric(5,-2) rounds to hundreds
     p, s = (typmod - 4) >> 16, (((typmod - 4) & 0x7FF) ^ 1024) - 1024
     if typmod < 0 or p > 76:
-        # unconstrained, or more digits than any decimal: 38 digits on either side of the point; more fails the run
-        # (docs/connectors.md "Types")
-        return pa.decimal256(76, 38)
+        return FALLBACK  # a value of more digits fails the run (docs/connectors.md "Types")
     return pa.decimal128(p, s) if p <= 38 else pa.decimal256(p, s)

@@ -156,3 +156,37 @@ def test_a_connection_the_target_ended_is_known_without_a_sqlstate(message):
     from rowvioli.reason import lost
     assert lost(RuntimeError(message))
     assert not lost(RuntimeError("IO: Failed to prepare query: ERROR:  relation \"x\" does not exist"))
+
+
+def test_a_source_ended_while_it_is_read_says_so_without_the_severity():
+    assert reason("IO: [libpq] Execution error [PGRES_FATAL_ERROR]: FATAL:  terminating connection due to "
+                  "administrator command\n. SQLSTATE: 57P01") == "terminating connection due to administrator command"
+
+
+class Grpc(Exception):  # grpc's RpcError: details is a method
+    def details(self):
+        return "Anna"
+
+
+class ApiCore(Exception):  # google.api_core's GoogleAPICallError: a list of objects
+    details = [{"reason": "bad", "value": "Anna"}]
+
+
+@pytest.mark.parametrize("error", [Grpc, ApiCore])
+def test_an_exception_of_a_connector_of_ones_own_with_details_of_another_shape_gives_its_message(error):
+    assert reason_line([], error("permission denied"), "reading the source") == "permission denied"
+
+
+def test_a_long_message_is_cut_after_its_secrets_are_scrubbed_and_in_linear_time():
+    import json
+    import time
+    body = json.dumps({"error": "bad request", "items": [{"name": f"n{i}", "city": "Berlin"} for i in range(4000)]})
+    started = time.perf_counter()
+    said = reason(f"the API answered 400: {body}")
+    assert time.perf_counter() - started < 0.5 and said.startswith("the API answered 400: {") and len(said) <= 1000
+    said = reason("x" * 990 + "Geheim-Passwort" + "y" * 200, ["Geheim-Passwort"])
+    assert "Geh" not in said and said.startswith("x" * 990 + "***")
+
+
+def test_a_drivers_message_shows_a_control_or_format_character_as_a_question_mark():  # psql and a dashboard read it
+    assert reason("cannot read t\x1b]0;owned\x07: no\u202eway") == "cannot read t?]0;owned?: no?way"
