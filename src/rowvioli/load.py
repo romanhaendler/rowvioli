@@ -886,9 +886,12 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         # cascaded the delete to its rows (ticket 17)
         values = ", ".join(f"{quote(c)} = d.{quote(c)}" for c, _ in staged)
         updated = rowcount(conn, f"UPDATE ONLY {t['mirror']} m SET {values} FROM _diff d WHERE d._op = 'U' AND {on}{kept}")
-        # with the row of a U a person deleted while the run compared, which the change log keeps (ticket 18)
-        inserted = rowcount(conn, f"""INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff d WHERE _op = 'I'
-                                       OR _op = 'U' AND NOT EXISTS (SELECT FROM ONLY {t['mirror']} m WHERE {on})""")
+        # with the row of a U a person deleted while the run compared, which the change log keeps (ticket 18). Unless
+        # every U updated its row, one at most under the primary key, which this transaction then holds until COMMIT:
+        # a probe of the mirror per U would find each (sent all the same, for a consumer's statement trigger)
+        lost = "" if not kept and not plan["key"] and updated == counts["updated"] else \
+            f" OR _op = 'U' AND NOT EXISTS (SELECT FROM ONLY {t['mirror']} m WHERE {on})"
+        inserted = rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff d WHERE _op = 'I'{lost}")
         # the counts are the mirror's: a U only the change log gets, for a column that went, updates no row of it
         counts = {**counts, "updated": updated + inserted - counts["inserted"]}
     elif not t["key"] and counts:  # the copies the diff named, each by its place in the mirror, checked by its values
