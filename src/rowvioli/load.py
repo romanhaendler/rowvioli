@@ -11,6 +11,7 @@ import importlib.metadata
 import itertools
 import json
 import os
+import queue
 import re
 import signal
 import sys
@@ -115,8 +116,9 @@ def load(conn, t):
                  f"{' and '.join(plan['gone'])}; raise max_seconds once, until a run has written them"
                  if plan["gone"] else None)
     with long(t["long"]):
-        # without a key: compared by the copies of its rows, unless a widened column rewrites the mirror and moves them
-        counts = diff(conn, t, staged, mirror, plan) if t["key"] or mirror and not plan["key"] and not plan["widen"] \
+        # a first load has nothing to compare with. Without a key: compared by the copies of its rows, unless a widened
+        # column rewrites the mirror and moves them
+        counts = diff(conn, t, staged, mirror, plan) if mirror and (t["key"] or not plan["key"] and not plan["widen"]) \
             else None
     if mirror:  # without a key or under another key the mirror may be replaced as a whole: only its shrinkage counts
         before = check_delete_share(conn, t, rows_read, None if plan["key"] or not t["key"] else counts)
@@ -378,6 +380,8 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                             f"COMMENT ON COLUMN {t['log_table']}.{quote(name)} IS {literal(text)}")
     if key:
         names = ", ".join(quote(k) for k in key)
+        # without statistics the planner expects few keys and hashes them, which spills a batch per row under a small work_mem
+        sql(conn, f"ANALYZE _stage ({', '.join(quote(k) for k in dict.fromkeys(key))})")  # a key may name one twice
         if sql(conn, f"SELECT 1 FROM _stage WHERE {' OR '.join(quote(k) + ' IS NULL' for k in key)} LIMIT 1"):
             # a source without a catalog delivers a field its data lack, or name otherwise, as null
             missing = " or missing from its data, where it may be named otherwise, also in case" if t["catalog"] else ""
@@ -628,7 +632,7 @@ def stage(conn, t):
             sql(conn, "DROP TABLE _driver")
         raised = []
         try:
-            rows_read = c.adbc_ingest("_stage", without_nul(batches, raised), mode="append", temporary=True)
+            rows_read = aside(c, without_nul(batches, raised))
         except Exception as e:  # the driver gives what the connector raised in its stream as its own error, wrapped
             if raised:
                 raise raised[0] from None
@@ -687,6 +691,57 @@ def whole(batches, t):
                                                         "cut it to microseconds in a view of the source")) from None
     return pa.RecordBatchReader.from_batches(schema, (pa.record_batch(
         [cast(c, f) for c, f in zip(b.columns, schema)], schema=schema) for b in batches))
+
+
+def aside(c, batches):
+    """The driver's ingest of `batches` into _stage in a thread of its own, so that reading the source and writing the
+    target overlap; returns its rows or raises what it raised. The source stays read here, in the main thread: a
+    connector may use a library bound to its thread (sqlite3), and SIGINT cancels the source's statement only here.
+    What ends the reading here, the connector's exception or SIGINT, is raised in the ingest's stream, as when the
+    driver read it itself, so that the driver ends the COPY before the connection is used again."""
+    handed, out = queue.Queue(2), []
+
+    def pulled():
+        while (b := handed.get()) is not None:
+            if isinstance(b, BaseException):
+                raise b
+            yield b
+
+    def ingest():
+        try:
+            out.append(c.adbc_ingest("_stage", pa.RecordBatchReader.from_batches(batches.schema, pulled()),
+                                     mode="append", temporary=True))
+        except BaseException as e:
+            out.append(e)
+
+    def hand(item):  # False once the ingest has ended, which then takes nothing more from the queue
+        while thread.is_alive():
+            with contextlib.suppress(queue.Full):
+                return handed.put(item, timeout=0.1) or True
+        return False
+    thread, end, read = threading.Thread(target=ingest, daemon=True), None, False
+    while True:  # nothing leaves while the ingest writes on the connection that fail() uses next
+        try:
+            if not read:
+                read = True
+                thread.start()
+                for b in batches:
+                    if not hand(b):  # the target refused a row, or its connection is lost
+                        break
+            elif isinstance(end, KeyboardInterrupt) and thread.is_alive():
+                with contextlib.suppress(Exception):  # outside the main thread the driver cancels nothing on SIGINT
+                    c.adbc_cancel()
+            hand(end)  # None at the end, else what ended the reading, which the ingest raises in its stream
+            if thread.ident:  # started
+                thread.join()
+            break
+        except BaseException as e:  # SIGINT too, raised once the ingest has ended (normally, if it had its end)
+            end = e
+    if out and isinstance(out[0], BaseException):
+        raise out[0]
+    if end is not None:
+        raise end
+    return out[0]
 
 
 def without_nul(batches, raised):
@@ -768,10 +823,9 @@ def diff(conn, t, staged, mirror, plan):
         return {"inserted": int(inserted), "updated": 0, "deleted": int(deleted)}
     first = quote(read.get(t["key"][0], t["key"][0]))
     on = " AND ".join(f"s.{quote(k)} = m.{quote(read.get(k, k))}" for k in t["key"])
-    if not mirror or plan["key"].get("by") == "definition":  # under another key: every old row goes, every new comes
-        old = f"SELECT 'D'::text, {m} FROM ONLY {t['mirror']} m UNION ALL " if mirror else ""
+    if plan["key"].get("by") == "definition":  # under another key: every old row goes, every new comes
         sql(conn, f"CREATE TEMP TABLE _diff (_op, {', '.join(quote(c) for c, _ in columns)}) AS "
-                  f"{old}SELECT 'I'::text, {s} FROM _stage s")
+                  f"SELECT 'D'::text, {m} FROM ONLY {t['mirror']} m UNION ALL SELECT 'I'::text, {s} FROM _stage s")
     else:
         sql(conn, f"""CREATE TEMP TABLE _diff (_op, {', '.join(quote(c) for c, _ in columns)}) AS
             SELECT 'D'::text AS _op, {m} FROM ONLY {t['mirror']} m WHERE NOT EXISTS (SELECT FROM _stage s WHERE {on})
@@ -811,11 +865,10 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     if t["long"]:  # the rows of the mirror and the change log, under the lock that load() named
         say(long=t["long"])
     if new:  # created inside publishing, so a mirror never exists empty
-        key = f", PRIMARY KEY ({', '.join(quote(k) for k in t['key'])})" if t["key"] else ""
-        sql(conn, f"CREATE TABLE {t['mirror']} (LIKE _stage{key})")
+        sql(conn, f"CREATE TABLE {t['mirror']} (LIKE _stage)")
     else:
         add_columns(conn, t["mirror"], staged, [(moved.get(n, n), type) for n, type in mirror if n not in plan["gone"]])
-    if t["key"] and plan["key"].get("by") != "definition":
+    if t["key"] and not new and plan["key"].get("by") != "definition":
         on = " AND ".join(f"d.{quote(k)} = m.{quote(k)}" for k in t["key"])
         kept = ""
         if plan["gone"]:  # a row that differs only in a column that went keeps its place in the mirror (story 5)
@@ -855,10 +908,11 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         if counts["inserted"]:
             sql(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series(1, {n}) AS _g({i}) WHERE {n} > 0")
     else:  # a first run, a widened column, more than half gone without a key, or under another key (decision 54): replaced as a whole
-        deleted = rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
+        deleted = 0 if new else rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
         counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _stage"),
                   "updated": 0, "deleted": deleted}
-    if t["key"] and plan["key"]:  # once the old rows are gone, which may hold the new key twice
+    # once the old rows are gone, which may hold the new key twice; a new mirror's after its rows, which is faster
+    if t["key"] and (new or plan["key"]):
         sql(conn, f"ALTER TABLE {t['mirror']} ADD PRIMARY KEY ({', '.join(quote(k) for k in t['key'])})")
     if t["key"] and t["log"]:  # the change log's columns under the names the plan gave them
         write_log(conn, t, staged, [(moved.get(n, n), type) for n, type in log_columns], logged,

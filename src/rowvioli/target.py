@@ -35,6 +35,8 @@ SESSION = {"client_connection_check_interval": "2s", "tcp_keepalives_idle": "30"
            # what a database or role may have set differently and the program depends on
            "quote_all_identifiers": "off", "standard_conforming_strings": "on", "exit_on_error": "off",
            "default_transaction_isolation": "read committed", "idle_session_timeout": "0",
+           # the ANALYZE of _stage's key: unthrottled, and a sample of the size Postgres ships (30,000 rows)
+           "vacuum_cost_delay": "0", "default_statistics_target": "100",
            **{f"enable_{plan}": "on" for plan in ("hashjoin", "mergejoin", "nestloop", "sort", "hashagg", "tidscan",
                                                    "seqscan", "indexscan", "indexonlyscan", "bitmapscan", "material")}}
 

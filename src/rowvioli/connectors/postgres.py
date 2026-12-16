@@ -31,13 +31,15 @@ def read(connection, table, options):
     _pin(cur)
     name = ".".join(quote(p) for p in table.split("."))
     # the schema without running the query; each column is read as the type that arrives faithfully
-    columns = ", ".join(_read_as(f) for f in cur.adbc_execute_schema("SELECT * FROM " + name))
-    cur.execute(f"SELECT {columns} FROM {name}")
+    fields = cur.adbc_execute_schema("SELECT * FROM " + name)
+    cur.execute(f"SELECT {', '.join(_read_as(f) for f in fields)} FROM {name}")
     # the driver manager's own reader: an error while rows arrive keeps Postgres's SQLSTATE and fields, which decide
     # what of its message a reason shows (decision 54, item 8); fetch_record_batch() gives Arrow's, with the text alone,
     # which a reason would show. A private attribute: pyproject.toml keeps the driver manager below 2
     reader = cur._results.reader
-    schema = pa.schema([pa.field(f.name, _decimal(f)) if _is_numeric(f) else f for f in reader.schema])
+    # a numeric read as text has its type and typmod in the table's schema, a money read as numeric in the reader's
+    typed = [f if _is_numeric(f) else r for f, r in zip(fields, reader.schema)]
+    schema = pa.schema([pa.field(r.name, _decimal(f)) if _is_numeric(f) else r for f, r in zip(typed, reader.schema)])
 
     def batches():
         try:
@@ -49,7 +51,7 @@ def read(connection, table, options):
                                         f"timestamp{'tz' if c.type.tz else ''} of the target; cast it in a view of "
                                         "the source")
                 yield pa.record_batch([_cast(table, c, f) if _is_numeric(r) else c
-                                       for c, f, r in zip(b.columns, schema, reader.schema)], schema=schema)
+                                       for c, f, r in zip(b.columns, schema, typed)], schema=schema)
         finally:
             cur.close()
             conn.close()
@@ -60,15 +62,16 @@ def _cast(table, column, field):
     """A numeric's text as a decimal. Arrow's message for one that is none (`The string 'nan' is not a valid
     decimal256 number`) holds the value, which would end up in the status view and the log: the column instead, for
     any failed cast, so that no wording of Arrow's can show a value."""
+    column = getattr(column, "storage", column)  # a money arrives as the driver's numeric, its text in an extension
     digits = max(field.type.precision - field.type.scale, 0)
     try:
         # Arrow wraps a value of far more digits than the decimal holds without an error (1.5e400 arrived as 0); the
         # digits from the first that is not 0, since Postgres writes 0.12 for numeric(2,2)
-        if pc.any(pc.match_substring_regex(column.storage, rf"^-?0*[1-9]\d{{{digits}}}")).as_py():
+        if pc.any(pc.match_substring_regex(column, rf"^-?0*[1-9]\d{{{digits}}}")).as_py():
             raise pa.ArrowInvalid
-        return column.storage.cast(field.type)
+        return column.cast(field.type)
     except pa.ArrowInvalid:
-        odd = pc.any(pc.match_substring_regex(column.storage, "nan|inf", ignore_case=True)).as_py()
+        odd = pc.any(pc.match_substring_regex(column, "nan|inf", ignore_case=True)).as_py()
         has = ("NaN or Infinity, which no decimal holds" if odd else "a value of more than 38 digits before or after "
                "the point, the most a numeric without precision holds here")
         raise Exception(f"{table}: column {field.name} has {has}; cast it in a view of the source") from None
@@ -93,8 +96,12 @@ def tables(connection):
 def _read_as(field):
     """The column in the select list. `money` arrives as cents in an integer, so it is read as `numeric`. A type
     the driver cannot name arrives as its wire bytes (Arrow's opaque over binary), so it is read as text; an
-    array of such a type arrives as one text value, not as an array. Every other type is read as it is (measured in tests/test_run.py)."""
+    array of such a type arrives as one text value, not as an array. `numeric` is read as text, which costs the server less
+    than its binary form costs the driver; the text is the driver's but for NaN and Infinity (it wrote `nan`, `inf`),
+    and no setting changes it (lc_numeric shapes only to_char). Every other type is read as it is (measured in tests/test_run.py)."""
     column, type = quote(field.name), (field.metadata or {}).get(b"POSTGRESQL:type")
+    if type == b"numeric":
+        return f"{column}::text AS {column}"
     if type in (b"money", b"_money"):
         return f"{column}::numeric{'[]' if type == b'_money' else ''} AS {column}"
     item = field.type.value_type if pa.types.is_list(field.type) else field.type

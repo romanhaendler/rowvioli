@@ -433,6 +433,67 @@ Through the program, on Postgres 18 with `jit_above_cost = 0` and `work_mem` 1 G
 
 Not tried: any other Postgres version than 14 and 18.7 (15 to 17 and other 18 minors); which part of the JIT is at fault beyond `jit_expressions`; a table with other column types; another machine than this one. Single measurements.
 
+## 20. A grid of runs: where the time goes and what was made faster
+
+2026-12-16, `bench/grid.py`, the program as a real process per run, the seconds as the program reports them. Apple M2, 8 cores, 16 GB, macOS, Docker; one container per Postgres version (`postgres:16`, 16.16, and `postgres:18`, 18.7) with 2 CPUs and 4 GB, holding source and target, `autovacuum = off` so that whether a mirror has statistics is the grid's to say. Three shapes: `narrow`, the 16-column table of the experiments with 10⁶ rows and the key `id`; `keyless`, the same table without a key; `wide`, 300 columns (a `bigint` key, 99 `int`, 100 `numeric(12,2)`, 100 texts of 8 characters) with 100,000 rows. Three phases each: the first load, a run in which nothing changed, and a run after 1 % of the rows were updated, 0.1 % deleted and 0.1 % added. A fourth shape of 100 rows stands for the fixed cost of a run. Every cell is one run.
+
+**The settings of a server.** 34 profiles, each a fresh target database with the settings as `ALTER DATABASE ... SET`: memory (`work_mem` 64 kB to 1 GB, `temp_buffers`, `hash_mem_multiplier`, `maintenance_work_mem`), the planner's costs (`random_page_cost` 1 and 100, `seq_page_cost` 100, the CPU costs at 1, `effective_cache_size` 8 MB), parallel query off, free and forced, statistics (`default_statistics_target` 1 and 10000, a mirror analyzed after every run), logging (`log_statement = all`, `auto_explain` with `log_analyze`, `log_min_messages = debug2`, the tracking switches), `synchronous_commit`, `wal_compression`, `commit_delay`, the join and plan-cache switches, and the `enable_*` switches a session does not pin. Both versions ran side by side, so a cell is good for a factor, not for a second: a profile is a finding from 1.3 times the default.
+
+- **No setting but two made a run of 10⁶ rows markedly slower.** Every other profile stayed within the spread of the default (about ±20 % with the two grids side by side).
+- **`work_mem = 64kB` with `hash_mem_multiplier = 1` on Postgres 18:** the check for a key that occurs twice (`SELECT 1 FROM _stage GROUP BY <key> HAVING count(*) > 1 LIMIT 1`) took 5.4 to 7.6 s instead of 0.4 s, and a run of the narrow table 1.6 to 1.9 times the default. `_stage` has no statistics, the planner expects 67 groups and takes a HashAggregate, which spills into 999,540 batches. By hand: 64 kB with the multiplier 2, or 256 kB with 1, take 0.5 s; after `ANALYZE _stage (id)` (60 ms) the planner sorts and the check takes 0.3 s, and under the default settings 0.27 s instead of 0.39 s. On Postgres 16 the same profile took 1.3 s for the check.
+- **`commit_delay = 100000` with `commit_siblings = 0`:** a run of 100 rows takes 1.4 to 2.2 s instead of 0.4 s, since every statement that writes waits for the delay. A run of 10⁶ rows does not notice. Only a superuser sets it, a session cannot take it back, and nothing was changed.
+- Under `work_mem = 64kB` the comparison itself takes 2 to 2.5 times as long on Postgres 16 (2.8 s against 1.1 s narrow, 5.2 s against 2.0 s wide): the hash join spills. That is what the setting asks for.
+
+**Where the time goes** (the unchanged program, alone on the machine, Postgres 16, default profile; the steps are the server's time for the statement, from `pg_stat_statements`):
+
+| Run | Whole run | Staging (read and write) | Comparison | Publishing | Other statements |
+|---|---|---|---|---|---|
+| narrow, first load | 9.1 s | 4.3 s | 0.5 s | 3.1 s | 0.8 s |
+| narrow, nothing changed | 6.8 s | 4.1 s | 1.4 s | 0 | 0.5 s |
+| narrow, 1 % changed | 6.4 s | 4.2 s | 1.1 s | under 0.1 s | 0.7 s |
+| keyless, nothing changed | 7.1 s | 4.1 s | 2.6 s | 0 | under 0.1 s |
+| wide, first load | 13.1 s | 8.3 s | 0.9 s | 3.3 s | 0.2 s |
+| wide, nothing changed | 11.5 s | 8.4 s | 2.0 s | 0 | 0.2 s |
+
+Staging is 60 to 75 % of every run. A profile of the run process (cProfile, narrow, nothing changed, 6.3 s): 2.0 s inside the connector reading the source and 2.1 s inside the driver writing the `COPY`, one after the other in one thread. The other statements of a keyed run are the check for a key that occurs twice (0.4 to 0.5 s) and the one for a null key (0.1 s). Of a first load's publishing, the insert into the mirror takes 2.1 to 3.4 s for 10⁶ rows, with the primary key filled row by row and the rows copied into `_diff` before.
+
+**What was tried, by hand in one session on the narrow table**, each twice:
+
+| Variant | Before | After | Taken |
+|---|---|---|---|
+| The source read in one thread, the `COPY` written in another, a queue of two batches between them: staging alone | 4.4 s | 3.3 s | yes |
+| The same, wide table | 9.1 s | 6.6 to 7.3 s | yes |
+| First load: the mirror without its key, `INSERT ... FROM _stage`, the primary key after it, against `_diff`, its count and the insert into a mirror with the key | 5.4 s | 3.1 s | yes |
+| `numeric` selected as text: 100 columns `numeric(12,2)`, 100,000 rows, the read alone through the driver (the server's own `COPY` of them: 1.66 s binary, 0.46 s text) | 2.9 s | 2.0 s | yes |
+| `ANALYZE` of the key columns of `_stage` before the key checks | see above | | yes |
+| The comparison as one `FULL JOIN` instead of an anti join and a left join | 1.35 s | 1.18 s | no: 3 % of a run, at the core of the comparison |
+| `ANALYZE _stage` (all columns) before the comparison | 1.40 s | 1.40 s | no |
+| `work_mem = 256MB` for the comparison | 1.35 s | 1.10 s | no: a server's memory is not the program's to take |
+
+The read of the wide table by column type, through the driver, 100,000 rows: 99 `int` 1.85 s, 100 `numeric(12,2)` 2.92 s, 100 texts 2.08 s, all 300 together 6.2 s (6.7 s through the connector, of which 0.5 s is the cast of the numerics to decimals).
+
+**Before and after**, the program at 0.9.1 and at 0.9.2, each alone on the machine, seconds of the whole run as the program reports them, default profile:
+
+| Run | 0.9.1, Postgres 16 | 0.9.2, Postgres 16 | 0.9.1, Postgres 18 | 0.9.2, Postgres 18 |
+|---|---|---|---|---|
+| narrow, first load | 9.1 | 6.0 | 8.8 | 5.7 |
+| narrow, nothing changed | 6.8 | 5.7 | 6.8 | 5.8 |
+| narrow, 1 % changed | 6.4 | 5.2 | 6.3 | 5.1 |
+| keyless, first load | 5.3 | 3.9 | 5.4 | 4.0 |
+| keyless, nothing changed | 7.1 | 5.8 | 8.2 | 5.8 |
+| keyless, 1 % changed | 7.1 | 6.0 | 8.6 | 5.6 |
+| wide, first load | 13.1 | 8.2 | 15.3 | 8.0 |
+| wide, nothing changed | 11.5 | 6.9 | 13.1 | 7.7 |
+| wide, 1 % changed | 10.3 | 6.6 | 11.6 | 7.1 |
+| 100 rows, nothing changed | 0.4 | 0.4 | 0.4 | 0.4 |
+| narrow, nothing changed, `work_mem = 64kB`, `hash_mem_multiplier = 1` and the smallest `temp_buffers` | 8.7 | 6.3 | 11.4 | 5.2 |
+
+Staging fell from 4.1 to 4.3 s to 2.8 to 2.9 s on the narrow table and from 8.3 to 10.2 s to 5.0 to 5.3 s on the wide one. The counts of every run are the same in both versions. Under 0.9.2 the profiles `default_statistics_target = 10000` and `vacuum_cost_delay = 100ms` with `vacuum_cost_limit = 1`, which would shape the new `ANALYZE`, stay at the default's times: a session pins both.
+
+**A run of 100 rows** takes 0.17 s inside the process, 0.09 s of it the two connections the driver opens and 0.06 s the run's 58 statements; importing the program costs another 0.1 s, most of it pyarrow and the driver. Nothing was changed there.
+
+Limitations: every cell is one run, the spread between two runs of a cell is about 10 % alone on the machine and 20 % with two grids side by side. Source and target share one container with 2 CPUs, so reading and writing compete for them; on two machines the overlap should gain more, which was not measured. Not measured: 10⁷ rows, the other connectors (the thread serves all of them, the text of `numeric` only `postgres`), a source on a real network, Postgres 14, 15, 17 and 19 in the grid (the tests ran on 16 and 18), and several runs at once.
+
 ## Summary
 
 | Claim | Evidence |
@@ -454,3 +515,4 @@ Not tried: any other Postgres version than 14 and 18.7 (15 to 17 and other 18 mi
 | A change of columns of a mirror of 500,000 rows locks out its readers for 1.4 to 3.4 s; under load no run failed on a lock and no reader waited longer than 0.32 s | experiment 17 |
 | A table without a key changed by the difference of two bags writes 4 kB of WAL when nothing changed and 21 % of a full replace when 1 % did, keeps its size where a replace doubles it or, under a held snapshot, adds the whole table per run; a run takes 1.7 times as long at 1 % changed and 6 times at 100 % | experiment 18 |
 | On Postgres 18 with `jit` on, the hash comparison of a table without a key takes quadratic time (30,000 rows 84 s); with `jit = off`, which a session of the program sets, about 600,000 rows take 3 s | experiment 19, by hand |
+| A run of 10⁶ rows of 16 columns takes 6.0 s for a first load and 5.7 s when nothing changed, 100,000 rows of 300 columns 8.2 s and 6.9 s, a sixth to 40 % less than before 0.9.2; of 34 setting profiles only a minimal `work_mem` with `hash_mem_multiplier = 1` on Postgres 18 made a run markedly slower, which an `ANALYZE` of the staging table's key columns ends | experiment 20 |

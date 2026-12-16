@@ -115,6 +115,24 @@ def test_a_connector_printing_to_stderr_and_stdout_leaks_nothing_and_disturbs_no
         assert leaks(erp, value, *out) == [], value
 
 
+def test_a_connector_is_called_read_and_closed_in_the_main_thread(erp):
+    """A connector may use a library bound to its thread (sqlite3), and SIGINT cancels a source's statement only there;
+    the target is written in a thread of its own."""
+    lab(erp, f'threads = "{erp.dir / "threads"}"')
+    ok(erp, "lab")
+    assert (erp.dir / "threads").read_text().splitlines() == [
+        "read MainThread", "batch MainThread", "batch MainThread", "batch MainThread", "closed MainThread"]
+
+
+def test_a_row_the_target_refuses_in_the_first_of_many_batches_ends_the_run_with_its_reason(erp):
+    lab(erp, "days = [-2000000000]")  # a date before 4713 BC
+    r = erp.run("run", "lab", timeout=30)
+    assert r.returncode == 1
+    assert erp.target("select reason from _rowvioli.runs") == [
+        ("numbers: column n has a value its type in the target, date, cannot hold (SQLSTATE 22008); cast it in a view "
+         "of the source or change it there",)]
+
+
 def test_key_rotation_with_old_and_new_private_key_in_the_file(erp):
     (erp.dir / "worker.key").rename(erp.dir / "old.key")
     (erp.dir / "worker.pub").rename(erp.dir / "old.pub")

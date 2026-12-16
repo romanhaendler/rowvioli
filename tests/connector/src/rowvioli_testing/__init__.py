@@ -3,9 +3,12 @@ column per key. With the option `fail` it raises with the connection,
 its values and the password of its URL (and of an ODBC `string`) in the message: `at_once` when called, `deep` from
 a nested call while the batches are read. With the option `odd` it delivers what the contract does not allow: `list`
 a list for a batch, `schemas` two batches of two schemas. With the option `print` it writes the connection to stderr, as a chatty
-driver might, and a progress bar to stdout, as DuckDB does."""
+driver might, and a progress bar to stdout, as DuckDB does. With the option `threads` it writes the thread that calls it,
+reads each batch and closes it to the file it names. With the option `days` it delivers them as dates, days since 1970,
+in each of 1000 batches."""
 import os
 import re
+import threading
 from urllib.parse import unquote
 
 import pyarrow as pa
@@ -28,6 +31,11 @@ def read(connection, table, options):
         options = {**options, "rows": options["columns"]}
     if options.get("nothing"):  # not even a batch with the columns
         return iter(())
+    if "threads" in options:
+        said(options["threads"], "read")
+        return watched(options["threads"])
+    if "days" in options:  # one before 4713 BC is a value the target refuses
+        return (pa.record_batch({"n": pa.array(options["days"], pa.date32())}) for _ in range(1000))
     return batches(connection, options)
 
 
@@ -43,6 +51,20 @@ def batches(connection, options):
     yield pa.record_batch({"n": options.get("rows", [1, 2, 3])})
     if options.get("fail") == "deep":
         leak(connection)
+
+
+def watched(path):
+    try:
+        for n in range(3):
+            said(path, "batch")
+            yield pa.record_batch({"n": [n]})
+    finally:
+        said(path, "closed")
+
+
+def said(path, what):
+    with open(path, "a") as f:
+        f.write(f"{what} {threading.current_thread().name}\n")
 
 
 def leak(connection):

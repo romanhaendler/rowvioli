@@ -52,6 +52,28 @@ def test_a_check_fails_the_run_and_leaves_the_mirror_unchanged(erp, change, expe
     assert rows(erp.target, MIRROR) == before
 
 
+def test_a_key_that_occurs_twice_fails_a_first_load_before_its_mirror_exists(erp):
+    erp.source("alter table customers drop constraint customers_pkey")  # the mirror's primary key comes after its rows
+    erp.source("insert into customers values (1, 'Anna2', null)")
+    assert failed(erp) == ('a key combination of ("customer_no") occurs twice in the source: make it unique there, or '
+                           "give the table a key that identifies a row")
+    assert erp.target("select to_regclass('raw_erp.customers')") == [(None,)]
+
+
+def test_a_run_has_statistics_of_the_key_alone_before_it_looks_for_a_key_that_occurs_twice(erp):
+    """Without them Postgres 18 under a small work_mem hashed the key and spilled a batch per row: seen from a trigger
+    on the mirror, which runs in the run's session."""
+    ok(erp)
+    erp.target("create table public.seen (attname name)")
+    erp.target("create function note() returns trigger language plpgsql as $$ begin insert into public.seen select "
+               "attname from pg_catalog.pg_stats where tablename = '_stage'; return null; end $$")
+    erp.target("create trigger note after insert on raw_erp.customers for each statement execute function note()")
+    erp.source("insert into customers values (4, 'Dora', null)")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert erp.target("select attname::text from public.seen") == [("customer_no",)]
+
+
 def test_another_key_that_does_not_identify_a_row_fails_the_run_and_leaves_the_mirror_unchanged(erp):  # story 22
     ok(erp)
     before = rows(erp.target, MIRROR)
