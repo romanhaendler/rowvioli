@@ -172,3 +172,58 @@ nothing, a table without a key too; an `xml`, a `box`, a `citext`, an enum and a
 Safe are the built-in types with a default btree operator class whose equality is identity: `inet`, `cidr`,
 `macaddr`, `macaddr8`, `bit`, `varbit`, `timetz`, `tsvector`, `tsquery`, `pg_lsn`, `xid8`, the ranges and
 multiranges of built-in types.
+
+## Validation of 2026-12-16: what held, and what this spec had wrong
+
+Every assumption above was put to an experiment at the driver (Postgres 16, and 14 and 19 where said). Where a
+line here contradicts a section above, this line holds.
+
+Held:
+
+- **An existing array column sees no change.** 27 array types, loaded as the driver's lists (today) and through
+  text into the type the lists made: every value equal and of the same text, with the source in `Europe/Berlin`
+  and `bytea_output = escape`, the target in `DateStyle = German, DMY`, `IntervalStyle = sql_standard`,
+  `Asia/Kolkata`. Intervals of mixed sign, timestamps before Christ and with an offset of seconds (1800) among them.
+  So the target needs no further pin for the cast, and the source none beyond `PINNED`.
+- **Between versions.** 37 types, source 19 into target 14, 14 into 19, 16 into 19, 19 into 16: all equal.
+- **A numeric as text is not slower**, measured with the connector's real path of today (text, Arrow's cast to a
+  decimal, the driver's decimal) against text and the cast in the target, a million rows, median of four:
+  four `numeric(p,s)` of seven columns 2.76 s against 2.47 s; one `numeric(12,2)` of eight columns 2.31 s
+  against 2.42 s (the rewrite of `_stage` for one column: 4 % more); two unconstrained numerics of four columns
+  2.72 s against 1.57 s.
+- **The placeholder for infinity** gives the source's rows under `Asia/Kolkata` and `America/St_Johns`; compare
+  with typed literals, `timestamp '294247-01-10 04:00:54.775807'` and `timestamptz '... 04:00:54.775807+00'`.
+- **Equality is identity in the list of types**, searched with pairs of other spellings: the one pair equal with
+  another text is `numrange '[1,2]'` and `'[1.0,2.00]'`, as for a numeric. Each type takes a primary key.
+- **The modifier is in the catalogue**, for a view's column too (`format_type(atttypid, atttypmod)` by
+  `$1::regclass`, names with a space and a point); a view's expression is a plain `numeric`.
+- **A type's text can be checked** with `to_regtype`, null for what is none.
+
+Wrong, and now so:
+
+1. **Which columns are arrays.** Those whose type the driver names with a leading underscore. `int2vector` and
+   `oidvector` are read as lists too, their text is no array's: they stay as they are.
+2. **The mirror's type of an array** is the type the driver's list made, read off the list's Arrow type (the table
+   under "Which type the mirror gets" lists them; an enum's and `name`'s and `"char"`'s array is `text[]`), but
+   for `numeric` and `money`. So the rule needs no list of element types.
+3. **`oid`.** The driver reads it as a signed 32-bit integer: `4000000000` arrives as `-294967296` today, single
+   and in an array, in a run that ends `ok`. A single `oid` is read as `bigint` (an existing `integer` column keeps
+   its type while the values fit, decision 54); an `oid[]` goes through text as `bigint[]`, which for an existing
+   `integer[]` is another family.
+4. **No modifier but a numeric's.** `bit(n)` and `varbit(n)` arrive as `bit varying`, `timetz(p)` as `timetz`:
+   `bit` without a modifier is `bit(1)`, and a cast to it cuts without an error, so a widening to "the type without
+   its modifier" must never meet it. A numeric's modifier the target of Postgres 14 cannot have (a negative scale,
+   a scale above the precision) is left out, as `stage()` does today.
+5. **A cast that fails names its column.** Postgres names neither column nor row (`value "4000000000" is out of
+   range for type integer`, 22003, no column in the details), and the message holds a value: the run finds the
+   column (each alone, under a savepoint) and says it with the type, the value withheld.
+6. **A table without a change log stops once.** Decision 54 lets a column of another family go and come back only
+   with a change log. A table without a key, or with `log = false`, that holds a `numeric[]`, a `money[]`, an
+   `oid[]` or one of the listed types stops at its first run after the upgrade, with the `DROP COLUMN` in its
+   reason, until a person runs it. The changelog says so first, with a query that lists such columns of the
+   mirrors before the upgrade. Whether the run converts such a column in place instead is the owner's decision
+   (open on 2026-12-16).
+
+Not validated: a whole run of rowvioli through the new path (the tests of the implementation do that); a pooler
+between rowvioli and the source; the space the rewrite of `_stage` takes for a table of many gigabytes (it holds
+the table twice for a moment, as it does today for `json` and unconstrained numerics); Postgres 15, 17 and 18.
