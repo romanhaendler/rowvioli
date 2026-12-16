@@ -103,7 +103,7 @@ def test_a_consumers_check_that_a_widening_breaks_is_named_and_one_whose_functio
     # a function that finds its table on the search path, as a consumer writes it; Postgres checks it again on a widening
     erp.target("create table public.allowed (n int); insert into public.allowed values (1);"
                "create function public.known(numeric) returns boolean language plpgsql as "
-               "$$ begin return exists (select from allowed); end $$;"
+               "$$ begin return exists (select from public.allowed); end $$;"
                "alter table raw_erp.prices add constraint k check (known(price))")
     erp.source("alter table prices alter price type numeric(12, 4)")
     erp.source("insert into prices values (2, 1.2345, 1.00)")

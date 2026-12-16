@@ -76,7 +76,7 @@ def test_a_table_of_which_more_than_half_of_the_rows_change_is_replaced_as_a_who
 def test_a_consumers_row_trigger_fires_for_the_rows_that_changed(bag):
     bag.target("create table calls (op text)")
     bag.target("create function note() returns trigger language plpgsql as "
-               "$$ begin insert into calls values (tg_op); return null; end $$")
+               "$$ begin insert into public.calls values (tg_op); return null; end $$")
     bag.target("create trigger note after insert or delete on raw_erp.bag for each row execute function note()")
     rerun(bag)
     assert bag.target("select * from calls") == []
@@ -90,7 +90,7 @@ def test_a_run_switches_jit_off_for_its_session_although_the_database_says_on(ba
     bag.target(f"alter database {bag.target('select current_database()')[0][0]} set jit = on")
     bag.target("create table seen (jit text)")
     bag.target("create function note() returns trigger language plpgsql as "
-               "$$ begin insert into seen values (current_setting('jit')); return null; end $$")
+               "$$ begin insert into public.seen values (current_setting('jit')); return null; end $$")
     bag.target("create trigger note after insert on raw_erp.bag for each row execute function note()")
     bag.source("insert into bag values (101, 'new')")
     rerun(bag)
@@ -100,7 +100,7 @@ def test_a_run_switches_jit_off_for_its_session_although_the_database_says_on(ba
 def test_a_consumers_statement_trigger_fires_only_for_the_statements_a_run_sends(bag):
     bag.target("create table calls (op text)")
     bag.target("create function note() returns trigger language plpgsql as "
-               "$$ begin insert into calls values (tg_op); return null; end $$")
+               "$$ begin insert into public.calls values (tg_op); return null; end $$")
     bag.target("create trigger note after insert or delete on raw_erp.bag for each statement execute function note()")
     rerun(bag)
     assert bag.target("select * from calls") == []
@@ -290,7 +290,7 @@ def test_a_table_that_inherits_from_the_mirror_does_not_change_what_a_run_finds(
 
 def test_a_consumers_row_trigger_on_insert_sees_the_planner_settings_the_session_began_with(bag):
     bag.target("create table seen (hash text, merge text)")
-    bag.target("create function note() returns trigger language plpgsql as $$ begin insert into seen values "
+    bag.target("create function note() returns trigger language plpgsql as $$ begin insert into public.seen values "
                "(current_setting('enable_hashjoin'), current_setting('enable_mergejoin')); return null; end $$")
     bag.target("create trigger note after insert on raw_erp.bag for each row execute function note()")
     bag.source("delete from bag where a <= 3; insert into bag values (101, 'new')")

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.1 (2026-12-16)
+
+A run no longer depends on the settings a server, a database or a role carries: every session of rowvioli pins what the program counts on. Found by loading under 64 setting profiles on Postgres 15 to 19.
+
+Changed (a working set-up can notice these):
+
+- Every session in the target runs with `search_path = pg_catalog, pg_temp`, as Postgres's own maintenance commands do since 17. A consumer's trigger on a mirror runs in the session of the run, as does a function in a check constraint, a default, an index or a policy of a mirror: one that names a table or function of another schema without the schema now fails the run. Name the schema, or give the function its own path (`ALTER FUNCTION .. SET search_path = ..`).
+- A session of a Postgres source reads with `DateStyle` ISO, `IntervalStyle` `postgres` and `extra_float_digits` 1. A column of a type that is read as text (a range, an array of ranges) is written again once where the source role had another format.
+- A worker's role that carries `session_replication_role = replica` and may not change it is refused at the connection, with the statement that lifts it.
+
+Fixed:
+
+- Security: with the default `search_path`, a function that another role had created in `public` under the name of a catalog function with other argument types (`col_description(oid, smallint)`) ran with the rights of the worker's role, in a run that ended `ok`.
+- Security: with `pg_temp` named last in the `search_path`, a table `_diff` or `_stage` in a schema before it took the place of the run's temporary table: a mirror that differed from its source was reported `ok`.
+- Security: under server messages in another language than English (`lc_messages`), the reason of a failed run could show a row's value that a consumer's trigger had raised. A message the program cannot read is now withheld with its SQLSTATE; a session in the target sets `lc_messages = 'C'` where its role may. A source read through ODBC gives no such sign and is as before.
+- Pruning under `log_keep` removed versions still within it, on Postgres 15 to 17 under a `DateStyle` other than ISO with a `TimeZone` whose abbreviation means another zone by default (`Asia/Shanghai`: 14 hours too many, `Asia/Kolkata`: 3.5).
+- `quote_all_identifiers = on`: on a Postgres source every column of the mirror became `bytea` in runs that ended `ok`; on the target `init` failed, and a run ended with a traceback.
+- Runs that took until `max_seconds`: the delete of a table without a key under `enable_tidscan = off` or a high `random_page_cost`, the comparison of a table with a key under `enable_hashjoin = off` with `enable_mergejoin = off`, publishing under `enable_indexscan = off` with `enable_bitmapscan = off` on Postgres 19. The sessions keep every plan method available.
+- `default_transaction_isolation = 'serializable'` or a `lock_timeout` on the server let `run --slots N` load one table and end the other run processes before they claimed anything.
+- `idle_session_timeout` and `transaction_timeout` ended a run with `connection to the target lost` while the source produced its rows, and `exit_on_error = on` did so with every error the program goes on from. A `transaction_timeout` on a Postgres source now names itself in the reason.
+- `standard_conforming_strings = off`: a comment on a column of a history view that ends in a backslash failed the table in every later run; `rowvioli list` hid a schema of a Postgres source.
+- A worker's role whose name needs quotes (`Worker`, `etl.user`) failed every run that changed columns.
+
 ## 0.9.0 (2026-12-16)
 
 Fixed:

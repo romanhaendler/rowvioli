@@ -1,4 +1,5 @@
 """The control connection to the target: keepalive, schema version, SQL (decision 28: ADBC only)."""
+import contextlib
 import os
 import re
 from importlib.resources import files
@@ -26,7 +27,16 @@ SESSION = {"client_connection_check_interval": "2s", "tcp_keepalives_idle": "30"
            "client_encoding": "UTF8",
            # Postgres 18 with jit on ran the hash comparison of a table without a key in quadratic time; no statement
            # of rowvioli gains from JIT (docs/measurements.md 19)
-           "jit": "off"}
+           "jit": "off",
+           # the program's own names win over a role's: with the default path another role's public.col_description or
+           # public.generate_series ran as the worker, and a public._diff shadowed a temp table (what Postgres does
+           # for maintenance commands since 17). set_config reads it as a list; SET with a quoted string would not
+           "search_path": "pg_catalog, pg_temp",
+           # what a database or role may have set differently and the program depends on
+           "quote_all_identifiers": "off", "standard_conforming_strings": "on", "exit_on_error": "off",
+           "default_transaction_isolation": "read committed", "idle_session_timeout": "0",
+           **{f"enable_{plan}": "on" for plan in ("hashjoin", "mergejoin", "nestloop", "sort", "hashagg", "tidscan",
+                                                   "seqscan", "indexscan", "indexonlyscan", "bitmapscan", "material")}}
 
 # what a worker may start and a run may claim, asked with the same counts by both (decision 34)
 CLAIMABLE = files(__package__).joinpath("sql/claimable.sql").read_text()
@@ -56,6 +66,25 @@ def check_address(url, name="ROWVIOLI_TARGET_URL", way=""):
         raise SystemExit(f"{name}: the password holds a / or ?, which must be percent-encoded (%2F, %3F){way}")
 
 
+def unquoted(url, **options):
+    """A connection to Postgres, a target or a source, with quote_all_identifiers off from its start: on, it breaks
+    the driver's type lookup, which runs before any SET, and every column arrived as bytea. A connection with options
+    of its own keeps them, and one that fails with the startup option is tried without: a pooler may refuse it."""
+    if re.search(r"options\s*=", url):
+        return adbc.connect(url, **options)
+    option = ("&" if "?" in url else "?") + "options=-c%20quote_all_identifiers%3Doff" if "://" in url else \
+        " options='-c quote_all_identifiers=off'"
+    try:
+        return adbc.connect(url + option, **options)
+    except adbc.Error:
+        return adbc.connect(url, **options)  # its error is the one to show: the connection as it was given
+
+
+# a wait for one of the program's own advisory locks is not the role's lock_timeout to end: with one on the server
+# all but one run process of `run --slots N` ended before they claimed anything (local: gone with the transaction)
+UNBOUNDED = "set_config('lock_timeout', '0', true)"
+
+
 def connect(init=False, versioned=True, pooler=True):
     """Opens the control connection and refuses a target without `_rowvioli` or with another schema version.
     With init=True a missing `_rowvioli` is created instead. With versioned=False only the status view must
@@ -66,18 +95,35 @@ def connect(init=False, versioned=True, pooler=True):
         raise SystemExit("ROWVIOLI_TARGET_URL is not set")
     check_address(url)
     url += ("&" if "?" in url else "?") + KEEPALIVE
-    conn = adbc.connect(url, autocommit=True)
+    conn = unquoted(url, autocommit=True)
     pooled = False
     try:
-        for name, value in SESSION.items():
-            sql(conn, f"SET {name} = '{value}'")
+        # one statement for all settings; transaction_timeout only exists since Postgres 17 (CASE skips the call)
+        calls = ", ".join(f"set_config('{name}', '{value}', false)" for name, value in SESSION.items())
+        # the first two columns say whether the next two settings differ (the calls do not touch them)
+        row = sql(conn, f"SELECT current_setting('lc_messages') <> 'C', current_setting('session_replication_role') "
+                        f"<> 'origin', {calls}, CASE WHEN current_setting('server_version_num')::int >= 170000 "
+                        "THEN set_config('transaction_timeout', '0', false) END")[0]
+        # a role may not be allowed to set these two: messages in another language only cost the readable errors
+        # (which fail closed elsewhere), but a replica role hides a run's writes from a consumer's keys and triggers
+        if row[0]:
+            with contextlib.suppress(adbc.Error):
+                sql(conn, "SELECT set_config('lc_messages', 'C', false)")
+        if row[1]:
+            try:
+                sql(conn, "SELECT set_config('session_replication_role', 'origin', false)")
+            except adbc.Error:
+                raise SystemExit("session_replication_role is not origin for this role and cannot be set: under "
+                                 "replica a consumer's foreign keys and triggers on a mirror would not see what a run "
+                                 "writes; ALTER ROLE <role> RESET session_replication_role (or IN DATABASE) lifts "
+                                 "it") from None
         if pooler:
             # Postgres gives every connection a server process of its own for its life. A pooler in transaction mode
             # hands one to whichever client asks next: an idle one hands this connection's to the next client too, a
             # busy one moves this connection between two transactions (decision 55)
             [(pid,)] = sql(conn, "SELECT pg_backend_pid()")  # one transaction each (autocommit)
             try:
-                other = adbc.connect(url, autocommit=True)
+                other = unquoted(url, autocommit=True)
             except adbc.Error:  # a server or pooler with no connection to spare, which one command needs: not asked
                 other = None
             if other:
@@ -96,7 +142,7 @@ def connect(init=False, versioned=True, pooler=True):
             raise SystemExit(NO_SCHEMA)
         return conn
     if init:  # a second init waits for the first and reads the version it left (init containers on replicas)
-        sql(conn, "SELECT pg_advisory_lock(hashtext('_rowvioli'))")
+        sql(conn, f"SELECT {UNBOUNDED}, pg_advisory_lock(hashtext('_rowvioli'))")
     version = None
     try:
         if sql(conn, "SELECT to_regclass('_rowvioli.meta') IS NOT NULL")[0][0]:
