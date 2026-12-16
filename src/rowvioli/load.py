@@ -381,7 +381,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
     if key:
         names = ", ".join(quote(k) for k in key)
         # without statistics the planner expects few keys and hashes them, which spills a batch per row under a small work_mem
-        sql(conn, f"ANALYZE _stage ({names})")
+        sql(conn, f"ANALYZE _stage ({', '.join(quote(k) for k in dict.fromkeys(key))})")  # a key may name one twice
         if sql(conn, f"SELECT 1 FROM _stage WHERE {' OR '.join(quote(k) + ' IS NULL' for k in key)} LIMIT 1"):
             # a source without a catalog delivers a field its data lack, or name otherwise, as null
             missing = " or missing from its data, where it may be named otherwise, also in case" if t["catalog"] else ""
@@ -699,7 +699,7 @@ def aside(c, batches):
     connector may use a library bound to its thread (sqlite3), and SIGINT cancels the source's statement only here.
     What ends the reading here, the connector's exception or SIGINT, is raised in the ingest's stream, as when the
     driver read it itself, so that the driver ends the COPY before the connection is used again."""
-    handed, ended, out = queue.Queue(2), threading.Event(), []
+    handed, out = queue.Queue(2), []
 
     def pulled():
         while (b := handed.get()) is not None:
@@ -713,30 +713,31 @@ def aside(c, batches):
                                      mode="append", temporary=True))
         except BaseException as e:
             out.append(e)
-        finally:
-            ended.set()
 
     def hand(item):  # False once the ingest has ended, which then takes nothing more from the queue
-        while not ended.is_set():
+        while thread.is_alive():
             with contextlib.suppress(queue.Full):
                 return handed.put(item, timeout=0.1) or True
         return False
-    thread = threading.Thread(target=ingest, daemon=True)
-    thread.start()
-    end = None
-    try:
-        for b in batches:
-            if not hand(b):  # the target refused a row, or its connection is lost
-                break
-    except BaseException as e:
-        end = e
-    while thread.is_alive():  # the end goes through: the ingest takes from the queue until it, or has ended
+    thread, end, read = threading.Thread(target=ingest, daemon=True), None, False
+    while True:  # nothing leaves while the ingest writes on the connection that fail() uses next
         try:
-            hand(end)
-            thread.join()
-        except BaseException as e:  # SIGINT while it waits: the ingest ends with it
+            if not read:
+                read = True
+                thread.start()
+                for b in batches:
+                    if not hand(b):  # the target refused a row, or its connection is lost
+                        break
+            elif isinstance(end, KeyboardInterrupt) and thread.is_alive():
+                with contextlib.suppress(Exception):  # outside the main thread the driver cancels nothing on SIGINT
+                    c.adbc_cancel()
+            hand(end)  # None at the end, else what ended the reading, which the ingest raises in its stream
+            if thread.ident:  # started
+                thread.join()
+            break
+        except BaseException as e:  # SIGINT too, raised once the ingest has ended (normally, if it had its end)
             end = e
-    if isinstance(out[0], BaseException):
+    if out and isinstance(out[0], BaseException):
         raise out[0]
     if end is not None:
         raise end

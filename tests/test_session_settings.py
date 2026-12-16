@@ -6,6 +6,7 @@ from test_keyless import bag, erp, rerun  # noqa: F401  (fixtures)
 HOSTILE = {"default_transaction_isolation": ("serializable", "read committed"),
            "lock_timeout": ("1ms", "1ms"), "idle_session_timeout": ("1s", "0"), "exit_on_error": ("on", "off"),
            "quote_all_identifiers": ("on", "off"), "standard_conforming_strings": ("off", "on"),
+           "vacuum_cost_delay": ("50", "0"), "default_statistics_target": ("10000", "100"),
            "enable_tidscan": ("off", "on"), "enable_hashjoin": ("off", "on"), "enable_mergejoin": ("off", "on"),
            "search_path": ('"$user", public, pg_temp', "pg_catalog, pg_temp")}
 
