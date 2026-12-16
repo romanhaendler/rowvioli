@@ -17,12 +17,16 @@ MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _
 
 # docs/target.md "Failures": a dead client or network is noticed by Postgres within seconds to a minute. The URL's
 # keepalive is libpq's, so the worker notices a dead server; SESSION is the server's, so Postgres notices a dead worker
-# and frees its locks (measured: 62 s after the network was cut, without it still held after 240 s)
+# and frees its locks (measured: 62 s after the network was cut, without it still held after 240 s). SESSION holds
+# the other settings of the session as well
 KEEPALIVE = "keepalives_idle=30&keepalives_interval=10&keepalives_count=3&tcp_user_timeout=60000"
 SESSION = {"client_connection_check_interval": "2s", "tcp_keepalives_idle": "30", "tcp_keepalives_interval": "10",
            "tcp_keepalives_count": "3", "tcp_user_timeout": "60000",
            # the driver reads and writes text as UTF8: in a LATIN1 database Müller was stored as MÃ¼ller
-           "client_encoding": "UTF8"}
+           "client_encoding": "UTF8",
+           # Postgres 18 with jit on ran the hash comparison of a table without a key in quadratic time; no statement
+           # of rowvioli gains from JIT (docs/measurements.md 19)
+           "jit": "off"}
 
 # what a worker may start and a run may claim, asked with the same counts by both (decision 34)
 CLAIMABLE = files(__package__).joinpath("sql/claimable.sql").read_text()

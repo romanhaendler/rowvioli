@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0 (2026-12-16)
+
+Fixed:
+
+- A table without a key on Postgres 18 with `jit = on` (the default) and a large `work_mem` ran until `max_seconds` (about 600,000 rows: 3 s on Postgres 14, no end after 180 s on 18). rowvioli now switches JIT off for its own sessions; nothing to configure. A consumer's trigger on a mirror runs in the session of the run, so it runs without JIT too ([measurements](docs/measurements.md#19-jit-and-the-comparison-of-a-table-without-a-key-on-postgres-18)).
+
 ## 0.8.0 (2026-12-15)
 
 Changed (a working set-up can notice these):

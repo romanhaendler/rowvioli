@@ -414,6 +414,25 @@ Replaced as a whole and with autovacuum in between, the file swings between once
 
 Limitations: every number is a single measurement. Not measured: a reader beside the runs, rows changed side by side, a bag series long enough for autovacuum, duplicates at 10⁷ rows, the forced TID scan at 100 % changed, and a whole run of the program, in which the read from the source comes on top on both sides.
 
+## 19. JIT and the comparison of a table without a key on Postgres 18
+
+2026-12-16, by hand, no script in `experiments/`. `postgres:18` (18.7) in Docker on arm64. The statement is the `CREATE TEMP TABLE _diff AS SELECT ... GROUP BY` over all columns of a table without a key. 46 columns, 32 of them `numeric` without precision in the statement run by hand and `numeric(7,5)` in the runs of the program, `work_mem` 1 GB, which makes the planner choose HashAggregate.
+
+| About 600,000 rows | Duration |
+|---|---|
+| Postgres 14, HashAggregate | 3.0 s |
+| Postgres 18, `jit = on` | cancelled after 180 s |
+| Postgres 18, `jit = off` | 3.1 s |
+| Postgres 18, `jit_expressions = off` | 3.0 s |
+| Postgres 18, `jit_tuple_deforming = off` | cancelled after 120 s |
+| Postgres 18, `enable_hashagg = off` (sort) | 6.9 s |
+
+With `jit_above_cost = 0` and `work_mem` 1 GB on Postgres 18 the time grows with the square of the rows: 3,000 rows 0.9 s (14 ms with `jit = off`), 30,000 rows 84 s, 60,000 rows cancelled after 100 s.
+
+Through the program, on Postgres 18 with `jit_above_cost = 0` and `work_mem` 1 GB: 0.8.0 loaded 30,000 rows in 1.6 s and its second run did not end within 60 s, in that statement, active, with no wait event. With `jit = off` set by the session the second run takes 1.4 s at 30,000 rows and 14.6 s at about 600,000 rows.
+
+Not tried: any other Postgres version than 14 and 18.7 (15 to 17 and other 18 minors); which part of the JIT is at fault beyond `jit_expressions`; a table with other column types; another machine than this one. Single measurements.
+
 ## Summary
 
 | Claim | Evidence |
@@ -434,3 +453,4 @@ Limitations: every number is a single measurement. Not measured: a reader beside
 | The first run after the upgrade reads a change log under two keys at about 0.6 s per million rows | experiment 16 |
 | A change of columns of a mirror of 500,000 rows locks out its readers for 1.4 to 3.4 s; under load no run failed on a lock and no reader waited longer than 0.32 s | experiment 17 |
 | A table without a key changed by the difference of two bags writes 4 kB of WAL when nothing changed and 21 % of a full replace when 1 % did, keeps its size where a replace doubles it or, under a held snapshot, adds the whole table per run; a run takes 1.7 times as long at 1 % changed and 6 times at 100 % | experiment 18 |
+| On Postgres 18 with `jit` on, the hash comparison of a table without a key takes quadratic time (30,000 rows 84 s); with `jit = off`, which a session of the program sets, about 600,000 rows take 3 s | experiment 19, by hand |
