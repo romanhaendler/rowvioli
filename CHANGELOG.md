@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.3 (2026-12-16)
+
+Fixed:
+
+- A `numeric` without precision, a `numeric` of more than 38 digits and a `money` of a Postgres source, and any decimal of more than 38 digits a connector delivers, were written into the target about a hundred times slower than other values: the driver takes about 100 µs for each such value. 200,000 rows with three such columns took 60 s and now take 2.2 s. The run hands these columns to the driver as text and makes them `numeric` in the target; the mirror holds the same values in the same form as before ([measurements](docs/measurements.md#21-a-grid-of-types-and-of-the-share-of-changed-rows)).
+
+Changed (a working set-up can notice these):
+
+- A run of a table with such a column rewrites its temporary staging table once, as a run of a table with a `json` column already did: for that moment the staging table takes about twice its size in the server's temporary space.
+- A run of a table with a key no longer looks up every updated row in the mirror a second time when the update found them all. A consumer's trigger on a mirror that deletes the row it is fired for, or changes its key, during the run's `UPDATE`, now has its way: before, the run inserted that row again and counted it twice.
+
 ## 0.9.2 (2026-12-16)
 
 A run is faster, with nothing to configure and the same result. Found by timing every step of a run over table shapes, phases and 35 setting profiles on Postgres 16 and 18 ([measurements](docs/measurements.md#20-a-grid-of-runs-where-the-time-goes-and-what-was-made-faster)). At 10⁶ rows of 16 columns a first load takes 6.0 s instead of 9.1 s and a run in which nothing changed 5.7 s instead of 6.8 s; at 100,000 rows of 300 columns 8.2 s instead of 13.1 s and 6.9 s instead of 11.5 s.

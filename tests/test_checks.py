@@ -11,7 +11,7 @@ from test_run import apply, definition, erp, ok, rows, run  # noqa: F401 (erp is
 
 def failed(rv, *args):
     """`run` that must fail one table; returns its reason as answered, in the status and in `runs`."""
-    code, answer = run(rv, *args)
+    code, answer = run(rv, *args)  # which waits until the table is no longer `loading`
     assert code == 1, answer
     [reason] = [a["reason"] for a in answer["tables"].values() if a["status"] == "failed"]
     [(status, in_status)] = rv.target("select status, reason from _rowvioli.status where status = 'failed'")

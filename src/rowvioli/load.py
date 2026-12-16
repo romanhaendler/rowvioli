@@ -603,6 +603,7 @@ def stage(conn, t):
     batches = stream(connector.read(connection, t["source_table"], options), t["type"])
     if batches is None:
         raise Exception("the connector delivered nothing, not even the columns")
+    decimals = [f.name for f in batches.schema if pa.types.is_decimal256(f.type)]  # staged as text by whole()
     batches = whole(batches, t)
 
     def cut(name):  # Postgres keeps the first 63 bytes of a name, whole characters, and drops the rest (cases A20)
@@ -650,11 +651,13 @@ def stage(conn, t):
     if rows_read == 0 and t["max_delete_share"] < 1 and sql(conn, "SELECT to_regclass($1)", [t["mirror"]])[0][0] and \
             sql(conn, f"SELECT 1 FROM ONLY {t['mirror']} LIMIT 1"):
         raise Exception("the source delivered zero rows; max_delete_share = 1.0 allows an empty table")
-    # the driver writes Arrow's json only as json
-    to_jsonb = [f"ALTER {quote(n)} TYPE {JSONB[type]} USING {quote(n)}::{JSONB[type]}"
-                for n, type in sql(conn, COLUMNS, ["pg_temp._stage"]) if type in JSONB]
-    if to_jsonb:
-        sql(conn, "ALTER TABLE _stage " + ", ".join(to_jsonb))
+    # the driver writes Arrow's json only as json; a decimal256's text becomes numeric without the trailing zeros, as
+    # the driver writes the decimal. One ALTER, so _stage is rewritten once
+    altered = [f"ALTER {quote(n)} TYPE {JSONB[type]} USING {quote(n)}::{JSONB[type]}"
+               for n, type in sql(conn, COLUMNS, ["pg_temp._stage"]) if type in JSONB] + \
+        [f"ALTER {quote(n)} TYPE numeric USING trim_scale({quote(n)}::numeric)" for n in decimals]
+    if altered:
+        sql(conn, "ALTER TABLE _stage " + ", ".join(altered))
     return rows_read
 
 
@@ -666,11 +669,15 @@ JSONB = {"json": "jsonb", "json[]": "jsonb[]"}
 def whole(batches, t):
     """The values as the driver writes them whole, or the run fails naming the column. The driver writes a uint64 as
     bigint and wraps one above 2**63 - 1 to a negative number: as decimal128(20, 0) it is staged as numeric(20,0), and a
-    mirror's bigint stays while it fits. It cuts a time finer than a microsecond, the finest Postgres holds."""
-    # shortcut: top-level columns only, and not an interval's nanoseconds; upgrade when a source delivers one
+    mirror's bigint stays while it fits. It cuts a time finer than a microsecond, the finest Postgres holds. It writes
+    a decimal256 a hundred times slower than its text, so that goes as text, and stage() makes it numeric."""
+    # shortcut: top-level columns only, a decimal256 in a list or struct goes the driver's slow way, and not an
+    # interval's nanoseconds; upgrade when a source delivers one
     def held(type):
         if pa.types.is_uint64(type):
             return pa.decimal128(20, 0)
+        if pa.types.is_decimal256(type):
+            return pa.string()
         if getattr(type, "unit", None) != "ns":
             return type
         return pa.timestamp("us", type.tz) if pa.types.is_timestamp(type) else \
@@ -879,9 +886,12 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         # cascaded the delete to its rows (ticket 17)
         values = ", ".join(f"{quote(c)} = d.{quote(c)}" for c, _ in staged)
         updated = rowcount(conn, f"UPDATE ONLY {t['mirror']} m SET {values} FROM _diff d WHERE d._op = 'U' AND {on}{kept}")
-        # with the row of a U a person deleted while the run compared, which the change log keeps (ticket 18)
-        inserted = rowcount(conn, f"""INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff d WHERE _op = 'I'
-                                       OR _op = 'U' AND NOT EXISTS (SELECT FROM ONLY {t['mirror']} m WHERE {on})""")
+        # with the row of a U a person deleted while the run compared, which the change log keeps (ticket 18). Unless
+        # every U updated its row, one at most under the primary key, which this transaction then holds until COMMIT:
+        # a probe of the mirror per U would find each (sent all the same, for a consumer's statement trigger)
+        lost = "" if not kept and not plan["key"] and updated == counts["updated"] else \
+            f" OR _op = 'U' AND NOT EXISTS (SELECT FROM ONLY {t['mirror']} m WHERE {on})"
+        inserted = rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff d WHERE _op = 'I'{lost}")
         # the counts are the mirror's: a U only the change log gets, for a column that went, updates no row of it
         counts = {**counts, "updated": updated + inserted - counts["inserted"]}
     elif not t["key"] and counts:  # the copies the diff named, each by its place in the mirror, checked by its values

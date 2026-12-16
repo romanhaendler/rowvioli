@@ -12,7 +12,7 @@ import psycopg
 import pytest
 
 from conftest import one_run, until
-from test_run import apply, definition, ok, rows
+from test_run import apply, definition, let_go, ok, rows
 
 
 SOURCE = """
@@ -250,6 +250,7 @@ def test_a_run_ended_after_max_seconds_ends_its_read_in_the_source(sleeping):  #
     out, _ = worker.communicate(timeout=20)
     assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "ended after max_seconds = 2"}}
     until(lambda: not reading(sleeping), timeout=3)
+    let_go(sleeping)
     assert status(sleeping) == ("failed", "ended after max_seconds = 2")
     assert sleeping.target("select status, reason from _rowvioli.runs order by run desc limit 1") == [
         ("failed", "ended after max_seconds = 2")]
@@ -304,6 +305,7 @@ def test_a_run_that_does_not_end_when_asked_is_killed_after_the_grace(slow):  # 
     out, _ = worker.communicate(timeout=30)
     assert time.monotonic() - start >= 15  # max_seconds and the 5 s of grace
     assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "ended after max_seconds = 10"}}
+    let_go(slow)
     assert status(slow) == ("failed", "ended after max_seconds = 10")
 
 

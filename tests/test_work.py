@@ -18,7 +18,7 @@ import psycopg
 import pytest
 from rowvioli import work
 from conftest import HOST, IMAGE, ROWVIOLI, _query, _wait, one_run, until
-from test_run import apply, ok, run
+from test_run import apply, let_go, ok, run
 
 COLOUR = {"NO_COLOR": "", "TERM": "xterm", "JOURNAL_STREAM": ""}  # the defaults, whatever the shell has set
 
@@ -177,6 +177,7 @@ def test_work_on_sigterm_lets_the_run_publish_starts_nothing_new_and_exits_0(rea
     until(lambda: ready.target("select count(*) from _rowvioli.status where status = 'loading'") == [(1,)])
     worker.send_signal(signal.SIGTERM)
     assert worker.wait(timeout=20) == 0
+    let_go(ready)
     assert sorted(ready.target("select status from _rowvioli.status")) == [("new",), ("ok",)]
     assert ready.target("select count(*) from _rowvioli.runs") == [(1,)]
 

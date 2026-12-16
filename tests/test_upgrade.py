@@ -12,7 +12,7 @@ import pytest
 from conftest import ROWVIOLI
 from test_columns_go_and_come import log_replays
 from test_init import SHAPE
-from test_run import rows
+from test_run import let_go, rows
 
 REPO = Path(__file__).resolve().parent.parent
 HOW = "needs the tag v0.4.1 in the repository: git fetch --tags"
@@ -89,7 +89,8 @@ def at(rv, moment):
 
 
 def reasons(rv):
-    """By table, the reason or the status."""
+    """By table, the reason or the status, once no table is `loading`."""
+    let_go(rv)
     return {t.split(".")[1]: r for t, r in rv.target(
         "select target_table, coalesce(reason, status) from _rowvioli.status")}
 

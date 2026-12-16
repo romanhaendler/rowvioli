@@ -494,6 +494,57 @@ Staging fell from 4.1 to 4.3 s to 2.8 to 2.9 s on the narrow table and from 8.3 
 
 Limitations: every cell is one run, the spread between two runs of a cell is about 10 % alone on the machine and 20 % with two grids side by side. Source and target share one container with 2 CPUs, so reading and writing compete for them; on two machines the overlap should gain more, which was not measured. Not measured: 10⁷ rows, the other connectors (the thread serves all of them, the text of `numeric` only `postgres`), a source on a real network, Postgres 14, 15, 17 and 19 in the grid (the tests ran on 16 and 18), and several runs at once.
 
+## 21. A grid of types and of the share of changed rows
+
+2026-12-16, by hand, the scripts not kept. Apple M2, Docker on macOS, `postgres:16-alpine` with 2 CPUs and 4 GB, adbc-driver-postgresql 1.13.0, pyarrow 26.0.1. Single measurements unless said.
+
+**Types.** 50,000 values of one column each: the driver's write of an Arrow array into a TEMP table (`adbc_ingest`), and for about 35 Postgres types the read through the `postgres` connector and the write of what was read. Microseconds a value:
+
+| Type | Write | Read |
+|---|---|---|
+| integers, floats, `bool`, dates, times, timestamps, intervals, `uuid` | 0.3 to 0.6 | 0.8 to 1.5 |
+| text of 32 characters, `bytea`, `json`, `jsonb`, ranges, `inet`, enums and the other types read as text | 0.3 to 1.0 | 0.9 to 1.8 |
+| arrays of three integers, texts or numerics | 1.1 to 1.4 | 1.5 to 1.8 |
+| `decimal128`, as `numeric(12,2)` arrives | 0.9 to 1.1 | 1.5 |
+| text of 2,000 characters | 15 | 12 |
+| **`decimal256`**, as `numeric` without precision, `numeric(40,5)` and `money` arrive | **96 to 103** | 1.2 to 1.5 |
+
+- **The driver writes a `decimal256` a hundred times slower than a `decimal128`**, whatever its precision, scale or digits: `decimal256(39,2)` 91 µs, `(40,5)` 101 µs, `(76,0)` 91 µs, `(76,38)` 103 µs, linear in the rows (5,000 and 20,000 rows: 105 and 103 µs a value). The backend waits for the client meanwhile (`ClientRead` in every sample), so the time is the driver's.
+- **As text it is not slow:** Arrow casts 20,000 such values to strings in 9 ms, the driver writes the strings at 1.4 µs a value, and `ALTER TABLE ... ALTER x TYPE numeric USING x::numeric` takes 9 ms for them.
+- **The form in the target.** The driver's write of `1.5` as `decimal256(76,38)` arrives as `1.5` with scale 1, the text as `1.50000000000000000000000000000000000000` with scale 38; `trim_scale(x::numeric)` gives the driver's form. Compared as text and scale on Postgres 14, 16 and 18 for `decimal256(76,38)`, `(40,5)`, `(76,0)`, a negative scale and a scale above the precision (0, values with trailing zeros, `1200`, `1e20`, `1e-20`, 38 digits on either side, the largest and smallest, null; Arrow writes some of them with an exponent): no difference.
+- A date of Arrow's `date64` is refused by the driver (`nanoarrow call failed`); no shipped connector delivers one. Not changed.
+
+Through the program, a source table of 200,000 rows with a `numeric`, a `numeric(40,5)` and a `money` among 11 columns, and one of 220,000 rows without a key with one `numeric`; the published 0.9.2 against 0.9.3:
+
+| Run | 0.9.2 | 0.9.3 |
+|---|---|---|
+| keyed, first load | 60 s | 2.2 s |
+| keyed, 2 % changed | 59.8 s | 2.1 s |
+| without a key, first load | 21.5 s | 1.2 s |
+| without a key, 330 copies gone | 21.6 s | 1.4 s |
+
+After every run the mirror was hashed row by row as text: the same hash under 0.9.1, 0.9.2 and 0.9.3, and the sums of the columns are the source's.
+
+**Who waits while the driver writes.** 10⁶ rows of the 16-column table from Arrow into a TEMP table: 3.1 to 3.2 s from the macOS client through Docker's forwarded port, the backend waiting for the client in 60 % of the samples; 1.8 to 1.9 s from a Linux client in a container on the same Docker network; 0.96 s for the server's own `COPY ... FROM` of the same rows from a file. The size of the batches (65,536 rows to all in one) changes nothing. So the seconds of every section taken on this laptop overstate what goes over the connection by about 1.7 times, and section 20's staging with them.
+
+**The `file` connector.** A Parquet and a CSV file of the same 10⁶ rows: the read alone 0.16 s and 0.36 s; a first load 6.5 s and 7.9 s, a run in which nothing changed 7.8 s and 5.7 s, of which the driver's `COPY` is 2.4 to 3.3 s and the comparison 2.1 to 2.9 s. Nothing in the connector is what a run waits for.
+
+**The share of changed rows**, the 16-column table with 10⁶ rows and the key `id`, the published 0.9.2, the server's seconds for the statements above 0.3 s:
+
+| Rows changed | Whole run | `COPY` | Comparison | `UPDATE` of the mirror | `INSERT` into the mirror | Change log |
+|---|---|---|---|---|---|---|
+| 10 % | 7.1 s | 3.0 s | 1.5 s | 1.0 s | under 0.3 s | under 0.3 s |
+| 50 % | 11.2 s | 3.1 s | 2.1 s | 3.4 s | 1.25 s | 0.4 s |
+| 100 % | 15.4 s | 2.9 s | 1.8 s | 5.9 s | 3.0 s | 0.9 s |
+| half of the rows deleted | 6.7 s | 1.6 s | 2.1 s | (the `DELETE`: 1.9 s) | | 0.4 s |
+
+Without a key the same changes take 6.4 s, 8.8 s and 9.1 s; from more than half the table is replaced as a whole.
+
+- **The `INSERT` inserted nothing and took up to 3 s:** `... WHERE _op = 'I' OR _op = 'U' AND NOT EXISTS (SELECT FROM ONLY <mirror> m WHERE <key>)` looks up every updated row in the mirror, for the row a person deleted while the run compared. The `UPDATE` before it says whether there is one: it updates exactly the updated rows that are there and holds them until the commit. 0.9.3 sends the `INSERT` with `WHERE _op = 'I'` when the `UPDATE` found them all, no column went and the key is the mirror's.
+- Back to back, 0.9.2 and 0.9.3 twice each, three runs with every row changed and one with every second: the `INSERT` took 1.05 to 2.9 s and 0.72 to 0.77 s under 0.9.2 and 0.04 to 0.12 s under 0.9.3. **The whole run is not measurably faster:** 12.8 to 20.1 s under 0.9.2 (mean 15.7 s) against 11.7 to 16.0 s under 0.9.3 (mean 14.3 s); the `UPDATE` alone ranges from 4.6 to 8.8 s between runs.
+
+Limitations: one laptop, the forwarded port in every number but the Linux client's, no repetition of the type grid, the temporary space of the staging table's rewrite not measured, 10⁷ rows and several runs at once still not measured.
+
 ## Summary
 
 | Claim | Evidence |
@@ -516,3 +567,4 @@ Limitations: every cell is one run, the spread between two runs of a cell is abo
 | A table without a key changed by the difference of two bags writes 4 kB of WAL when nothing changed and 21 % of a full replace when 1 % did, keeps its size where a replace doubles it or, under a held snapshot, adds the whole table per run; a run takes 1.7 times as long at 1 % changed and 6 times at 100 % | experiment 18 |
 | On Postgres 18 with `jit` on, the hash comparison of a table without a key takes quadratic time (30,000 rows 84 s); with `jit = off`, which a session of the program sets, about 600,000 rows take 3 s | experiment 19, by hand |
 | A run of 10⁶ rows of 16 columns takes 6.0 s for a first load and 5.7 s when nothing changed, 100,000 rows of 300 columns 8.2 s and 6.9 s, a sixth to 40 % less than before 0.9.2; of 34 setting profiles only a minimal `work_mem` with `hash_mem_multiplier = 1` on Postgres 18 made a run markedly slower, which an `ANALYZE` of the staging table's key columns ends | experiment 20 |
+| A decimal of more than 38 digits, as a `numeric` without precision arrives, costs the driver about 100 µs a value to write and 1.4 µs as text: 200,000 rows with three such columns take 2.2 s instead of 60 s since 0.9.3, with the same mirror; no other of some sixty types stands out | experiment 21 |
