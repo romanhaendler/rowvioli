@@ -532,6 +532,34 @@ def test_a_publish_notifies_rowvioli_published_with_its_counts_also_when_nothing
     assert heard() == []
 
 
+def test_a_consumers_statement_triggers_on_mirror_and_change_log_fire_only_in_a_run_that_changes_a_row(erp):
+    ok(erp)  # as without a key (test_keyless): a statement only with rows
+    erp.target("create table calls (tbl text, op text)")
+    erp.target("create function note() returns trigger language plpgsql as "
+               "$$ begin insert into public.calls values (tg_table_name, tg_op); return null; end $$")
+    for table in ("customers", "customers__log"):
+        erp.target(f"create trigger note after insert or update or delete on raw_erp.{table} "
+                   "for each statement execute function note()")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert erp.target("select * from calls") == []
+    erp.source("update customers set city = 'Köln' where customer_no = 1")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert erp.target("select * from calls order by 1") == [("customers", "UPDATE"), ("customers__log", "INSERT")]
+
+
+def test_a_clock_set_back_between_claim_and_publish_gives_no_negative_usual_run_time(erp):
+    ok(erp)  # a consumer's trigger sets the claim's moment an hour ahead, as a clock set back by an hour would
+    erp.target("create function ahead() returns trigger language plpgsql as $$ begin update _rowvioli.tables "
+               "set attempted_at = now() + interval '1 hour'; return null; end $$")
+    erp.target("create trigger ahead after update on raw_erp.customers for each statement execute function ahead()")
+    erp.source("update customers set city = 'Köln' where customer_no = 1")
+    erp.target("update _rowvioli.tables set requested_at = now(), usual_run = interval '1 second'")
+    ok(erp)
+    assert erp.target("select usual_run from _rowvioli.tables") == [(timedelta(seconds=0.5),)]
+
+
 def test_a_run_tries_each_table_once_also_one_that_is_always_due(erp):  # decision 20
     # its lead of ten seconds reaches its max_age: due again the moment it publishes
     apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"] }\n"public.notes" = {}\n')

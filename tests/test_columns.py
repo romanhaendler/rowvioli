@@ -102,6 +102,19 @@ def test_a_type_widened_by_hand_in_the_mirror_is_followed_in_the_change_log_and_
     replays(erp)
 
 
+def test_a_type_narrowed_by_hand_outside_the_numbers_is_widened_again_for_a_value_it_does_not_hold(erp):
+    erp.source("create table events (id int primary key, at timestamptz)")
+    erp.source("insert into events values (1, '2026-01-01 10:00:00+00')")
+    apply(erp, definition(erp, '"public.events" = { key = ["id"] }\n'))
+    ok(erp)
+    erp.target("alter table raw_erp.events alter column at type timestamptz(0)")
+    erp.source("update events set at = '2026-01-01 10:00:00.5+00'")
+    again(erp)  # the type that holds both is the one without the modifier, where a numeric was asked for before
+    assert erp.target("select format_type(atttypid, atttypmod) from pg_attribute where attname = 'at' "
+                      "and attrelid = 'raw_erp.events'::regclass") == [("timestamp with time zone",)]
+    assert erp.target("select at = '2026-01-01 10:00:00.5+00' from raw_erp.events") == [(True,)]
+
+
 def test_a_type_widened_by_hand_stops_naming_a_consumers_view_on_the_history_view(erp):  # stories 40, 43
     erp.source("create table prices (id int primary key, amount numeric(10,2))")
     erp.source("insert into prices values (1, 1.50)")

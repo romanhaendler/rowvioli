@@ -1,9 +1,9 @@
 """Delivers the option `rows` (or `columns`, as it arrives) as a table with one column `n`, or `records`, objects, a
 column per key. With the option `fail` it raises with the connection,
 its values and the password of its URL (and of an ODBC `string`) in the message: `at_once` when called, `deep` from
-a nested call while the batches are read. With the option `odd` it delivers what the contract does not allow: `list`
-a list for a batch, `schemas` two batches of two schemas. With the option `print` it writes the connection to stderr, as a chatty
-driver might, and a progress bar to stdout, as DuckDB does. With the option `threads` it writes the thread that calls it,
+a nested call while the batches are read; `unreadable` raises an exception whose text cannot be read. With the option
+`odd` it delivers what the contract does not allow: `list` a list for a batch, `schemas` two batches of two schemas.
+With the option `print` it writes the connection to stderr, as a chatty driver might, and a progress bar to stdout, as DuckDB does. With the option `threads` it writes the thread that calls it,
 reads each batch and closes it to the file it names. With the option `days` it delivers them as dates, days since 1970,
 in each of 1000 batches."""
 import os
@@ -27,6 +27,8 @@ def read(connection, table, options):
         leak(connection)
     if options.get("fail") == "empty":  # an exception whose message is empty
         raise KeyError
+    if options.get("fail") == "unreadable":
+        raise Unreadable()
     if "columns" in options:  # delivered as rows, to show how the option arrived
         options = {**options, "rows": options["columns"]}
     if options.get("nothing"):  # not even a batch with the columns
@@ -72,3 +74,8 @@ def leak(connection):
     odbc = re.search(r"PWD\s*=\s*\{?([^;}]*)", connection.get("string", ""), re.I)  # unbraced, as a driver may
     raise RuntimeError(f"cannot connect with {connection} as {password}, token {connection['token']}"
                        + (f", password {odbc[1]}" if odbc else ""))
+
+
+class Unreadable(Exception):
+    def __str__(self):  # as a binding's exception may, whose text is read from a handle already closed
+        raise RuntimeError("the handle is closed")

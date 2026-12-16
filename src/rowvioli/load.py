@@ -1,8 +1,8 @@
 """One run, in a process of its own (docs/loading.md "A run"): claim, stage, diff, publish, or fail.
 
-Started by the worker loop as `python -m rowvioli.load <worker> <source> <table>`, with a pipe on stdin that
-ends with the worker. It tells the worker on stdout,
-one JSON object per line: {"claimed": <target table>, "run", "max_seconds"} right after the claim, before reading,
+Started by the worker loop as `python -m rowvioli.load <worker> <source> <table> <since>` (`since`: when a `run`
+began, empty for `work`), with a pipe on stdin that ends with the worker. It tells the worker on stdout, one JSON
+object per line: {"claimed": <target table>, "run", "max_seconds"} right after the claim, before reading,
 {"long": <what>} before a step of a change that may outlast max_seconds and {"long": null} after it, and
 {"table": <target table>, "status", ...counts or "reason"} at the end. It prints nothing if it claimed nothing.
 """
@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from . import contract, seal, target
-from .reason import READABLE, connection_values, lost, reason_line, target_secrets
+from .reason import READABLE, connection_values, lost, plain, reason_line, target_secrets
 from .definition import CONTROL, RESERVED
 from .target import CLAIMABLE, UNBOUNDED, literal, quote, sql
 
@@ -45,6 +45,7 @@ def claim(conn, worker, source, table, since=""):
     """In one transaction under the counting lock (docs/target.md "How Postgres counts"): takes the table lock of a
     claimable table in scope never tried, else of the most overdue, counts the attempt and opens the run's row with
     the hash of the definition. Returns the run's facts, as the definition says at this moment, or None."""
+    version = importlib.metadata.version("rowvioli")  # milliseconds, not to be spent under the lock every claim shares
     sql(conn, "BEGIN")
     try:
         sql(conn, f"SELECT {UNBOUNDED}, pg_advisory_xact_lock(0, 0)")
@@ -63,7 +64,7 @@ def claim(conn, worker, source, table, since=""):
             [id])  # only its newest can be: the one row, not all of runs, under the lock all claims share
         [(run,)] = sql(conn, """INSERT INTO _rowvioli.runs ("table", worker, definition, program_version)
                                 SELECT $1, $2, definition, $3 FROM _rowvioli.meta RETURNING run""",
-                       [id, worker, importlib.metadata.version("rowvioli")])
+                       [id, worker, version])
         with conn.cursor() as c:
             c.execute(TABLE, [id])
             t = dict(zip([d[0] for d in c.description], c.fetchone()), run=run, worker=worker)
@@ -108,25 +109,35 @@ def load(conn, t):
     t["step"] = "comparing with the mirror"
     # decision 54: the steps that write a row per row, named to the worker in case they outlast max_seconds
     replaced = plan["key"].get("by") == "definition"
-    t["long"] = (f"replacing {t['name']} under the key ({', '.join(t['key'] or [])})"
-                 + (", with a D and an I in the change log for every row" if plan["key"]["log"] else "")
-                 + "; raise max_seconds once, until a run has replaced it" if replaced else
-                 f"writing a row of the change log for every row of {t['name']} that had a value in "
-                 f"{' and '.join(plan['gone'])}; raise max_seconds once, until a run has written them"
-                 if plan["gone"] else None)
+    t["long"] = None
+    if replaced:
+        t["long"] = (f"replacing {t['name']} under the key ({', '.join(t['key'] or [])})"
+                     + (", with a D and an I in the change log for every row" if plan["key"]["log"] else "")
+                     + "; raise max_seconds once, until a run has replaced it")
+    elif plan["gone"]:
+        t["long"] = (f"writing a row of the change log for every row of {t['name']} that had a value in "
+                     f"{' and '.join(plan['gone'])}; raise max_seconds once, until a run has written them")
     with long(t["long"]):
         # a first load has nothing to compare with. Without a key: compared by the copies of its rows, unless a widened
         # column rewrites the mirror and moves them
         counts = diff(conn, t, staged, mirror, plan) if mirror and (t["key"] or not plan["key"] and not plan["widen"]) \
             else None
-    if mirror:  # without a key or under another key the mirror may be replaced as a whole: only its shrinkage counts
-        before = check_delete_share(conn, t, rows_read, None if plan["key"] or not t["key"] else counts)
+    if mirror:  # a broken source must not empty the mirror in a perfectly consistent way (decision 18)
+        # the mirror's rows, from a diff where one ran: under another key its D rows are all of them
+        before = rows_read - counts["inserted"] + counts["deleted"] if counts else \
+            sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']}")[0][0]
+        # without a key or under another key the mirror may be replaced as a whole: only its shrinkage counts
+        gone = counts["deleted"] if t["key"] and not replaced else before - rows_read
+        if gone > 0 and gone / before > t["max_delete_share"]:
+            raise Exception(f"{round(100 * gone / before)} % of the rows would be deleted, more than max_delete_share "
+                            f"= {t['max_delete_share']} allows: the source table may have been replaced or emptied; if "
+                            "so, max_delete_share = 1.0 on the table lets one run through")
         if not t["key"] and counts and counts["deleted"] * 2 > before:  # more than half goes: one delete is cheaper
             counts = None
     t["step"] = "publishing"
     t["tries"] = time.monotonic() + 10  # decision 54: lock() and every wait after it, for up to ten seconds
     while True:
-        t["locked"], t["blocked"] = False, []
+        t["locked"] = False
         try:
             return publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, plan)
         except Exception as e:  # lock() bounds every wait after it at 50 ms: the run lets go of all and tries again
@@ -156,8 +167,8 @@ def check(conn, t, staged, mirror, log_columns, renamed):
     mirror's primary key is not the definition's: the primary key it `was`, whether the change is `by` the definition
     or the primary key was changed by hand and is put back, and whether a change `log` exists. `renamed`, new name to
     old, the columns that keep their values and history under another name, the stated ones given and the proven ones
-    added, and `proven`, the note of each one the data proved. `unpinned`, the retired ones whose pin under `columns` was taken out. `moved`, the names the retired
-    and renamed columns have after the run, old name to new."""
+    added, and `proven`, the note of each one the data proved. `unpinned`, the retired ones whose pin under `columns`
+    was taken out. `moved`, the names the retired and renamed columns have after the run, old name to new."""
     types, logged, had = dict(staged), dict(log_columns), dict(mirror)
     # first: a table or view of a person's under the name of the change log or the history view is never taken for it.
     # The change log's always, since one of the program's stops a run that would not write it (below)
@@ -180,15 +191,17 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                     "; _op cannot be freed: read the source through a view of it that names that column otherwise"
                 raise Exception(f"column {name} is a name of the change log or the history view, so a table with a "
                                 f"key cannot have it{freed}")
-    way = ("rename that column of the change log and drop its history view, which the next run creates again: "
-            f"ALTER TABLE {t['log_table']} RENAME COLUMN {{}} TO <another name>; DROP VIEW {t['history']}")
+
+    def way(column):
+        return ("rename that column of the change log and drop its history view, which the next run creates again: "
+                f"ALTER TABLE {t['log_table']} RENAME COLUMN {column} TO <another name>; DROP VIEW {t['history']}")
     for new, old in renamed.items():  # the renames the definition states that act in this run (load)
         stated = f"column {old} is renamed {new} in the table's definition"
         if family(had[old]) != family(types[new]):
             raise Exception(f"{stated}, but {had[old]} and {types[new]} are types of two families, so their values "
                             f"are not the same: take {new} out of renamed")
         if new in logged:
-            raise Exception(f"{stated}, but the change log has a column {new} already: " + way.format(quote(new)))
+            raise Exception(f"{stated}, but the change log has a column {new} already: " + way(quote(new)))
     # the key after the renames: Postgres renames a column inside the primary key by itself (decision 54)
     renamed_to = {old: new for new, old in renamed.items()}
     primary_key = [renamed_to.get(k, k) for (k,) in sql(conn, PRIMARY_KEY, [t["mirror"]])] if mirror else []
@@ -206,9 +219,9 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                         + (f", and with it the columns of the mirror the source no longer has, whose values are "
                            f"nowhere else then ({drops})" if drops else "")
                         + ", or rename both" + (" with the mirror" if mirror else ""))
+    # from here a change log implies a key, log = true and a mirror
     # nothing is proven without a catalog, a key or a change log, nor joined by a key of another family, which stops below
-    if t["key"] and t["log"] and log_columns and not t["catalog"] \
-            and set(primary_key) == set(t["key"]) \
+    if log_columns and not t["catalog"] and set(primary_key) == set(t["key"]) \
             and all(family(had[renamed.get(k, k)]) == family(types[k]) for k in t["key"]):
         proofs = proven(conn, t, mirror, staged, log_columns, renamed)
         renamed.update({new: old for new, (old, _) in proofs.items()})
@@ -218,7 +231,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
             continue
         # a run adds a column to mirror and change log together, so one only the mirror has is a person's (story 8)
         # a column added to the change log too would leave the mirror with its values, so the copy is the way out
-        if t["key"] and t["log"] and log_columns and name not in logged:
+        if log_columns and name not in logged:
             raise Exception(f"column {name} of the mirror is not in the change log, so it is not known to be from the "
                             "source; " + (f"the source brings a column {name}, which a run would write into: "
                                           if name in types else "")
@@ -233,7 +246,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                             f"the mirror and the next run brings it again: "
                             f"ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}")
         if name not in types:
-            if not (t["key"] and t["log"] and log_columns):
+            if not log_columns:
                 raise Exception(f"column {name} is missing in the source, and no change log keeps its values, so a "
                                 f"person drops it: ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}")
             plan["gone"].append(name)
@@ -251,19 +264,21 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                                     f"and the next run adds it anew: ALTER TABLE {t['mirror']} DROP COLUMN "
                                     f"{quote(name)}")
                 plan["unpinned"].append(name)
-            if not (t["key"] and t["log"] and log_columns):
+            if not log_columns:
                 raise Exception(f"{changed}, and no change log keeps its values, so a person drops it "
                                 f"and the next run adds it anew: ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}")
             plan["gone"].append(name)
+    # decision 54: the columns the last run recorded and its key (this target name's: an old one that stays keeps the
+    # key it had)
+    recorded = sql(conn, 'SELECT "column", mirror, "key" FROM _rowvioli.columns WHERE id = $1 AND target_schema = $2 '
+                         'AND target_table = $3 ORDER BY "key"', [t["id"], t["schema"], t["table"]]) if mirror else []
     # a column the last run recorded in the mirror that a person dropped from it: its last values are closed in the
     # change log, as for a column that goes, and what the source delivers comes as a column that comes back (tickets
     # 17, M3, and 18). Without a record (a table last loaded before version 4) every column of the change log, in this
     # one run: write_log closes only a value that differs from the mirror's, which 0.4.1 left where a person dropped a
     # column it added again and a row's value had become null
-    if t["key"] and t["log"] and log_columns:
-        recorded = sql(conn, 'SELECT "column", mirror FROM _rowvioli.columns WHERE id = $1 AND target_schema = $2 AND '
-                             "target_table = $3", [t["id"], t["schema"], t["table"]])
-        plan["closed"] = [n for n, in_mirror in recorded if in_mirror and n in logged and n not in had] if recorded \
+    if log_columns:
+        plan["closed"] = [n for n, in_mirror, _ in recorded if in_mirror and n in logged and n not in had] if recorded \
             else [n for n in logged if n not in ("_run", "_op", "_loaded_at", *(renamed.get(k, k) for k in key))]
     said = comments(conn, t)  # decision 54: a retired column is known by its comment, never by its name
     retired = {n: was for n, text in said.items() if (was := retirement(text))}
@@ -272,7 +287,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
             continue
         if name in retired:
             raise Exception(f"column {name} of the source has the name under which the change log keeps the old "
-                            f"values of {retired[name]}: " + way.format(quote(name)))
+                            f"values of {retired[name]}: " + way(quote(name)))
         if family(logged[name]) == family(type):
             continue
         new = f"{name}__{t['run']}"
@@ -291,16 +306,13 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                             for kind, table in ([("TABLE", t["mirror"])] if n in had else [])
                             + [("TABLE", t["log_table"]), ("VIEW", t["history"])]))
     if mirror:
-        # decision 54: the key the last run recorded (this target name's: an old one that stays keeps the key it had)
-        recorded = sql(conn, 'SELECT "column", "key" FROM _rowvioli.columns WHERE id = $1 AND target_schema = $2 '
-                             'AND target_table = $3 ORDER BY "key"', [t["id"], t["schema"], t["table"]])
-        was = [renamed_to.get(c, c) for c, k in recorded if k is not None]
+        was = [renamed_to.get(c, c) for c, _, k in recorded if k is not None]
         if set(primary_key) != set(key):  # the same columns in another order are the same key (story 20)
             # the key the last run recorded is the definition's, so a person changed the primary key
             # without a record (a program that kept none), the comment on _op names the key the change log was
             # written under, which is the definition's where a person changed the primary key
             keys = None if recorded or not log_columns else stretches(conn, t)
-            hand = {renamed_to.get(c, c) for c, k in recorded if k is not None} == set(key) if recorded else \
+            hand = set(was) == set(key) if recorded else \
                 {renamed_to.get(c, c) for c in keys[-1]["key"]} == set(key) if keys else \
                 before_the_record(conn, t, primary_key, key, log_columns, renamed)
             # by the definition, from the key the change log was written under, also where a person changed the
@@ -379,7 +391,8 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                             f"COMMENT ON COLUMN {t['log_table']}.{quote(name)} IS {literal(text)}")
     if key:
         names = ", ".join(quote(k) for k in key)
-        # without statistics the planner expects few keys and hashes them, which spills a batch per row under a small work_mem
+        # without statistics the planner expects few keys and hashes them, which spills a batch per row under a small
+        # work_mem
         sql(conn, f"ANALYZE _stage ({', '.join(quote(k) for k in dict.fromkeys(key))})")  # a key may name one twice
         if sql(conn, f"SELECT 1 FROM _stage WHERE {' OR '.join(quote(k) + ' IS NULL' for k in key)} LIMIT 1"):
             # a source without a catalog delivers a field its data lack, or name otherwise, as null
@@ -393,13 +406,19 @@ def check(conn, t, staged, mirror, log_columns, renamed):
     return plan
 
 
+# the note in the columns table of a change of key, before the comment's text (the reader's versions may come first)
+KEYS_NOTE = "the change log's keys: "
+RETIRED_NOTE = "the change log's comment: "  # the note of a retired column, before its comment's text
+
+
 def noted(conn, t):
     """The latest text of the comment on _op the columns log noted for the table, under any of its target names (a
     mirror renamed by hand), or None. Only a note of this change log counts, one no older than its first row: a change
     log created again, or one of an earlier target name, may have had other stretches (ticket 17). A note of this
-    target name comes first: another's may be newer, made while the table was loaded under it (ticket 18)."""
+    target name comes first: another's may be newer, made while the table was loaded under it (ticket 18). Not a D row:
+    the old name of a renamed column takes its note along at the moment the new name notes the new text."""
     found = sql(conn, """SELECT substr(note, strpos(note, $2) + length($2)), _loaded_at FROM _rowvioli.columns__log
-                          WHERE id = $1 AND strpos(note, $2) > 0
+                          WHERE id = $1 AND strpos(note, $2) > 0 AND _op <> 'D'
                           ORDER BY (target_schema, target_table) = ($3, $4) DESC, _loaded_at DESC LIMIT 1""",
                 [t["id"], KEYS_NOTE, t["schema"], t["table"]])
     # the oldest rows come first in a change log that is only appended to, so EXISTS ends at once where one counts
@@ -452,12 +471,12 @@ def before_the_record(conn, t, primary_key, key, log_columns, renamed):
         raise Exception(f"the primary key of {t['name']} is ({', '.join(primary_key)}), the definition's key is "
                         f"({', '.join(key)}), and the change log {t['name']}__log was written under neither, so a "
                         f"person changed the primary key by hand before a run changed the key: {say}")
-    comment = f"COMMENT ON COLUMN {t['log_table']}._op IS " + "{}"
+    comment = f"COMMENT ON COLUMN {t['log_table']}._op IS "
     raise Exception(f"the primary key of {t['name']} is ({', '.join(primary_key)}), the definition's key is "
                     f"({', '.join(key)}), and nothing in the target tells which of them the change log {t['name']}__log "
-                    f"was written under: say it, {comment.format(literal(json.dumps([{'key': defined}])))} where a "
+                    f"was written under: say it, {comment}{literal(json.dumps([{'key': defined}]))} where a "
                     "person changed the primary key, which the next run puts back, or "
-                    f"{comment.format(literal(json.dumps([{'key': primary}])))} where the definition changed the key")
+                    f"{comment}{literal(json.dumps([{'key': primary}]))} where the definition changed the key")
 
 
 # decision 54: what a proof of a rename needs, strict on purpose, since a false one points a consumer's view at another
@@ -496,6 +515,7 @@ def proven(conn, t, mirror, staged, log_columns, renamed):
 # decision 54: the families of types; every other type, without its modifier, is a family of its own
 FAMILIES = {"smallint": "exact", "integer": "exact", "bigint": "exact", "numeric": "exact", "real": "float",
             "double precision": "float", "date": "time", "timestamp without time zone": "time"}
+INTEGERS = {"smallint": 5, "integer": 10, "bigint": 19}  # the digits of the largest value
 
 
 def family(type):
@@ -509,6 +529,9 @@ def wider(a, b):
         return a
     if family(a) in ("float", "time"):
         return {"float": "double precision", "time": "timestamp without time zone"}[family(a)]
+    if family(a) != "exact":  # of a length or a precision each the larger, else the type without its modifier
+        sizes = [re.search(r"\((\d+)\)", x) for x in (a, b)]
+        return re.sub(r"\(\d+\)", f"({max(int(m[1]) for m in sizes)})", a) if all(sizes) else family(a)
     if a in INTEGERS and b in INTEGERS:
         return max(a, b, key=INTEGERS.get)
 
@@ -519,9 +542,6 @@ def wider(a, b):
         return "numeric"
     before, after = (max(x, y) for x, y in zip(digits(a), digits(b)))
     return f"numeric({before + after},{after})" if before + after <= 1000 else "numeric"
-
-
-INTEGERS = {"smallint": 5, "integer": 10, "bigint": 19}
 
 
 def fit(conn, t, staged, mirror, log_columns, renamed):
@@ -567,16 +587,9 @@ def misfits(conn, columns):
     return [c for c, changes in zip(columns, row) if changes]
 
 
-def check_delete_share(conn, t, rows_read, counts):
-    """After step 5: a broken source must not empty the mirror in a perfectly consistent way (decision 18).
-    Without a key the shrinkage counts."""
-    before = sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']}")[0][0]
-    gone = counts["deleted"] if counts else before - rows_read
-    if before and gone / before > t["max_delete_share"]:
-        raise Exception(f"{round(100 * gone / before)} % of the rows would be deleted, more than max_delete_share = "
-                        f"{t['max_delete_share']} allows: the source table may have been replaced or emptied; if so, "
-                        "max_delete_share = 1.0 on the table lets one run through")
-    return before
+# json has no equality, so a comparison of it could not run: it is staged as jsonb, and the mirror's json of before is
+# compared as jsonb while it goes
+JSONB = {"json": "jsonb", "json[]": "jsonb[]"}
 
 
 def stage(conn, t):
@@ -658,11 +671,6 @@ def stage(conn, t):
     if altered:
         sql(conn, "ALTER TABLE _stage " + ", ".join(altered))
     return rows_read
-
-
-# json has no equality, so a comparison of it could not run: it is staged as jsonb, and the mirror's json of before is
-# compared as jsonb while it goes
-JSONB = {"json": "jsonb", "json[]": "jsonb[]"}
 
 
 def whole(batches, t):
@@ -753,7 +761,8 @@ def aside(c, batches):
 def without_nul(batches, raised):
     """Postgres text cannot hold 0x00, so there is no faithful way to keep it: it is removed (decision 51). What the
     connector raises while its batches are read goes to `raised` too."""
-    # shortcut: only top-level string columns, a NUL inside a list or struct still fails the run, upgrade when a source needs it
+    # shortcut: only top-level string columns, a NUL inside a list or struct still fails the run, upgrade when a
+    # source needs it
     text = [i for i, f in enumerate(batches.schema) if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)]
 
     def clean():
@@ -768,10 +777,10 @@ def without_nul(batches, raised):
     return pa.RecordBatchReader.from_batches(batches.schema, clean())
 
 
-def stream(batches, connector):
+def stream(batches, connector_type):
     """The driver's ingest needs the schema before the first batch; a connector may return any iterator. None for
     one without a batch. What is no record batch, or one of another schema than the first, fails naming the
-    `connector`, instead of Arrow's words (ticket 17)."""
+    `connector_type`, instead of Arrow's words (ticket 17)."""
     if isinstance(batches, pa.RecordBatchReader):
         return batches
     batches = iter(batches)
@@ -779,20 +788,20 @@ def stream(batches, connector):
     if first is None:
         return None
     if not isinstance(first, pa.RecordBatch):
-        raise odd(first, connector)
+        raise odd(first, connector_type)
 
     def checked():
         for b in itertools.chain([first], batches):
             if not isinstance(b, pa.RecordBatch) or not b.schema.equals(first.schema):
-                raise odd(b, connector)
+                raise odd(b, connector_type)
             yield b
     return pa.RecordBatchReader.from_batches(first.schema, checked())
 
 
-def odd(batch, connector):
+def odd(batch, connector_type):
     what = "a batch of another schema than its first" if isinstance(batch, pa.RecordBatch) else \
         f"a {type(batch).__name__}, not an Arrow record batch"
-    return Exception(f'connector "{connector}" delivered {what}, which the contract does not allow')
+    return Exception(f'connector "{connector_type}" delivered {what}, which the contract does not allow')
 
 
 def spare(columns, *wanted):
@@ -816,8 +825,8 @@ def diff(conn, t, staged, mirror, plan):
     s = ", ".join(f"s.{quote(c)}" if c in staging else f"NULL::{type}" for c, type in columns)
     m = ", ".join(f"m.{quote(read[c])}" + (f"::{type}" if had[read[c]] in JSONB else "") if c in read
                   else f"NULL::{type}" for c, type in columns)
+    names = ", ".join(quote(c) for c, _ in columns)
     if not t["key"]:  # the whole row is the key: the copies of every row on each side, and where the mirror's lie
-        names = ", ".join(quote(c) for c, _ in columns)
         n, ctids, side, ctid = spare(columns, "_n", "_ctids", "_side", "_ctid")
         sql(conn, f"""CREATE TEMP TABLE _diff AS
             SELECT {names}, sum({side}) AS {n}, array_agg({ctid}) FILTER (WHERE {side} < 0) AS {ctids}
@@ -830,10 +839,10 @@ def diff(conn, t, staged, mirror, plan):
     first = quote(read.get(t["key"][0], t["key"][0]))
     on = " AND ".join(f"s.{quote(k)} = m.{quote(read.get(k, k))}" for k in t["key"])
     if plan["key"].get("by") == "definition":  # under another key: every old row goes, every new comes
-        sql(conn, f"CREATE TEMP TABLE _diff (_op, {', '.join(quote(c) for c, _ in columns)}) AS "
+        sql(conn, f"CREATE TEMP TABLE _diff (_op, {names}) AS "
                   f"SELECT 'D'::text, {m} FROM ONLY {t['mirror']} m UNION ALL SELECT 'I'::text, {s} FROM _stage s")
     else:
-        sql(conn, f"""CREATE TEMP TABLE _diff (_op, {', '.join(quote(c) for c, _ in columns)}) AS
+        sql(conn, f"""CREATE TEMP TABLE _diff (_op, {names}) AS
             SELECT 'D'::text AS _op, {m} FROM ONLY {t['mirror']} m WHERE NOT EXISTS (SELECT FROM _stage s WHERE {on})
             UNION ALL
             SELECT CASE WHEN m.{first} IS NULL THEN 'I' ELSE 'U' END, {s}
@@ -848,6 +857,7 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     the columns table, loaded_at, attempts and the run's row. Raises, so nothing is published, when the table's row
     no longer gives it this target name."""
     names = ", ".join(quote(c) for c, _ in staged)
+    mirrors, diffs = (", ".join(f"{a}.{quote(c)}" for c, _ in staged) for a in "md")
     logged = ", ".join(quote(c) for c in [*dict(staged), *(plan["retired"].get(c, c) for c in plan["gone"])])
     new = not mirror
     moved = plan["moved"]
@@ -858,10 +868,10 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         if not sql(conn, "SELECT 1 FROM pg_namespace WHERE nspname = $1", [t["schema"]]):  # else no CREATE right needed
             sql(conn, f"CREATE SCHEMA IF NOT EXISTS {quote(t['schema'])}")
         sql(conn, "SELECT pg_advisory_unlock(hashtext($1))", [t["schema"]])
-    changes = {}
+    changes, view = {}, None
     if any(v for k, v in plan.items() if k != "closed"):  # anything but added columns and closed ones, rows alone
         lock(conn, t)
-        changes = carry_out(conn, t, plan)
+        changes, view = carry_out(conn, t, plan)
     elif not new and dict(staged).keys() - {moved.get(n, n) for n, _ in mirror}:
         # added columns alone: mirror, change log and history view are altered one after the other, so a run that waited
         # for one while holding another could deadlock with a consumer reading them (story 43)
@@ -874,34 +884,37 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         sql(conn, f"CREATE TABLE {t['mirror']} (LIKE _stage)")
     else:
         add_columns(conn, t["mirror"], staged, [(moved.get(n, n), type) for n, type in mirror if n not in plan["gone"]])
+    # a statement goes to the mirror or the change log only with rows, with a key and without, so that a consumer's
+    # statement trigger fires for a change alone (docs/target.md)
+    differs = bool(counts and any(counts.values()))
     if t["key"] and not new and plan["key"].get("by") != "definition":
         on = " AND ".join(f"d.{quote(k)} = m.{quote(k)}" for k in t["key"])
-        kept = ""
-        if plan["gone"]:  # a row that differs only in a column that went keeps its place in the mirror (story 5)
-            ds, ms = (", ".join(f"{a}.{quote(c)}" for c, _ in staged) for a in "dm")
-            kept = f" AND ROW({ds}) IS DISTINCT FROM ROW({ms})"
-        sql(conn, f"DELETE FROM ONLY {t['mirror']} m USING _diff d WHERE d._op = 'D' AND {on}")
+        # a row that differs only in a column that went keeps its place in the mirror (story 5)
+        kept = f" AND ROW({diffs}) IS DISTINCT FROM ROW({mirrors})" if plan["gone"] else ""
+        if counts["deleted"]:
+            sql(conn, f"DELETE FROM ONLY {t['mirror']} m USING _diff d WHERE d._op = 'D' AND {on}")
         # an update in place: as a delete and an insert, a consumer's foreign key onto the mirror refused it, or
         # cascaded the delete to its rows (ticket 17)
         values = ", ".join(f"{quote(c)} = d.{quote(c)}" for c, _ in staged)
-        updated = rowcount(conn, f"UPDATE ONLY {t['mirror']} m SET {values} FROM _diff d WHERE d._op = 'U' AND {on}{kept}")
-        # with the row of a U a person deleted while the run compared, which the change log keeps (ticket 18). Unless
-        # every U updated its row, one at most under the primary key, which this transaction then holds until COMMIT:
-        # a probe of the mirror per U would find each (sent all the same, for a consumer's statement trigger)
-        lost = "" if not kept and not plan["key"] and updated == counts["updated"] else \
-            f" OR _op = 'U' AND NOT EXISTS (SELECT FROM ONLY {t['mirror']} m WHERE {on})"
-        inserted = rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff d WHERE _op = 'I'{lost}")
+        updated = rowcount(conn, f"UPDATE ONLY {t['mirror']} m SET {values} FROM _diff d WHERE d._op = 'U' AND {on}"
+                                 f"{kept}") if counts["updated"] else 0
+        # with the row of a U a person deleted while the run compared, which the change log keeps (ticket 18), in a
+        # branch of its own, which Postgres joins as a whole (an OR probed the mirror once per U). Unless every U
+        # updated its row, one at most under the primary key, which this transaction then holds until COMMIT
+        lost = "" if not counts["updated"] or not kept and not plan["key"] and updated == counts["updated"] else \
+            f" UNION ALL SELECT {names} FROM _diff d WHERE _op = 'U' AND NOT EXISTS (SELECT FROM ONLY {t['mirror']} " \
+            f"m WHERE {on})"
+        inserted = rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff d WHERE _op = 'I'"
+                                  f"{lost}") if counts["inserted"] or lost else 0
         # the counts are the mirror's: a U only the change log gets, for a column that went, updates no row of it
         counts = {**counts, "updated": updated + inserted - counts["inserted"]}
     elif not t["key"] and counts:  # the copies the diff named, each by its place in the mirror, checked by its values
         n, ctids, ctid, i = spare(staged, "_n", "_ctids", "_ctid", "_i")
-        mirrors, diffs = (", ".join(f"{a}.{quote(c)}" for c, _ in staged) for a in "md")
         deleted = 0
-        if counts["deleted"]:  # a run that takes no copies away sends no empty DELETE: a statement trigger would fire
+        if counts["deleted"]:
             # a Tid Scan per copy: else the planner reads the whole mirror for a few rows, or once per row under a
-            # database's enable_tidscan = off or a large random_page_cost
-            for setting in ("enable_hashjoin = off", "enable_mergejoin = off", "enable_tidscan = on",
-                            "enable_nestloop = on", "random_page_cost = 4"):
+            # database's large random_page_cost (the session has enable_tidscan and enable_nestloop on, target)
+            for setting in ("enable_hashjoin = off", "enable_mergejoin = off", "random_page_cost = 4"):
                 sql(conn, f"SET LOCAL {setting}")
             deleted = rowcount(conn, f"""DELETE FROM ONLY {t['mirror']} m USING
                 (SELECT {names}, unnest({ctids}[1:(-{n})::int]) AS {ctid} FROM _diff WHERE {n} < 0) d
@@ -915,17 +928,19 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
             raise Exception(f"the mirror of {t['name']} was changed or rewritten while this run compared; nothing "
                             "was published, the next run compares again")
         if counts["inserted"]:
-            sql(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series(1, {n}) AS _g({i}) WHERE {n} > 0")
-    else:  # a first run, a widened column, more than half gone without a key, or under another key (decision 54): replaced as a whole
+            sql(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series(1, {n}) AS "
+                      f"_g({i}) WHERE {n} > 0")
+    else:  # replaced as a whole (decision 54): a first run, a widened column, more than half gone without a key, or
+        # under another key
         deleted = 0 if new else rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
-        counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _stage"),
-                  "updated": 0, "deleted": deleted}
+        counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _stage")
+                  if rows_read else 0, "updated": 0, "deleted": deleted}
     # once the old rows are gone, which may hold the new key twice; a new mirror's after its rows, which is faster
     if t["key"] and (new or plan["key"]):
         sql(conn, f"ALTER TABLE {t['mirror']} ADD PRIMARY KEY ({', '.join(quote(k) for k in t['key'])})")
     if t["key"] and t["log"]:  # the change log's columns under the names the plan gave them
-        write_log(conn, t, staged, [(moved.get(n, n), type) for n, type in log_columns], logged,
-                  [moved.get(n, n) for n in plan.get("closed", [])])
+        write_log(conn, t, staged, [(moved.get(n, n), type) for n, type in log_columns], logged, differs,
+                  [moved.get(n, n) for n in plan.get("closed", [])], view)
         prune(conn, t)
     if t["long"]:
         say(long=None)
@@ -933,10 +948,12 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     # the table lock guards the table, not its name, which an apply may have given to another table meanwhile
     # (decision 53). Last, so the row lock that holds off an apply until COMMIT is taken after every wait on a mirror.
     # The rows are as of the claim, which precedes the read; the usual run time halves the weight of each older run and
-    # ends now, not at the start of this transaction, so that it counts the publish and a wait for a consumer's lock
+    # ends now, not at the start of this transaction, so that it counts the publish and a wait for a consumer's lock;
+    # never below zero, as a clock set back since the claim would make it, which makes the table due late
     if not (claimed := sql(conn, """UPDATE _rowvioli.tables SET loaded_at = now(), attempts = 0, read_at = attempted_at,
-                                           usual_run = (coalesce(usual_run, clock_timestamp() - attempted_at)
-                                                        + clock_timestamp() - attempted_at) / 2
+                                           usual_run = (greatest(coalesce(usual_run, clock_timestamp() - attempted_at),
+                                                                 interval '0')
+                                                        + greatest(clock_timestamp() - attempted_at, interval '0')) / 2
                                      WHERE id = $1 AND enabled AND target_schema = $2 AND target_table = $3
                                  RETURNING (options -> 'renamed')::text""", [t["id"], t["schema"], t["table"]])):
         [(name, enabled)] = sql(conn, "SELECT target_schema || '.' || target_table, enabled FROM _rowvioli.tables"
@@ -968,15 +985,17 @@ def lock(conn, t):
     the transaction ends after 50 ms, far below the second after which Postgres looks for a deadlock: the run never
     waits while it holds what blocks the readers of the mirror (a consumer's table with a foreign key to it, the
     table's row while an apply holds it)."""
-    objects = ", ".join(n for n in (t["mirror"], t["log_table"], t["history"])
-                        if sql(conn, "SELECT to_regclass($1) IS NOT NULL", [n])[0][0])
+    history = t["history"] if t["key"] and t["log"] else None  # else a view of that name is a person's (check)
+    objects = ", ".join(n for n in (t["mirror"], t["log_table"], history)
+                        if n and sql(conn, "SELECT to_regclass($1) IS NOT NULL", [n])[0][0])
     # the history view is created again, which only a member of its owner may, and given back to its owner, which
     # needs CREATE on the schema; a lock of a view takes its owner's rights on the change log (story 43, ticket 15)
     for owner, me, schema in sql(conn, """
             SELECT relowner::regrole::text, quote_ident(current_user), relnamespace::regnamespace::text FROM pg_class
              WHERE oid = to_regclass($1) AND relowner <> quote_ident(current_user)::regrole
                AND NOT (pg_has_role(relowner, 'MEMBER') AND has_schema_privilege(relowner, relnamespace, 'CREATE')
-                        AND has_table_privilege(relowner, $2, 'UPDATE, DELETE, TRUNCATE'))""", [t["history"], t["log_table"]]):
+                        AND has_table_privilege(relowner, $2, 'UPDATE, DELETE, TRUNCATE'))""",
+            [history, t["log_table"]]):
         raise Exception(f"the history view {t['history']} is owned by {owner}, which the run cannot keep as its owner "
                         f"when it creates the view again for a change of columns: the worker's role must be a member of "
                         f"{owner}, and {owner} needs CREATE on schema {schema} and UPDATE on the change log "
@@ -1068,21 +1087,24 @@ def carry_out(conn, t, plan):
     """Decision 54, under the lock: the history view goes, since Postgres alters no column a view reads (write_log
     creates it again with its options, gives its grants again, a renamed column's under its new name, and puts back
     what a person put on it), then the plan. Returns what the columns table says beyond the catalogue (decision
-    54)."""
-    renamed_to = {old: new for new, old in plan["renamed"].items()}
-    t["grants"] = [(p, renamed_to.get(c, c), *rest) for p, c, *rest in sql(conn, GRANTS, [t["history"]])]
-    on_columns = [(quote(plan["moved"].get(c, c)), text, default)
-                  for c, text, default in sql(conn, ON_COLUMNS, [t["history"]])]
-    t["kept"] = [f"COMMENT ON COLUMN {t['history']}.{c} IS {literal(text)}" for c, text, _ in on_columns if text] + [
-        f"ALTER VIEW {t['history']} ALTER COLUMN {c} SET DEFAULT {default}" for c, _, default in on_columns if default] \
-        + [s for (s,) in sql(conn, KEPT, [t["history"]])]  # the owner last
-    t["view_options"] = sql(conn, OPTIONS, [t["history"]])
-    for what, column in sql(conn, BOUND, [t["history"], t["mirror"], json.dumps(list(plan["moved"])),
-                                          json.dumps([*plan["moved"], *plan["gone"]]), t["log_table"]]):
-        t.setdefault("blocked", []).append(
-            f"the history view {t['name']}__history is created again for a change of columns, but {what} on it names "
-            f"{column}, which this run renames or drops, so it cannot be carried over")
-    alter(conn, t, f"the columns of {t['name']} change", f"DROP VIEW IF EXISTS {t['history']}", t["history"])
+    54), and for write_log the history view's grants, the statements that put back what a person put on it and its
+    options, or None."""
+    t["blocked"], view = [], None
+    if t["key"] and t["log"]:  # else a view of that name is a person's (check)
+        renamed_to = {old: new for new, old in plan["renamed"].items()}
+        on_columns = [(quote(plan["moved"].get(c, c)), text, default)
+                      for c, text, default in sql(conn, ON_COLUMNS, [t["history"]])]
+        view = ([(p, renamed_to.get(c, c), *rest) for p, c, *rest in sql(conn, GRANTS, [t["history"]])],
+                [f"COMMENT ON COLUMN {t['history']}.{c} IS {literal(text)}" for c, text, _ in on_columns if text]
+                + [f"ALTER VIEW {t['history']} ALTER COLUMN {c} SET DEFAULT {default}" for c, _, default in on_columns
+                   if default] + [s for (s,) in sql(conn, KEPT, [t["history"]])],  # the owner last
+                sql(conn, OPTIONS, [t["history"]]))
+        for what, column in sql(conn, BOUND, [t["history"], t["mirror"], json.dumps(list(plan["moved"])),
+                                              json.dumps([*plan["moved"], *plan["gone"]]), t["log_table"]]):
+            t["blocked"].append(
+                f"the history view {t['name']}__history is created again for a change of columns, but {what} on it "
+                f"names {column}, which this run renames or drops, so it cannot be carried over")
+        alter(conn, t, f"the columns of {t['name']} change", f"DROP VIEW IF EXISTS {t['history']}", t["history"])
     changes = {}
     logged = dict(sql(conn, COLUMNS, [t["log_table"]]))
     keys = stretches(conn, t) if logged else None  # while the columns it names have those names
@@ -1116,11 +1138,11 @@ def carry_out(conn, t, plan):
                             constraint=name)
             # without its primary key Postgres refuses the deletes of a mirror whose deletes a publication publishes
             if published := sql(conn, PUBLISHED, [t["mirror"]])[0][0]:
-                t.setdefault("blocked", []).append(
+                t["blocked"].append(
                     f"{why}, but {published} publishes its updates and deletes, for which the primary key is its "
                     f"replica identity: give it another for the change, ALTER TABLE {t['mirror']} REPLICA IDENTITY FULL")
-        # Postgres leaves NOT NULL behind, also where LIKE copied it, and in the mirror of a primary key a person set;
-        # a column still in a key it refuses to free
+        # Postgres leaves NOT NULL behind, also in a change log an older version created with LIKE, and in the mirror
+        # of a primary key a person set; a column still in a key it refuses to free
         for table, named, of in [(t["mirror"], {}, dict.fromkeys([*was, *plan["key"]["primary"]])),
                                  (t["log_table"], plan["retired"], was)][:2 if plan["key"]["log"] else 1]:
             if (loose := [c for c in of if c not in key]) and dropped:
@@ -1154,14 +1176,9 @@ def carry_out(conn, t, plan):
                 alter(conn, t, f"{table} would be widened {why}, {columns}",
                       f"ALTER TABLE {table} " + ", ".join(f"ALTER {quote(n)} TYPE {type}" for n, type in widened),
                       table, [n for n, _ in widened], drop=False)
-    if t.get("blocked"):
+    if t["blocked"]:
         raise Exception("; and ".join(t["blocked"]) + ": change or drop that, and the next run goes on")
-    return changes
-
-
-# the note in the columns table of a change of key, before the comment's text (the reader's versions may come first)
-KEYS_NOTE = "the change log's keys: "
-RETIRED_NOTE = "the change log's comment: "  # the note of a retired column, before its comment's text
+    return changes, view
 
 
 def comments(conn, t):
@@ -1254,9 +1271,8 @@ def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True
     and the catalogue gives all (IN_THE_WAY). Says whether the change was made.
     A drop locks what depends on what it drops before it refuses: a consumer who reads such a view while the run holds
     the mirror waits for the run, so the run does not wait for the view, which would be a deadlock (story 43); the
-    catalogue names it then. Every object is named with its schema, also one on the search path: the catalogue names
-    them under an empty search path, while the change runs under the run's own, which a consumer's code it calls (a
-    check constraint's function, an event trigger) may need."""
+    catalogue names it then. Every object is named with its schema: no schema of a person's is on the session's
+    search path (target.SESSION)."""
     sql(conn, "SAVEPOINT alter")  # under the lock_timeout of lock()
     try:
         sql(conn, statement)
@@ -1269,49 +1285,52 @@ def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True
             raise
         sql(conn, "ROLLBACK TO SAVEPOINT alter")
         done = False
-        sql(conn, "SET LOCAL search_path = ''")  # pg_describe_object then names every object with its schema
-        found = sql(conn, IN_THE_WAY, [table, json.dumps(columns), t["history"], constraint, drop])
-        sql(conn, "ROLLBACK TO SAVEPOINT alter")  # the search path as it was
+        found = sql(conn, IN_THE_WAY, [table, json.dumps(columns), t["history"] if t["key"] and t["log"] else None,
+                                       constraint, drop])
         named = "; ".join(f"{d} depends on {w}" for d, w, history in found if not history)
         if state == "55P03":
-            t.setdefault("blocked", []).append(f"{why}, but {named}, in use, so the run did not wait for it" if named
-                                               else f"{why}, but an object that depends on it was in use, so "
-                                                    "Postgres did not name it; the next run does")
+            t["blocked"].append(f"{why}, but {named}, in use, so the run did not wait for it" if named
+                                else f"{why}, but an object that depends on it was in use, so Postgres did not name "
+                                     "it; the next run does")
         elif named or not found:  # else only the history view, whose drop is stopped already with what is in its way
             detail = named or details["PG_DIAG_MESSAGE_DETAIL"].replace("\n", "; ")
-            t.setdefault("blocked", []).append(f"{why}, but {detail}")
+            t["blocked"].append(f"{why}, but {detail}")
     return done
 
 
-def write_log(conn, t, staged, log_columns, names, closed=None):
-    """After the mirror is published, in the same transaction: a log that exists gets the diff, a new one begins
-    with the whole mirror, so that replaying a log from the last change of key always gives the mirror; `closed`, the
-    columns a person dropped from the mirror, get a U for every row whose latest version differs in one. The
-    history view is created when missing and replaced when the log got a column; otherwise it is not touched, so takes
-    no lock."""
+def write_log(conn, t, staged, log_columns, names, differs, closed, view):
+    """After the mirror is published, in the same transaction: a log that exists gets the diff where it `differs`, a
+    new one begins with the whole mirror, so that replaying a log from the last change of key always gives the mirror;
+    `closed`, the columns a person dropped from the mirror, get a U for every row whose latest version differs in one.
+    The history view is created when missing and replaced when the log got a column; otherwise it is not touched, so
+    takes no lock. `view`: what carry_out found on it before it dropped it, or None."""
     if log_columns:
-        widened = add_columns(conn, t["log_table"], staged, log_columns)
-        rows = f"SELECT _op, {names} FROM _diff"
+        added = add_columns(conn, t["log_table"], staged, log_columns)
+        rows = f"SELECT _op, {names} FROM _diff" if differs else None
     else:
-        sql(conn, f"CREATE TABLE {t['log_table']} (_run bigint, _op text, _loaded_at timestamptz, LIKE {t['mirror']})")
+        # the mirror's columns without NOT NULL, which a person may have set and the U rows of a column gone break
+        sql(conn, f"CREATE TABLE {t['log_table']} AS SELECT NULL::bigint AS _run, NULL::text AS _op, "
+                  f"NULL::timestamptz AS _loaded_at, m.* FROM ONLY {t['mirror']} m WITH NO DATA")
         # its one key said, so that a change of key the columns table noted for an earlier change log does not stop it
         keys_of_log(conn, t, [{"key": t["key"]}])
-        rows = f"SELECT 'I', {names} FROM ONLY {t['mirror']}"
-    # now() is the transaction's moment, the one that goes into tables.loaded_at
-    sql(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {names}) SELECT $1, now(), * FROM ({rows}) r",
-        [t["run"]])
+        rows = f"SELECT 'I', {names} FROM ONLY {t['mirror']}"  # a table created just now, which no trigger is on
+    if rows:  # now() is the transaction's moment, the one that goes into tables.loaded_at
+        sql(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {names}) SELECT $1, now(), * FROM ({rows}) r",
+            [t["run"]])
     if closed:  # after this run's rows, in one pass over the change log (tickets 17, M3, and 18)
         key, mine, mirrored, gone = (", ".join(f"{a}{quote(c)}" for c in cs) for a, cs in (
             ("", t["key"]), ("", dict(staged)), ("m.", dict(staged)), ("", closed)))
         # a version is still current where it differs from the mirror, which has a value where the source kept one
         current = " OR ".join(f"l.{quote(c)} IS DISTINCT FROM m.{quote(c)}" if c in dict(staged) else
                               f"l.{quote(c)} IS NOT NULL" for c in closed)
-        sql(conn, f"""INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {mine})
-                       SELECT $1, now(), 'U', {mirrored} FROM ONLY {t['mirror']} m
-                         JOIN (SELECT DISTINCT ON ({key}) {key}, {gone} FROM ONLY {t['log_table']}
-                                ORDER BY {key}, _loaded_at DESC, _op = 'D') l USING ({key})
-                        WHERE {current}""", [t["run"]])
-    if log_columns and not widened and sql(conn, "SELECT to_regclass($1) IS NOT NULL", [t["history"]])[0][0]:
+        rows = f"""SELECT 'U', {mirrored} FROM ONLY {t['mirror']} m
+                     JOIN (SELECT DISTINCT ON ({key}) {key}, {gone} FROM ONLY {t['log_table']}
+                            ORDER BY {key}, _loaded_at DESC, _op = 'D') l USING ({key})
+                    WHERE {current}"""
+        if sql(conn, f"SELECT 1 FROM ({rows}) r LIMIT 1"):  # as above, only with rows; asked once for a column
+            sql(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {mine}) SELECT $1, now(), * "
+                      f"FROM ({rows}) r", [t["run"]])
+    if log_columns and not added and sql(conn, "SELECT to_regclass($1) IS NOT NULL", [t["history"]])[0][0]:
         return
     columns = ", ".join(quote(c) for c, _ in sql(conn, COLUMNS, [t["log_table"]])
                         if c not in ("_run", "_op", "_loaded_at"))
@@ -1326,10 +1345,11 @@ def write_log(conn, t, staged, log_columns, names, closed=None):
               FROM ONLY {t['log_table']}{cut}) h
          WHERE _op <> 'D'""")
     # decision 54: the options a person gave it, which a view created or replaced without them loses
-    [(options,)] = t.pop("view_options", None) or sql(conn, OPTIONS, [t["history"]]) or [(None,)]
+    grants, kept, options = view or ([], [], sql(conn, OPTIONS, [t["history"]]))
+    [(options,)] = options or [(None,)]
     sql(conn, f"CREATE OR REPLACE VIEW {t['history']}{f' WITH ({options})' if options else ''} AS"
               + "\n        UNION ALL".join(branches))
-    for privilege, column, grantee, option, grantor in t.pop("grants", []):  # those carry_out found before the drop
+    for privilege, column, grantee, option, grantor in grants:
         # decision 54: a grant a grantee passed on comes back from it, given as that role; Postgres 14 to 17 take no
         # other grantor than the current role (GRANTED BY). Where the run's role may not act as it, the grantor may
         # no longer reach the view (USAGE on its schema) or no longer holds the grant option (a column's grant outlives
@@ -1351,7 +1371,7 @@ def write_log(conn, t, staged, log_columns, names, closed=None):
                     raise
                 sql(conn, "ROLLBACK TO SAVEPOINT grantor")  # the role too
         sql(conn, grant)
-    for statement in t.pop("kept", []):  # those carry_out found before the drop
+    for statement in kept:
         sql(conn, statement)
 
 
@@ -1394,6 +1414,11 @@ def prune(conn, t):
     sql(conn, "UPDATE _rowvioli.tables SET pruned_at = now() WHERE id = $1", [t["id"]])
 
 
+# the fields of a row of _rowvioli.columns and their types, but its id
+FIELDS = {"target_schema": "text", "target_table": "text", "column": "text", "type": "text", "source_type": "text",
+          "key": "int", "mirror": "boolean", "was": "text", "by": "text", "note": "text"}
+
+
 def record_columns(conn, t, delivered, mirror, log_columns, changes):
     """Decision 54, last in publishing, in its transaction: what the columns of mirror and change log are now
     against what `_rowvioli.columns` says, as rows of `columns__log` with this transaction's moment. `mirror` and
@@ -1409,19 +1434,16 @@ def record_columns(conn, t, delivered, mirror, log_columns, changes):
     # the primary key's order, not the definition's: the same columns in another order are the same key (story 20)
     key = {k: i + 1 for i, (k,) in enumerate(sql(conn, PRIMARY_KEY, [t["mirror"]]))}
     delivered = dict(delivered)
-    with conn.cursor() as c:
-        c.execute("""SELECT target_schema, target_table, "column", type, source_type, "key", mirror, was, "by", note,
-                            to_regclass(format('%I.%I', target_schema, target_table)) IS NULL
-                       FROM _rowvioli.columns WHERE id = $1""", [t["id"]])
-        recorded = c.fetchall()
-    names = ["target_schema", "target_table", "column", "type", "source_type", "key", "mirror", "was", "by", "note"]
-    old = {r[2]: dict(zip(names, r)) for r in recorded if (r[0], r[1]) == (t["schema"], t["table"])}
+    fields = ", ".join(f'"{f}"' for f in FIELDS)
+    recorded = sql(conn, f"""SELECT {fields}, to_regclass(format('%I.%I', target_schema, target_table)) IS NULL
+                              FROM _rowvioli.columns WHERE id = $1""", [t["id"]])
+    old = {r[2]: dict(zip(FIELDS, r)) for r in recorded if (r[0], r[1]) == (t["schema"], t["table"])}
     # the text to put back a retired column's comment (check) goes on with every later row of it, as `was` does, also
     # under a new target name
     retired = {r[2]: RETIRED_NOTE + retired_comment(r[9])
                for r in recorded if r[9] and RETIRED_NOTE in r[9] and not r[6]}
     # a mirror renamed by hand: what was recorded under a name that is no table any more is closed
-    rows = [{**dict(zip(names, r)), "op": "D", "by": "hand"} for r in recorded if r[10]]
+    rows = [{**dict(zip(FIELDS, r)), "op": "D", "by": "hand"} for r in recorded if r[10]]
     rows += [{**r, "op": "D", "by": "hand"} for name, r in old.items() if name not in now]
     for name, (type, in_mirror) in now.items():
         # one the source did not deliver keeps the type it last did, a retired one that of the name it had (story 34)
@@ -1461,10 +1483,9 @@ def record_columns(conn, t, delivered, mirror, log_columns, changes):
                 r["by"] = "definition"
         if r["by"] == "source" and differs:
             r.update({"by": "reader", "note": "; ".join(filter(None, [note, r["note"]]))})
-    recordset = """jsonb_to_recordset($1::jsonb) AS x(op text, target_schema text, target_table text, "column" text,
-                type text, source_type text, "key" int, mirror boolean, was text, "by" text, note text)"""
+    typed = ", ".join(f'"{f}" {type}' for f, type in FIELDS.items())
+    recordset = f"jsonb_to_recordset($1::jsonb) AS x(op text, {typed})"
     payload = json.dumps(rows)
-    fields = 'target_schema, target_table, "column", type, source_type, "key", mirror, was, "by", note'
     sql(conn, f"INSERT INTO _rowvioli.columns__log SELECT $2::bigint, op, now(), {fields}, $3::int FROM {recordset}",
         [payload, t["run"], t["id"]])
     sql(conn, f"""DELETE FROM _rowvioli.columns c USING {recordset} WHERE x.op = 'D'
@@ -1516,6 +1537,10 @@ def fail(conn, t, reason):
     return {"status": "ok", **dict(zip(("inserted", "updated", "deleted"), counts))}
 
 
+CHANNEL = sys.stdout  # the line to the worker; main takes it away from fd 1
+ORPHANED = []  # the worker died: the run asked itself to end
+
+
 def say(**line):
     print(json.dumps(line), file=CHANNEL, flush=True)
 
@@ -1533,15 +1558,12 @@ def long(what):
             say(long=None)
 
 
-CHANNEL = sys.stdout  # the line to the worker; main takes it away from fd 1
-ORPHANED = []  # the worker died: the run asked itself to end
-
-
 def orphaned():
     """Decision 33: a worker killed hard takes its runs with it. Stdin is a pipe from the worker that it never
     writes to; it ends with the worker on every platform (a parent id does not change on Windows), and the run
     process ends with it; its connection and lock go too. On POSIX it first asks itself as the worker asks a run
-    (work.interrupt), so that its driver cancels what it waits for and it records `worker lost`, and ends after 5 seconds."""
+    (work.interrupt), so that its driver cancels what it waits for and it records `worker lost`, and ends after 5
+    seconds."""
     while os.read(0, 4096):  # not sys.stdin.buffer.read(): its lock aborts the interpreter if it exits meanwhile
         pass
     if os.name != "nt":
@@ -1572,8 +1594,13 @@ def main(worker, source, table, since=""):
     try:
         answer = load(conn, t)
     except BaseException as e:  # everything, so no unscrubbed traceback reaches stderr (open point F4)
-        answer = {"reason": reason_line(t.get("values", []), e, t.get("step", "claiming"), t.get("source_table"),
-                                       t.get("source"), not t.get("key"))}
+        step = t.get("step", "claiming")
+        try:
+            answer = {"reason": reason_line(t.get("values", []), e, step, t.get("source_table"), t.get("source"),
+                                           not t.get("key"))}
+        except Exception:  # an exception whose text raises in turn: the run fails all the same, with a reason
+            answer = {"reason": plain(f"the driver gave a message rowvioli cannot read while {step} "
+                                      f"({type(e).__name__})")}
     if "reason" in answer:  # outside the except, so a failing fail() cannot print the unscrubbed error with it
         try:
             answer = fail(conn, t, "worker lost" if ORPHANED else answer["reason"])

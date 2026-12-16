@@ -136,15 +136,35 @@ def test_a_table_or_view_of_the_team_named_like_the_change_log_or_history_view_i
     assert erp.target(f"select * from {name}") == before
 
 
-@pytest.mark.parametrize("table, name", [('"public.notes" = {}', "raw_erp.notes__history"),
-                                         ('"public.customers" = { key = ["customer_no"], log = false }',
-                                          "raw_erp.customers__history")])
-def test_a_view_of_the_team_named_like_a_history_view_beside_a_table_without_a_change_log_is_no_stop(erp, table, name):
+@pytest.mark.parametrize("table, name, widen", [
+    ('"public.notes" = {}', "raw_erp.notes__history", "alter table notes alter n type bigint; "
+                                                      "insert into notes values ('c', 5000000000)"),
+    ('"public.customers" = { key = ["customer_no"], log = false }', "raw_erp.customers__history",
+     "alter table customers alter customer_no type bigint; insert into customers values (5000000000, 'Dora', null)")])
+def test_a_view_of_the_team_named_like_a_history_view_beside_a_table_without_a_change_log_is_no_stop(
+        erp, table, name, widen):
     erp.target("create schema raw_erp")  # review of ticket 17, M2: such a table has no history view, and 0.4.1 loaded
     erp.target(f"create view {name} as select 1 as x")
+    view = erp.target(f"select to_regclass('{name}')::oid")
     apply(erp, definition(erp, table + "\n"))
     ok(erp)
-    assert erp.target(f"select * from {name}") == [(1,)]
+    source = table.split('"')[1].split(".")[1]
+    # neither a column added nor one widened, which lock and carry out the change of columns, takes the view for it
+    for change in (f"alter table {source} add column phone text", widen):
+        erp.source(change)
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        ok(erp)
+        assert erp.target(f"select to_regclass('{name}')::oid") == view
+        assert erp.target(f"select * from {name}") == [(1,)]
+
+
+def test_a_view_of_the_team_named_like_a_history_view_that_reads_a_column_to_widen_is_named_as_in_the_way(erp):
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"], log = false }\n'))
+    ok(erp)
+    erp.target("create view raw_erp.customers__history as select * from raw_erp.customers")
+    erp.source("alter table customers alter customer_no type bigint; insert into customers values (5000000000, 'D')")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert "view raw_erp.customers__history depends on column customer_no of table raw_erp.customers" in failed(erp)
 
 
 def test_a_new_source_column_appears_in_the_mirror_and_the_change_log_with_values(erp):
