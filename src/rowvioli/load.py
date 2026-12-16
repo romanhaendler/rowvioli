@@ -105,7 +105,7 @@ def load(conn, t):
         sql(conn, "ALTER TABLE _stage " + ", ".join(f"ADD {quote(n)} {type}" for n, type in missing))
         staged = sql(conn, COLUMNS, ["pg_temp._stage"])
     plan = check(conn, t, staged, mirror, log_columns, renamed)
-    staged, plan["widen"], plan["followed"] = fit(conn, t, staged, mirror, log_columns, plan["renamed"])
+    staged, plan["widen"], plan["followed"] = fit(conn, t, staged, mirror, log_columns, plan["renamed"], plan["cast"])
     t["step"] = "comparing with the mirror"
     # decision 54: the steps that write a row per row, named to the worker in case they outlast max_seconds
     replaced = plan["key"].get("by") == "definition"
@@ -205,7 +205,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
     # the key after the renames: Postgres renames a column inside the primary key by itself (decision 54)
     renamed_to = {old: new for new, old in renamed.items()}
     primary_key = [renamed_to.get(k, k) for (k,) in sql(conn, PRIMARY_KEY, [t["mirror"]])] if mirror else []
-    plan = {"renamed": renamed, "proven": {}, "gone": [], "retired": {}, "key": {}, "unpinned": []}
+    plan = {"renamed": renamed, "proven": {}, "gone": [], "retired": {}, "key": {}, "unpinned": [], "cast": {}}
     # a change log that exists is complete, and the program never ends one: a run that would leave it behind its mirror,
     # or lay a new mirror's history over it, fails, before a column or the key is looked at
     if log_columns and not (key and t["log"] and mirror):
@@ -226,6 +226,17 @@ def check(conn, t, staged, mirror, log_columns, renamed):
         proofs = proven(conn, t, mirror, staged, log_columns, renamed)
         renamed.update({new: old for new, (old, _) in proofs.items()})
         plan["proven"] = {new: note for new, (_, note) in proofs.items()}
+    # a text column of a source with a catalog whose type is now of another family takes it in place, as a widening,
+    # where every value of mirror and change log casts to it: the text a type wrote, such as 0.9.3's for an inet
+    # (decision 54, 2026-12-16). Not a file's or REST's, whose types the definition gives or the data guess
+    if cast := [(n, types[n]) for n, type in mirror if not t["catalog"] and n in types and n not in renamed.values()
+                and family(types[n]) != family(type) and (logged.get(n) if log_columns else type) == type
+                and (type == "text" or type == "text[]" and types[n].endswith("[]"))]:
+        with long(f"reading {', '.join(n for n, _ in cast)} in every row of {t['name']}"
+                  + (" and its change log" if log_columns else "") + " to tell whether each value casts to the "
+                  "source's type; raise max_seconds once, until a run has told it"):
+            plan["cast"] = dict(casts(conn, t["log_table"], casts(conn, t["mirror"], cast)) if log_columns
+                                else casts(conn, t["mirror"], cast))
     for name, type in mirror:
         if name in renamed.values():
             continue
@@ -250,7 +261,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                 raise Exception(f"column {name} is missing in the source, and no change log keeps its values, so a "
                                 f"person drops it: ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}")
             plan["gone"].append(name)
-        elif family(types[name]) != family(type):  # another family goes and comes (decision 54)
+        elif family(types[name]) != family(type) and name not in plan["cast"]:  # goes and comes (decision 54)
             changed = f"column {name} has changed its type from {type} to {types[name]}"
             if name in (t["key"] or []):  # first: a drop would take the key column for good
                 raise Exception(f"{changed}, a type of another family in the key, so a row before cannot be told "
@@ -544,12 +555,13 @@ def wider(a, b):
     return f"numeric({before + after},{after})" if before + after <= 1000 else "numeric"
 
 
-def fit(conn, t, staged, mirror, log_columns, renamed):
+def fit(conn, t, staged, mirror, log_columns, renamed, cast):
     """Decision 54: a staged column of the family of the mirror's or the change log's column keeps that type while every
     value fits it, so that the comparison happens in the target type; where one does not, that column is widened to
     the type that holds both. A renamed column is fitted to its old one. Returns the staged columns with the types
     they are checked and published in, the widenings as (table, column under its new name, type), and the change
-    log's columns among them that follow a type a person widened in the mirror, under the plan's lock."""
+    log's columns among them that follow a type a person widened in the mirror, under the plan's lock. `cast`, the text
+    columns check() makes the source's type in place, are widenings to it."""
     types, had = dict(staged), dict(mirror)
     renamed_to = {old: new for new, old in renamed.items()}
     # not one the source retires: that log column takes another name in this run
@@ -565,12 +577,27 @@ def fit(conn, t, staged, mirror, log_columns, renamed):
                for table, name, into in misfits(conn, [p for p in pairs if wider(p[2], types[p[1]]) != p[2]])]
     follow = [(t["log_table"], renamed_to.get(n, n), into) for n, into in followed.items()
               if (t["log_table"], renamed_to.get(n, n)) not in {w[:2] for w in widened}]
-    widened += follow
+    widened += follow + [(table, n, type) for n, type in cast.items()
+                         for table in (t["mirror"], t["log_table"])[:2 if log_columns else 1]]
     # the staging table is not altered: the target's type applies on insert, where it now changes no value. A column
     # back in its family takes the change log's type (cases A12)
     taken = {name: into for table, name, into in pairs + widened
              if table == t["mirror"] or renamed.get(name, name) not in had}
     return [(name, taken.get(name, type)) for name, type in staged], widened, [name for _, name, _ in follow]
+
+
+def casts(conn, table, columns):
+    """The (column, type) of `columns` whose every value in `table` casts to the type, in one scan; a value that does
+    not raises, and column by column finds which."""
+    if not columns:
+        return []
+    try:
+        sql(conn, f"SELECT {', '.join(f'count({quote(n)}::{type})' for n, type in columns)} FROM ONLY {table}")
+        return columns
+    except Exception as e:
+        if not (getattr(e, "sqlstate", None) or "").startswith("22"):  # data_exception: a value that is none of it
+            raise
+        return [] if len(columns) == 1 else [c for column in columns for c in casts(conn, table, [column])]
 
 
 def misfits(conn, columns):
@@ -878,8 +905,9 @@ def diff(conn, t, staged, mirror, plan):
     # a new column is null in the mirror once added, and one that went is null in the source, so a row differs only
     # if the other side has a value there
     s = ", ".join(f"s.{quote(c)}" if c in staging else f"NULL::{type}" for c, type in columns)
-    m = ", ".join(f"m.{quote(read[c])}" + (f"::{type}" if had[read[c]] in JSONB else "") if c in read
-                  else f"NULL::{type}" for c, type in columns)
+    # a text column the plan makes the source's type is compared in it, as json is as jsonb
+    m = ", ".join(f"m.{quote(read[c])}" + (f"::{type}" if had[read[c]] in JSONB or c in plan["cast"] else "")
+                  if c in read else f"NULL::{type}" for c, type in columns)
     names = ", ".join(quote(c) for c, _ in columns)
     if not t["key"]:  # the whole row is the key: the copies of every row on each side, and where the mirror's lie
         n, ctids, side, ctid = spare(columns, "_n", "_ctids", "_side", "_ctid")
@@ -892,7 +920,8 @@ def diff(conn, t, staged, mirror, plan):
                                           f"coalesce(-sum({n}) FILTER (WHERE {n} < 0), 0) FROM _diff")
         return {"inserted": int(inserted), "updated": 0, "deleted": int(deleted)}
     first = quote(read.get(t["key"][0], t["key"][0]))
-    on = " AND ".join(f"s.{quote(k)} = m.{quote(read.get(k, k))}" for k in t["key"])
+    on = " AND ".join(f"s.{quote(k)} = m.{quote(read.get(k, k))}" + (f"::{staging[k]}" if k in plan["cast"] else "")
+                      for k in t["key"])
     if plan["key"].get("by") == "definition":  # under another key: every old row goes, every new comes
         sql(conn, f"CREATE TEMP TABLE _diff (_op, {names}) AS "
                   f"SELECT 'D'::text, {m} FROM ONLY {t['mirror']} m UNION ALL SELECT 'I'::text, {s} FROM _stage s")
@@ -1225,11 +1254,16 @@ def carry_out(conn, t, plan):
         if widened := [(name, type) for into, name, type in plan["widen"] if into == table]:
             columns = ", ".join(f"column {name} to {type}" for name, type in widened)
             hand = set(plan["followed"]) if table == t["log_table"] else set()
-            why = " and ".join(w for w, some in [("for values of the source", len(widened) > len(hand)),
+            cast = [n for n, _ in widened if n in plan["cast"]]
+            why = " and ".join(w for w, some in [("for values of the source", len(widened) > len(hand) + len(cast)),
                                                  ("to follow the mirror, which a person widened", hand)] if some)
+            why = " and ".join(filter(None, [why and f"widened {why}",
+                                             cast and "given the source's type, which each of its values casts to"]))
             with long(f"widening {table}, {columns}; raise max_seconds once, until a run has widened it"):
-                alter(conn, t, f"{table} would be widened {why}, {columns}",
-                      f"ALTER TABLE {table} " + ", ".join(f"ALTER {quote(n)} TYPE {type}" for n, type in widened),
+                alter(conn, t, f"{table} would be {why}, {columns}",
+                      f"ALTER TABLE {table} " + ", ".join(f"ALTER {quote(n)} TYPE {type}"
+                                                          + (f" USING {quote(n)}::{type}" if n in cast else "")
+                                                          for n, type in widened),
                       table, [n for n, _ in widened], drop=False)
     if t["blocked"]:
         raise Exception("; and ".join(t["blocked"]) + ": change or drop that, and the next run goes on")
