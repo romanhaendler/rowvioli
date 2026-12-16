@@ -217,12 +217,18 @@ Wrong, and now so:
 5. **A cast that fails names its column.** Postgres names neither column nor row (`value "4000000000" is out of
    range for type integer`, 22003, no column in the details), and the message holds a value: the run finds the
    column (each alone, under a savepoint) and says it with the type, the value withheld.
-6. **A table without a change log stops once.** Decision 54 lets a column of another family go and come back only
-   with a change log. A table without a key, or with `log = false`, that holds a `numeric[]`, a `money[]`, an
-   `oid[]` or one of the listed types stops at its first run after the upgrade, with the `DROP COLUMN` in its
-   reason, until a person runs it. The changelog says so first, with a query that lists such columns of the
-   mirrors before the upgrade. Whether the run converts such a column in place instead is the owner's decision
-   (open on 2026-12-16).
+6. **A text column becomes the source's type in place** (decided by the owner on 2026-12-16; a package of its
+   own, after the types). Decision 54 lets a column of another family go and come back only with a change log, so
+   a table without a key, or with `log = false`, that holds a `numeric[]`, a `money[]`, an `oid[]` or one of the
+   listed types would stop at its first run after the upgrade. Instead: a mirror's column of `text` or `text[]`
+   whose staged type is of another family is made that type where every value of the mirror, and of the change
+   log where there is one, casts to it, on the way a widening takes today (mirror and change log altered under the
+   plan's lock, what depends on the column stops the run with its name, a step that may outlast `max_seconds` is
+   said). Where a value does not cast, the rule is as before: the column goes and comes back, or the run stops.
+   Tests: a mirror as 0.9.3 left it with a `numeric[]`, an `inet` and a range, with and without a change log, with
+   and without a key: the run ends ok, the column has the source's type, its values are the source's, the change
+   log's history of the column is not ended; a text column with one value that is none of the new type goes the
+   old way. The changelog names the change of type under "Changed".
 
 Not validated: a whole run of rowvioli through the new path (the tests of the implementation do that); a pooler
 between rowvioli and the source; the space the rewrite of `_stage` takes for a table of many gigabytes (it holds
