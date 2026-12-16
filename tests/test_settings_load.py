@@ -4,7 +4,8 @@ import time
 
 import adbc_driver_manager
 
-from test_run import apply, definition, erp, ok, run  # noqa: F401  (erp is a fixture)
+from test_run import (ARRAYS, NAMED, apply, column_types, definition, erp, ok, rows,  # noqa: F401  (erp is a fixture)
+                      run)
 from rowvioli.reason import reason_line
 
 UPDATE = "UNAUTHORIZED: [libpq] Failed to execute query 'UPDATE t SET x = $1': "
@@ -109,3 +110,34 @@ def test_a_worker_role_whose_name_needs_quotes_changes_the_columns(erp):
         assert r.returncode == 0, r.stdout
     finally:
         erp.target(f"""drop owned by "{role}" cascade; drop role "{role}" """)
+
+
+def test_types_read_as_text_arrive_alike_whatever_the_settings_of_source_and_target(erp):
+    erp.source("create type mood as enum ('sad', 'ok'); create domain whole as int")
+    columns = {**{c: t for c, (t, *_) in ARRAYS.items()}, **{c: t for c, (t, _, _) in NAMED.items()},
+               "s_ts": "timestamp", "s_tz": "timestamptz", "s_n": "numeric", "s_m": "money"}
+    erp.source(f"create table mixed (id int primary key, {', '.join(f'{c} {t}' for c, t in columns.items())})")
+    erp.source("insert into mixed (id) values (1), (2)")
+    for c, (t, one, two, _) in ARRAYS.items():
+        erp.source(f"update mixed set {c} = case id when 1 then array[[%s, %s], [%s, null]]::{t} "
+                   f"else ('[0:1]=' || array[%s, %s]::{t}::text)::{t} end", [one, two, two, one, two])
+    for c, (t, one, two) in NAMED.items():
+        erp.source(f"update mixed set {c} = case id when 1 then %s::{t} else %s::{t} end", [one, two])
+    erp.source("update mixed set s_ts = 'infinity', s_tz = '1800-01-01 00:00+00', s_n = 'NaN', s_m = 12.5 where id = 1;"
+               "update mixed set s_ts = '0044-03-15 12:00 BC', s_tz = 'infinity', s_n = 1.50, s_m = -3 where id = 2")
+    hostile = {erp.source: ["datestyle = 'SQL, DMY'", "intervalstyle = 'sql_standard'", "timezone = 'America/St_Johns'",
+                            "bytea_output = 'escape'", "extra_float_digits = 0"],
+               erp.target: ["datestyle = 'German, DMY'", "intervalstyle = 'iso_8601'", "timezone = 'Asia/Kolkata'",
+                            "extra_float_digits = -15", "bytea_output = 'escape'"]}
+    for query, settings in hostile.items():
+        for setting in settings:
+            query(f"alter database {query('select current_database()')[0][0]} set {setting}")
+    apply(erp, definition(erp, '"public.mixed" = { key = ["id"] }\n'))
+    ok(erp)
+    assert run(erp, "erp")[1]["tables"]["raw_erp.mixed"] == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
+    for query in hostile:
+        query(f"alter database {query('select current_database()')[0][0]} reset all")
+    cast = {"js": "::jsonb[]", "m": "::numeric[]", "o": "::bigint[]", "s_m": "::numeric"}
+    assert rows(erp.target, f"select id, {', '.join(f'{c}::text' for c in columns)} from raw_erp.mixed") == rows(
+        erp.source, f"select id, {', '.join(f'{c}{cast.get(c, str())}::text' for c in columns)} from mixed")
+    assert ("s_m", "numeric") in column_types(erp, "raw_erp.mixed")

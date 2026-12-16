@@ -9,7 +9,7 @@ from test_checks import failed
 from test_columns_go_and_come import log_replays
 from test_file import files, load  # noqa: F401 (files is a fixture)
 from test_history import MIRROR, again, at
-from test_run import apply, definition, erp, ok, rows  # noqa: F401 (erp is a fixture)
+from test_run import apply, definition, erp, ok, rows, run  # noqa: F401 (erp is a fixture)
 
 TYPES = ("select format_type(atttypid, atttypmod) from pg_attribute where attname = %s and attrelid in "
          "(%s::regclass, (%s || '__log')::regclass) order by attrelid::regclass::text")
@@ -115,6 +115,40 @@ def test_B6_B8_without_a_change_log_a_type_of_another_family_stops_and_says_how_
     again(erp)
     assert erp.target("select format_type(atttypid, atttypmod) from pg_attribute where attname = 'a' "
                       "and attrelid = 'raw_erp.amounts'::regclass") == [("timestamp with time zone",)]
+
+
+@pytest.mark.parametrize("type, value", [("numeric[]", "{1.50,-Infinity}"), ("money[]", "{1.50}"),
+                                         ("inet", "10.0.0.1/8"), ("int4range", "[1,5)")])
+@pytest.mark.parametrize("log", [True, False])
+def test_a_text_column_of_0_9_3_for_a_type_that_now_arrives_as_itself_goes_and_comes_or_stops(erp, type, value, log):
+    # 0.9.3 delivered these as text (and text[]); the next package makes such a column the source's type in place
+    was = "text[]" if type.endswith("[]") else "text"
+    erp.source(f"create table amounts (id int primary key, a {was}); insert into amounts values (1, '{value}')")
+    apply(erp, definition(erp, f'"public.amounts" = {{ key = ["id"]{"" if log else ", log = false"} }}\n'))
+    ok(erp)
+    erp.source(f"alter table amounts alter a type {type} using a::{type}")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    now = {"money[]": "numeric[]"}.get(type, type)
+    if not log:
+        assert failed(erp).startswith(f"column a has changed its type from {was} to {now}, and no change log keeps")
+        return
+    ok(erp)
+    assert types(erp, "a") == [now, now]
+    assert erp.target("select a::text from raw_erp.amounts") == erp.source(f"select a::{now}::text from amounts")
+    log_replays(erp, "raw_erp.amounts")
+
+
+def test_an_array_of_0_9_3_flattened_from_two_dimensions_is_written_again_once_in_its_shape(erp):
+    amounts(erp, "integer[]", "(1, '{{1,2},{3,4}}'), (2, '{5,6}')")
+    for table in ("raw_erp.amounts", "raw_erp.amounts__log"):  # as 0.9.3 left them
+        erp.target(f"update {table} set a = array(select unnest(a))")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.amounts"] == {"status": "ok", "inserted": 0, "updated": 1,
+                                                               "deleted": 0}
+    assert erp.target("select a::text from raw_erp.amounts order by id") == [("{{1,2},{3,4}}",), ("{5,6}",)]
+    assert run(erp, "erp")[1]["tables"]["raw_erp.amounts"] == {"status": "ok", "inserted": 0, "updated": 0,
+                                                               "deleted": 0}
+    log_replays(erp, "raw_erp.amounts")
 
 
 def test_C7_a_key_column_is_widened_like_any_other_and_a_consumers_foreign_key_keeps_its_type(erp):  # story 21

@@ -5,7 +5,8 @@ a nested call while the batches are read; `unreadable` raises an exception whose
 `odd` it delivers what the contract does not allow: `list` a list for a batch, `schemas` two batches of two schemas.
 With the option `print` it writes the connection to stderr, as a chatty driver might, and a progress bar to stdout, as DuckDB does. With the option `threads` it writes the thread that calls it,
 reads each batch and closes it to the file it names. With the option `days` it delivers them as dates, days since 1970,
-in each of 1000 batches."""
+in each of 1000 batches. With the option `meta` the column `n` carries it as its Arrow field's metadata, as the
+contract's `rowvioli:type` and `rowvioli:infinity`."""
 import os
 import re
 import threading
@@ -50,7 +51,8 @@ def batches(connection, options):
     if "records" in options:  # objects, a column per key
         yield pa.RecordBatch.from_pylist(options["records"])
         return
-    yield pa.record_batch({"n": options.get("rows", [1, 2, 3])})
+    n = pa.array(options.get("rows", [1, 2, 3]))
+    yield pa.record_batch([n], schema=pa.schema([pa.field("n", n.type, metadata=options.get("meta"))]))
     if options.get("fail") == "deep":
         leak(connection)
 

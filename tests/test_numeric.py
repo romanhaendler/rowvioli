@@ -23,10 +23,9 @@ def test_a_new_mirror_has_the_sources_precision_and_scale_and_a_second_run_finds
            " (3, -0.01, 1234567890123456789012345678.0123456789, 123456789012345678901234567890123456789012345.12345,"
            " 0.000000000000000000000000000001, 99999, -99900, -0.00999)")
     ok(erp)
-    # beyond Arrow's 38 digits, unconstrained (the driver's decimal256), and with a scale outside 0 to the precision,
-    # which a target before Postgres 15 cannot hold, it stays numeric
+    # with a scale outside 0 to the precision, which a target before Postgres 15 cannot hold, it is numeric
     assert column_types(erp, "raw_erp.prices") == [("id", "integer"), ("a", "numeric(12,2)"), ("b", "numeric(38,10)"),
-                                                   ("c", "numeric"), ("d", "numeric"), ("e", "numeric(5,0)"),
+                                                   ("c", "numeric(50,5)"), ("d", "numeric"), ("e", "numeric(5,0)"),
                                                    ("f", "numeric"), ("g", "numeric")]
     assert column_types(erp, "raw_erp.prices__log")[3:] == column_types(erp, "raw_erp.prices")
     text = "select id, a::text, b::text, e::text, f::text, g::text from {} order by id"
@@ -37,8 +36,9 @@ def test_a_new_mirror_has_the_sources_precision_and_scale_and_a_second_run_finds
     assert run(erp, "erp")[1]["tables"]["raw_erp.prices"] == UNCHANGED
 
 
-def test_a_numeric_without_precision_and_one_beyond_38_digits_arrive_without_trailing_zeros(erp):
-    # the connector delivers both as decimal256, which the run stages as text and Postgres reads as numeric
+def test_a_numeric_without_precision_and_one_beyond_38_digits_arrive_as_the_source_has_them(erp):
+    # the connector delivers them as Postgres writes them, which the run casts in the target; Arrow's decimal256 lost
+    # their trailing zeros
     prices(erp, "n numeric, w numeric(60, 20)",
            "(1, 0, 0), (2, -0, -0), (3, 1.5, -1.5), (4, 100, 1200), (5, 1e20, 1e20), (6, 1e-20, -1e-20),"
            " (7, 12345678901234567890.123456789, 12345678901234567890.123456789), (8, 2.500, 2.500), (9, null, null),"
@@ -47,25 +47,38 @@ def test_a_numeric_without_precision_and_one_beyond_38_digits_arrive_without_tra
            " (11, -0.00000000000000000000000000000000000001,"
            " -9999999999999999999999999999999999999999.99999999999999999999)")
     ok(erp)
-    assert column_types(erp, "raw_erp.prices") == [("id", "integer"), ("n", "numeric"), ("w", "numeric")]
-    for c in "nw":
-        assert erp.target(f"select id, {c}::text, scale({c}) from raw_erp.prices order by id") == erp.source(
-            f"select id, trim_scale({c})::text, scale(trim_scale({c})) from prices order by id")
-    assert erp.target("select n::text, scale(n), w::text, scale(w) from raw_erp.prices where id in (4, 8) "
-                      "order by id") == [("100", 0, "1200", 0), ("2.5", 1, "2.5", 1)]
+    assert column_types(erp, "raw_erp.prices") == [("id", "integer"), ("n", "numeric"), ("w", "numeric(60,20)")]
+    text = "select id, n::text, scale(n), w::text from {} order by id"
+    assert erp.target(text.format("raw_erp.prices")) == erp.source(text.format("prices"))
+    assert erp.target("select n::text from raw_erp.prices where id = 8") == [("2.500",)]
     assert run(erp, "erp")[1]["tables"]["raw_erp.prices"] == UNCHANGED
 
 
-def test_a_numeric_of_more_than_76_digits_loads_a_value_that_fits_though_postgres_writes_it_with_every_decimal(erp):
-    # 30 digits before the point and 50 written after it: 80, more than decimal256 holds before its zeros go
+def test_a_numeric_of_more_than_76_digits_keeps_its_type_and_values(erp):
+    # 30 digits before the point and 50 written after it: 80, more than decimal256 held
     prices(erp, "w numeric(100, 50)", "(1, 123456789012345678901234567890), (2, 0.5), (3, null)")
     ok(erp)
+    assert column_types(erp, "raw_erp.prices") == [("id", "integer"), ("w", "numeric(100,50)")]
+    erp.source("update prices set w = 1" + "0" * 49 + " where id = 3")  # 50 digits before the point: failed the run
+    assert run(erp, "erp")[1]["tables"]["raw_erp.prices"] == {**UNCHANGED, "updated": 1}
     assert erp.target("select id, w::text from raw_erp.prices order by id") == erp.source(
-        "select id, trim_scale(w)::text from prices order by id")
-    erp.source("update prices set w = 1" + "0" * 38 + " where id = 3")  # 39 digits before the point
-    assert failed(erp, "erp") == ("public.prices: column w has a value of more than 38 digits before or after the "
-                                  "point, the most a numeric without precision holds here; cast it in a view of the "
-                                  "source")
+        "select id, w::text from prices order by id")
+
+
+def test_a_mirror_of_before_with_numeric_for_more_than_38_digits_and_without_trailing_zeros_keeps_type_and_rows(erp):
+    prices(erp, "a numeric(12, 2), c numeric(50, 5), d numeric", "(1, 137.00, 1.50000, 2.500), (2, null, null, null)")
+    ok(erp)
+    # as 0.9 made them: numeric beyond 38 digits, the zeros of the driver's decimal256 gone
+    erp.target("drop view raw_erp.prices__history; alter table raw_erp.prices alter c type numeric;"
+               "alter table raw_erp.prices__log alter c type numeric;"
+               "update raw_erp.prices set c = trim_scale(c), d = trim_scale(d);"
+               "update raw_erp.prices__log set c = trim_scale(c), d = trim_scale(d)")
+    file = erp.target("select pg_relation_filenode('raw_erp.prices')")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.prices"] == UNCHANGED
+    assert column_types(erp, "raw_erp.prices") == [("id", "integer"), ("a", "numeric(12,2)"), ("c", "numeric"),
+                                                   ("d", "numeric")]
+    assert erp.target("select pg_relation_filenode('raw_erp.prices')") == file
+    assert erp.target("select c::text, d::text from raw_erp.prices where id = 1") == [("1.5", "2.5")]
 
 
 def test_an_existing_numeric_10_2_table_with_a_view_takes_an_unconstrained_numeric_whose_values_fit(erp):

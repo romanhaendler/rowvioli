@@ -627,6 +627,25 @@ def stage(conn, t):
                         f"column {overlong[0]} of the source is longer than 63 bytes, the most Postgres keeps of a name: "
                         "give it a shorter name in the source")
     t["own_types"] = {f.name for f in batches.schema if contract.OWN_TYPE.items() <= (f.metadata or {}).items()}
+    typed = {f.name: f.metadata[contract.TYPE].decode(errors="replace") for f in batches.schema
+             if contract.TYPE in (f.metadata or {})}
+    known = {type for type in set(typed.values()) if TYPED.fullmatch(type) and regtype(conn, type)}
+    marked = [f.name for f in batches.schema if contract.INFINITY.items() <= (f.metadata or {}).items()]
+    infinite = set()
+    for f in batches.schema:  # a type's text reaches SQL only as the name of a type of the target
+        if f.name in typed and not (typed[f.name] in known and pa.types.is_string(f.type)):
+            raise Exception(f'connector "{t["type"]}" gives column {f.name} a rowvioli:type that the contract does '
+                            'not allow: the name of a type of the target, such as "numeric(10,2)" or "inet[]", for a '
+                            "column of text")
+        if f.name in marked and not pa.types.is_timestamp(f.type):
+            raise Exception(f'connector "{t["type"]}" marks column {f.name} with rowvioli:infinity, which the contract '
+                            "allows for a timestamp only")
+
+    def noted(b):  # the columns that hold the placeholder for infinity, which the run sets back once
+        infinite.update(n for n in marked if pc.any(pc.equal(b.column(n).view(pa.int64()), 2**63 - 1)).as_py())
+        return b
+    if marked:
+        batches = pa.RecordBatchReader.from_batches(batches.schema, map(noted, batches))
     if (gone := [k for k in t["key"] or [] if k not in batches.schema.names]):
         raise Exception(f"table {t['source_table']} has no column {', '.join(gone)}, which the key names: give the "
                         "table a key of the columns it has: " + ", ".join(batches.schema.names))
@@ -664,13 +683,49 @@ def stage(conn, t):
             sql(conn, f"SELECT 1 FROM ONLY {t['mirror']} LIMIT 1"):
         raise Exception("the source delivered zero rows; max_delete_share = 1.0 allows an empty table")
     # the driver writes Arrow's json only as json; a decimal256's text becomes numeric without the trailing zeros, as
-    # the driver writes the decimal. One ALTER, so _stage is rewritten once
+    # the driver writes the decimal; a text the connector types becomes that type. One ALTER, so _stage is rewritten
+    # once
+    staged = sql(conn, COLUMNS, ["pg_temp._stage"])
     altered = [f"ALTER {quote(n)} TYPE {JSONB[type]} USING {quote(n)}::{JSONB[type]}"
-               for n, type in sql(conn, COLUMNS, ["pg_temp._stage"]) if type in JSONB] + \
-        [f"ALTER {quote(n)} TYPE numeric USING trim_scale({quote(n)}::numeric)" for n in decimals]
+               for n, type in staged if type in JSONB] + \
+        [f"ALTER {quote(n)} TYPE numeric USING trim_scale({quote(n)}::numeric)" for n in decimals] + \
+        [f"ALTER {quote(n)} TYPE {type} USING {quote(n)}::{type}" for n, type in typed.items()]
     if altered:
-        sql(conn, "ALTER TABLE _stage " + ", ".join(altered))
+        try:
+            sql(conn, "ALTER TABLE _stage " + ", ".join(altered))
+        except Exception as e:
+            if not (getattr(e, "sqlstate", None) or "").startswith("22"):  # data_exception: a value that does not cast
+                raise
+            for n, type in typed.items():  # Postgres names no column, and its message holds the value
+                try:
+                    sql(conn, f"SELECT count({quote(n)}::{type}) FROM _stage")
+                except Exception as e:
+                    if not (getattr(e, "sqlstate", None) or "").startswith("22"):  # a lost connection is no value
+                        raise
+                    raise Exception(f"{t['source_table']}: column {n} has a value that does not cast to {type}, the "
+                                    f"type the connector gives it (SQLSTATE {getattr(e, 'sqlstate', None)}); cast it "
+                                    "to text in a view of the source") from None
+            raise
+    if infinite:  # typed literals: the target's DateStyle and TimeZone cannot change them
+        literal = {n: f"{type} '294247-01-10 04:00:54.775807+00'" for n, type in staged if n in infinite}
+        sql(conn, "UPDATE _stage SET " + ", ".join(
+            f"{quote(n)} = CASE WHEN {quote(n)} = {v} THEN 'infinity' ELSE {quote(n)} END" for n, v in literal.items())
+            + " WHERE " + " OR ".join(f"{quote(n)} = {v}" for n, v in literal.items()))
     return rows_read
+
+
+# the text of a type a connector names (contract.TYPE): a name, an optional modifier and an optional []
+TYPED = re.compile(r"[A-Za-z_][A-Za-z0-9_ ]*(\(\d+(, ?-?\d+)?\))?(\[\])?")
+
+
+def regtype(conn, type):
+    """Whether the target knows the type `type` names."""
+    try:
+        return sql(conn, "SELECT to_regtype($1) IS NOT NULL", [type])[0][0]
+    except Exception as e:  # a modifier the type does not take, such as varchar(0)
+        if not getattr(e, "sqlstate", None):
+            raise
+        return False
 
 
 def whole(batches, t):

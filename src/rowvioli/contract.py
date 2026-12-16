@@ -11,6 +11,10 @@ from importlib.metadata import entry_points
 # the metadata of an Arrow field whose type the file brings itself (Parquet), not a catalog nor a pin: it can change
 # from one file to the next, so a change of its family stops (decision 54)
 OWN_TYPE = {b"rowvioli:own_type": b"true"}
+# the metadata of a string field whose text the target casts to the type it names, such as numeric(10,2)[]
+TYPE = b"rowvioli:type"
+# the metadata of a timestamp field in which Arrow's largest timestamp stands for infinity, which the run sets back
+INFINITY = {b"rowvioli:infinity": b"true"}
 # the shipped connectors whose packages come with an extra of their name (pyproject.toml)
 EXTRAS = ("file", "odbc", "rest")
 

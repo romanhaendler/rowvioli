@@ -208,24 +208,64 @@ def test_json_and_jsonb_arrive_as_jsonb_and_load_on_every_run(erp):
         erp.source, "select id, j::jsonb::text, b::text, bs::text from docs")
 
 
-TEXT_TYPES = {"ip": "inet", "x": "xml", "t": "timetz", "r": "int4range", "bits": "bit(3)", "p": "point",
-              "v": "tsvector", "ips": "inet[]"}
+# the types Postgres brings that the driver cannot name and whose equality is identity, with two values each: they
+# arrive with their type, single and as an array; bit and varbit as bit varying, timetz without its precision
+NAMED = {"ip": ("inet", "10.0.0.1/8", "::1"), "cd": ("cidr", "10.0.0.0/8", "::/0"),
+         "mc": ("macaddr", "08:00:2b:01:02:03", "00:00:00:00:00:00"),
+         "m8": ("macaddr8", "08:00:2b:01:02:03:04:05", "ff:ff:ff:ff:ff:ff:ff:ff"), "bt": ("bit(3)", "101", "010"),
+         "vb": ("varbit(5)", "10111", ""), "tt": ("timetz(2)", "10:00:00.12+02", "24:00:00-07"),
+         "tv": ("tsvector", "'a':1A 'b':2", "a fat cat"), "tq": ("tsquery", "'a' & !'b' <-> 'c'", "x"),
+         "ls": ("pg_lsn", "16/B374D848", "0/0"), "x8": ("xid8", "123", "0"), "r4": ("int4range", "[1,5)", "empty"),
+         "r8": ("int8range", "[1,)", "(,)"), "rn": ("numrange", "[1.5,2.50]", "(-1,0)"),
+         "rs": ("tsrange", "[2024-01-01 00:00,infinity)", "(,2024-01-01 10:00:00.5]"),
+         "rz": ("tstzrange", "[2024-01-01 00:00+02,infinity)", "empty"),
+         "rd": ("daterange", "[2024-01-01,2024-02-01)", "(,)"),
+         "n4": ("int4multirange", "{[1,3),[5,8)}", "{}"), "n8": ("int8multirange", "{[1,)}", "{}"),
+         "nn": ("nummultirange", "{[1.5,2)}", "{}"), "ns": ("tsmultirange", "{[2024-01-01,2024-01-02)}", "{}"),
+         "nz": ("tstzmultirange", '{["2024-01-01 00:00+00","2024-01-02 00:00+00")}', "{}"),
+         "nd": ("datemultirange", "{[2024-01-01,2024-01-05)}", "{}")}
 
 
-def test_types_the_driver_would_deliver_as_bytes_arrive_as_text_and_load_on_every_run(erp):
-    erp.source("create table odd (id int primary key, "
-               + ", ".join(f"{c} {t}" for c, t in TEXT_TYPES.items()) + ")")
-    erp.source("""insert into odd values (1, '10.0.0.1/8', '<a>b</a>', '12:00+02', '[1,5)', B'101', '(1,2)',
-                  'a fat cat', '{10.0.0.1,::1}'), (2, null, null, null, null, null, null, null, null)""")
+@pytest.mark.parametrize("key", ['{ key = ["id"] }', "{}"])
+def test_types_the_driver_cannot_name_whose_equality_is_identity_arrive_with_their_type_single_and_as_arrays(erp, key):
+    erp.source("create table odd (id int, " + ", ".join(f"{c} {t}, {c}_a {t}[]" for c, (t, _, _) in NAMED.items())
+               + ")")
+    for at in (1, 2):
+        erp.source(f"insert into odd values ({at}, " + ", ".join(f"%s::{t}, array[%s::{t}, null]"
+                                                                 for t, _, _ in NAMED.values()) + ")",
+                   [v for _, *two in NAMED.values() for v in (two[at - 1], two[at - 1])])
+    erp.source("insert into odd (id) values (3)")
+    erp.source("insert into odd (id, ip_a, r4_a) values (4, '{}', '{{\"[1,2)\"},{empty}}')")  # empty, two dimensions
+    apply(erp, definition(erp, f'"public.odd" = {key}\n'))
+    ok(erp)
+    named = {"bit(3)": "bit varying", "varbit(5)": "bit varying", "timetz(2)": "time with time zone"}
+    assert column_types(erp, "raw_erp.odd") == [("id", "integer")] + [
+        (c + a, erp.source(f"select format_type('{named.get(t, t)}'::regtype, null)")[0][0] + "[]" * bool(a))
+        for c, (t, _, _) in NAMED.items() for a in ("", "_a")]
+    cols = ", ".join(f"{c}::text, {c}_a::text" for c in NAMED)
+    assert rows(erp.target, f"select id, {cols} from raw_erp.odd") == rows(erp.source, f"select id, {cols} from odd")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.odd"] == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
+
+
+def test_types_without_an_equality_that_is_identity_or_that_the_target_may_lack_stay_text(erp):
+    # xml has no equality, box compares areas, citext ignores case; an enum and a domain are a person's
+    citext = bool(erp.source("select 1 from pg_available_extensions where name = 'citext'"))
+    erp.source("create type mood as enum ('sad', 'ok'); create domain address as inet" +
+               ("; create extension citext" if citext else ""))
+    stay = {"x": "xml", "bx": "box", "e": "mood", "a": "address", "xs": "xml[]", "bxs": "box[]",
+            **({"ci": "citext"} if citext else {})}
+    erp.source(f"create table odd (id int primary key, {', '.join(f'{c} {t}' for c, t in stay.items())})")
+    values = {"x": "<a>b</a>", "bx": "(1,1),(0,0)", "e": "sad", "a": "10.0.0.1", "xs": "{<a/>}", "bxs": "{(1,1),(0,0)}",
+              "ci": "Anna"}
+    erp.source(f"insert into odd values (1, {', '.join(['%s'] * len(stay))}), (2{', null' * len(stay)})",
+               [values[c] for c in stay])
     apply(erp, definition(erp, '"public.odd" = { key = ["id"] }\n'))
     ok(erp)
-    assert column_types(erp, "raw_erp.odd") == [("id", "integer")] + [
-        (c, "text") for c in TEXT_TYPES]
-    erp.source("update odd set ip = '10.0.0.2' where id = 1")
-    assert run(erp, "erp")[1]["tables"]["raw_erp.odd"] == {"status": "ok", "inserted": 0, "updated": 1,
-                                                           "deleted": 0}
-    cols = ", ".join(f"{c}::text" for c in TEXT_TYPES)
+    assert column_types(erp, "raw_erp.odd") == [("id", "integer")] + [(c, "text") for c in stay]
+    cols = ", ".join(f"{c}::text" for c in stay)
     assert rows(erp.target, f"select id, {cols} from raw_erp.odd") == rows(erp.source, f"select id, {cols} from odd")
+    erp.source("update odd set bx = '(2,1),(0,0)' where id = 1")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.odd"] == {"status": "ok", "inserted": 0, "updated": 1, "deleted": 0}
 
 
 def test_money_arrives_as_numeric_with_its_amount_and_loads_on_every_run(erp):
@@ -233,11 +273,63 @@ def test_money_arrives_as_numeric_with_its_amount_and_loads_on_every_run(erp):
     erp.source("insert into fees values (1, '12.50', '{1.05,-3}'), (2, null, null)")
     apply(erp, definition(erp, '"public.fees" = { key = ["id"] }\n'))
     ok(erp)
-    assert column_types(erp, "raw_erp.fees") == [("id", "integer"), ("m", "numeric"), ("ms", "text[]")]
-    assert rows(erp.target, "select id, m, ms::numeric[] from raw_erp.fees") == [
+    assert column_types(erp, "raw_erp.fees") == [("id", "integer"), ("m", "numeric"), ("ms", "numeric[]")]
+    assert rows(erp.target, "select id, m, ms from raw_erp.fees") == [
         (1, Decimal("12.50"), [Decimal("1.05"), Decimal("-3.00")]), (2, None, None)]
     assert run(erp, "erp")[1]["tables"]["raw_erp.fees"] == {"status": "ok", "inserted": 0, "updated": 0,
                                                             "deleted": 0}
+
+
+def test_an_oid_above_2_31_arrives_as_bigint_single_and_in_an_array(erp):
+    erp.source("create table objects (id int primary key, o oid, os oid[])")
+    erp.source("insert into objects values (1, 4000000000, '{4000000000,1}'), (2, null, null)")
+    apply(erp, definition(erp, '"public.objects" = { key = ["id"] }\n'))
+    ok(erp)  # the driver read it as a signed 32-bit integer: -294967296
+    assert column_types(erp, "raw_erp.objects") == [("id", "integer"), ("o", "bigint"), ("os", "bigint[]")]
+    assert rows(erp.target, "select * from raw_erp.objects") == [(1, 4000000000, [4000000000, 1]), (2, None, None)]
+
+
+# arrays of the types the driver reads as lists, with two values each, and the type the mirror has: the one the list
+# made, so that a mirror of before keeps its column, but for numeric and money, oid and json
+ARRAYS = {"i": ("int[]", "1", "-2147483648", "integer[]"), "si": ("smallint[]", "1", "-32768", "smallint[]"),
+          "bi": ("bigint[]", "9223372036854775807", "-1", "bigint[]"), "r": ("real[]", "1.5", "3.4028235e38", "real[]"),
+          "f": ("float8[]", "NaN", "-0", "double precision[]"), "b": ("bool[]", "t", "f", "boolean[]"),
+          "d": ("date[]", "infinity", "4713-01-01 BC", "date[]"),
+          "tm": ("time(3)[]", "24:00:00", "10:00:00.5", "time without time zone[]"),
+          "ts": ("timestamp(3)[]", "infinity", "0044-03-15 12:00 BC", "timestamp without time zone[]"),
+          "tz": ("timestamptz[]", "infinity", "1800-01-01 00:00:00+00", "timestamp with time zone[]"),
+          "iv": ("interval[]", "-1 mons +2 days -03:04:05", "1 year -2 days", "interval[]"),
+          "u": ("uuid[]", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "00000000-0000-0000-0000-000000000000", "uuid[]"),
+          "by": ("bytea[]", r"\xdead00", r"\x", "bytea[]"), "j": ("jsonb[]", '{"a": [1, "x"]}', "null", "jsonb[]"),
+          "js": ("json[]", '{"a":  1, "a": 2}', "[]", "jsonb[]"), "t": ("text[]", r'x,y "q" \ {b}', "NULL", "text[]"),
+          "vc": ("varchar(5)[]", "abc", "", "text[]"), "ch": ("char(3)[]", "ab", "c", "text[]"),
+          "nm": ("name[]", "pg_class", "x y", "text[]"), "en": ("mood[]", "sad", "ok", "text[]"),
+          "n": ("numeric(10,2)[]", "1.50", "-0.01", "numeric(10,2)[]"),
+          "nu": ("numeric[]", "NaN", "-Infinity", "numeric[]"),
+          "m": ("money[]", "1.50", "-2", "numeric[]"), "o": ("oid[]", "4000000000", "1", "bigint[]"),
+          "dm": ("whole[]", "7", "-1", "integer[]")}
+
+
+@pytest.mark.parametrize("key", ['{ key = ["id"] }', "{}"])
+def test_arrays_arrive_with_their_type_dimensions_lower_bounds_nulls_and_values(erp, key):
+    erp.source("create type mood as enum ('sad', 'ok'); create domain whole as int")
+    erp.source("create table arrays (id int, " + ", ".join(f"{c} {t}" for c, (t, *_) in ARRAYS.items()) + ")")
+    erp.source("insert into arrays (id) select generate_series(1, 5)")
+    for c, (t, one, two, _) in ARRAYS.items():  # a null in it, empty, two dimensions, a lower bound of 0, null
+        erp.source(f"""update arrays set {c} = case id when 1 then array[%s, null]::{t} when 2 then '{{}}'
+                         when 3 then array[[%s, %s], [%s, %s]]::{t}
+                         when 4 then ('[0:1]=' || array[%s, %s]::{t}::text)::{t} end""", [one, one, two, two, one, one, two])
+    apply(erp, definition(erp, f'"public.arrays" = {key}\n'))
+    ok(erp)
+    assert column_types(erp, "raw_erp.arrays") == [("id", "integer")] + [(c, m) for c, (*_, m) in ARRAYS.items()]
+    cast = {"js": "::jsonb[]", "m": "::numeric[]", "o": "::bigint[]"}
+    text = "select id, {} from {}"
+    assert rows(erp.target, text.format(", ".join(f"{c}::text, array_dims({c})" for c in ARRAYS), "raw_erp.arrays")) \
+        == rows(erp.source, text.format(", ".join(f"{c}{cast.get(c, '')}::text, array_dims({c})" for c in ARRAYS),
+                                        "arrays"))
+    assert erp.target("select array_dims(i), i[0] from raw_erp.arrays where i[0] is not null") == [("[0:1]", 1)]
+    assert run(erp, "erp")[1]["tables"]["raw_erp.arrays"] == {"status": "ok", "inserted": 0, "updated": 0,
+                                                              "deleted": 0}
 
 
 def test_a_mirror_with_a_json_column_from_before_fails_naming_the_column_and_stays(erp):

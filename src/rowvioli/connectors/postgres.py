@@ -1,23 +1,45 @@
 """The postgres connector: expects `url` and knows no option; reads the whole table through ADBC as a stream of batches."""
+import re
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ..contract import known_options, version
+from ..contract import INFINITY, TYPE, known_options, version
 from ..target import quote, unquoted
 
 # the reader's version, so that columns another one delivers are recorded as by = reader (decision 54)
 driver_version = version("adbc-driver-postgresql")
 # a timestamp's infinity as the driver reads it: Postgres's largest number moved to Arrow's epoch, wrapped around. It
-# cannot write it again ("Error occurred writing COPY data"); -infinity and a date's infinity it writes as they were
-INFINITY = -2**63 + 946_684_800_000_000 - 1
+# cannot write it again ("Error occurred writing COPY data"), so Arrow's largest timestamp stands in for it and the run
+# sets it back (contract.INFINITY); -infinity, which it reads as LOW, and a date's infinity it writes as they were. A
+# moment from the placeholder on it reads wrapped too, below LOW
+WRAPPED, PLACEHOLDER, LOW = -2**63 + 946_684_800_000_000 - 1, 2**63 - 1, -2**63 + 946_684_800_000_000
 # the driver reads text as UTF8: a LATIN1 database's Müller arrived as bytes the target refused
 UTF8 = "SET client_encoding = 'UTF8'"
 # what the source's server, database or role may set must not change what arrives: ISO output without touching the
 # order of input, the rest as Postgres ships it. TimeZone stays the role's, since a view of the source may compute with it
 PINNED = ("SET DateStyle = 'ISO'", "SET IntervalStyle = 'postgres'", "SET extra_float_digits = 1",
           "SET standard_conforming_strings = on", UTF8)
-# an unconstrained numeric, and one of more digits than any decimal: 38 digits on either side of the point
-FALLBACK = pa.decimal256(76, 38)
+# the types Postgres brings whose text the driver cannot read and whose equality is identity, with an ordering, so that
+# the diff and a table without a key can compare them: they go through text with their type, as does an array of them.
+# bit and varbit go as bit varying without a length: a cast to bit, which is bit(1), would cut (docs/connectors.md)
+NAMED = {**{n: n for n in ("inet", "cidr", "macaddr", "macaddr8", "timetz", "tsvector", "tsquery", "pg_lsn", "xid8")},
+         **{r + k: r + k for r in ("int4", "int8", "num", "ts", "tstz", "date") for k in ("range", "multirange")},
+         "bit": "bit varying", "varbit": "bit varying"}
+# the type the driver's ingest makes of the item of a list, which an array's text is cast to in the target, so that a
+# mirror's array column keeps its type; json as jsonb, as staging makes it (load.JSONB)
+ITEM = {"int16": "smallint", "int32": "integer", "int64": "bigint", "float": "real", "double": "double precision",
+        "bool": "boolean", "date32[day]": "date", "time64[us]": "time", "timestamp[us]": "timestamp",
+        "timestamp[us, tz=UTC]": "timestamptz", "month_day_nano_interval": "interval", "binary": "bytea",
+        "string": "text", "extension<arrow.uuid>": "uuid", "extension<arrow.json>": "jsonb"}
+# per column: whether it is an array (int2vector and oidvector are read as lists too, but are none), the name of its
+# type or its element's where pg_catalog has it (nothing a person created), and its type with its modifier
+CATALOGUE = """SELECT a.attname::text, e.oid IS NOT NULL,
+                      CASE WHEN b.typnamespace = 'pg_catalog'::regnamespace THEN b.typname::text END,
+                      format_type(a.atttypid, a.atttypmod)
+                 FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_type e ON e.typarray = t.oid
+                 JOIN pg_type b ON b.oid = coalesce(e.oid, t.oid)
+                WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped"""
 
 
 def _pin(cur):
@@ -41,51 +63,39 @@ def read(connection, table, options):
     name = ".".join(quote(p) for p in table.split("."))
     # the schema without running the query; each column is read as the type that arrives faithfully
     fields = cur.adbc_execute_schema("SELECT * FROM " + name)
-    cur.execute(f"SELECT {', '.join(_read_as(f) for f in fields)} FROM {name}")
+    cur.execute(CATALOGUE, [name])
+    catalogue = {n: rest for n, *rest in cur.fetchall()}
+    read_as = [_read_as(f, *catalogue[f.name]) for f in fields]
+    cur.execute(f"SELECT {', '.join(column for column, _ in read_as)} FROM {name}")
     # the driver manager's own reader: an error while rows arrive keeps Postgres's SQLSTATE and fields, which decide
     # what of its message a reason shows (decision 54, item 8); fetch_record_batch() gives Arrow's, with the text alone,
     # which a reason would show. A private attribute: pyproject.toml keeps the driver manager below 2
     reader = cur._results.reader
-    # a numeric read as text has its type and typmod in the table's schema, a money read as numeric in the reader's
-    typed = [f if _is_numeric(f) else r for f, r in zip(fields, reader.schema)]
-    schema = pa.schema([pa.field(r.name, _decimal(f)) if _is_numeric(f) else r for f, r in zip(typed, reader.schema)])
+    schema = pa.schema([pa.field(r.name, r.type, metadata={TYPE: type}) if type else
+                        r.with_metadata({**(r.metadata or {}), **INFINITY})
+                        if pa.types.is_timestamp(r.type) else r for r, (_, type) in zip(reader.schema, read_as)])
 
     def batches():
         try:
             for b in reader:
-                for f, c in zip(reader.schema, b.columns):
-                    c = c.flatten() if pa.types.is_list(f.type) else c  # an array of timestamps too
-                    if pa.types.is_timestamp(c.type) and pc.any(pc.equal(c.view(pa.int64()), INFINITY)).as_py():
-                        raise Exception(f"{table}: column {f.name} has infinity, which the driver cannot write into a "
-                                        f"timestamp{'tz' if c.type.tz else ''} of the target; cast it in a view of "
-                                        "the source")
-                yield pa.record_batch([_cast(table, c, f) if _is_numeric(r) else c
-                                       for c, f, r in zip(b.columns, schema, typed)], schema=schema)
+                yield pa.record_batch([_finite(table, c, f) if pa.types.is_timestamp(c.type) else c
+                                       for c, f in zip(b.columns, schema)], schema=schema)
         finally:
             cur.close()
             conn.close()
     return pa.RecordBatchReader.from_batches(schema, batches())
 
 
-def _cast(table, column, field):
-    """A numeric's text as a decimal. Arrow's message for one that is none (`The string 'nan' is not a valid
-    decimal256 number`) holds the value, which would end up in the status view and the log: the column instead, for
-    any failed cast, so that no wording of Arrow's can show a value."""
-    column = getattr(column, "storage", column)  # a money arrives as the driver's numeric, its text in an extension
-    try:
-        # a constrained column holds what its typmod allows: only the fallback type can be given more digits
-        if field.type == FALLBACK:
-            # Postgres writes numeric(100,50) with 50 decimals, more digits than the cast takes; staging trims them too
-            column = pc.replace_substring_regex(column, r"(\.\d*?)0+$", r"\1")
-            # Arrow wraps a value of far more digits than the decimal holds without an error (1.5e400 arrived as 0)
-            if pc.any(pc.match_substring_regex(column, r"^-?0*[1-9]\d{38}")).as_py():
-                raise pa.ArrowInvalid
-        return column.cast(field.type)
-    except pa.ArrowInvalid:
-        odd = pc.any(pc.match_substring_regex(column, "nan|inf", ignore_case=True)).as_py()
-        has = ("NaN or Infinity, which no decimal holds" if odd else "a value of more than 38 digits before or after "
-               "the point, the most a numeric without precision holds here")
-        raise Exception(f"{table}: column {field.name} has {has}; cast it in a view of the source") from None
+def _finite(table, column, field):
+    """A timestamp's column with the placeholder for infinity, or the run fails naming it: a moment from the
+    placeholder on would be taken for infinity, or arrive wrapped."""
+    n = column.view(pa.int64())
+    if pc.any(pc.or_(pc.equal(n, PLACEHOLDER), pc.and_(pc.less(n, LOW), pc.not_equal(n, WRAPPED)))).as_py():
+        raise Exception(f"{table}: column {field.name} has a moment of 294247-01-10 04:00:54.775807"
+                        f"{' UTC' if column.type.tz else ''} or later, which the driver cannot read; cast it in a view "
+                        "of the source")
+    infinite = pc.equal(n, WRAPPED)
+    return pc.if_else(infinite, pa.scalar(PLACEHOLDER), n).view(column.type) if pc.any(infinite).as_py() else column
 
 
 def tables(connection):
@@ -104,34 +114,26 @@ def tables(connection):
         return dict(cur.fetchall())
 
 
-def _read_as(field):
-    """The column in the select list. `money` arrives as cents in an integer, so it is read as `numeric`. A type
-    the driver cannot name arrives as its wire bytes (Arrow's opaque over binary), so it is read as text; an
-    array of such a type arrives as one text value, not as an array. `numeric` is read as text, which costs the server less
-    than its binary form costs the driver; the text is the driver's but for NaN and Infinity (it wrote `nan`, `inf`),
-    and no setting changes it (lc_numeric shapes only to_char). Every other type is read as it is (measured in tests/test_run.py)."""
-    column, type = quote(field.name), (field.metadata or {}).get(b"POSTGRESQL:type")
-    if type == b"numeric":
-        return f"{column}::text AS {column}"
-    if type in (b"money", b"_money"):
-        return f"{column}::numeric{'[]' if type == b'_money' else ''} AS {column}"
+def _read_as(field, array, name, written):
+    """The column in the select list, and the type the target makes of its text where it is read as text (decision 54
+    and docs/connectors.md "Types"). An array is read as its text, which keeps its dimensions and lower bounds, as the
+    type the driver's list made of it. `numeric` is read as text, with its precision and scale where the target takes
+    them (a negative scale or one above the precision needs Postgres 15); `money`, which the driver delivers as cents,
+    as `numeric`; `oid`, which it reads as a signed 32-bit integer, as `bigint`. A type the driver cannot name arrives
+    as its wire bytes (Arrow's opaque over binary), so it is read as text, typed where it is one of NAMED. Every other
+    type is read as it is (measured in tests/test_run.py)."""
+    column, driver = quote(field.name), (field.metadata or {}).get(b"POSTGRESQL:type", b"").lstrip(b"_")
     item = field.type.value_type if pa.types.is_list(field.type) else field.type
-    if isinstance(item, pa.OpaqueType) and pa.types.is_binary(item.storage_type):
-        return f"{column}::text AS {column}"
-    return column
-
-
-def _is_numeric(field):
-    return (field.metadata or {}).get(b"POSTGRESQL:type") == b"numeric"
-
-
-def _decimal(field):
-    """The driver reads `numeric` as text and cannot write text into `numeric` (docs/connectors.md "Types"), so it
-    becomes a decimal with the column's precision and scale: decimal128 up to 38 digits, which the target keeps,
-    decimal256 beyond and for an unconstrained `numeric`, which arrive as `numeric`."""
-    typmod = int((field.metadata or {}).get(b"POSTGRESQL:typmod", b"-1"))
-    # the scale is 11 bits with a sign since Postgres 15: numeric(5,-2) rounds to hundreds
-    p, s = (typmod - 4) >> 16, (((typmod - 4) & 0x7FF) ^ 1024) - 1024
-    if typmod < 0 or p > 76:
-        return FALLBACK  # a value of more digits fails the run (docs/connectors.md "Types")
-    return pa.decimal128(p, s) if p <= 38 else pa.decimal256(p, s)
+    brackets = "[]" if array else ""
+    if driver in (b"numeric", b"money"):  # a domain over numeric too, which the driver names by its base type
+        m = re.match(r"numeric(\((\d+),(\d+)\))", written)  # a negative scale Postgres 14 cannot have
+        typmod = m[1] if m and int(m[3]) <= int(m[2]) else ""
+        money = f"::numeric{brackets}" if driver == b"money" else ""
+        return f"{column}{money}::text AS {column}", f"numeric{typmod}{brackets}"
+    if driver == b"oid" and not array:
+        return f"{column}::bigint AS {column}", None
+    if array and (type := "bigint" if driver == b"oid" else NAMED.get(name) or ITEM.get(str(item))):
+        return f"{column}::text AS {column}", type + "[]"
+    if name in NAMED or isinstance(item, pa.OpaqueType) and pa.types.is_binary(item.storage_type):
+        return f"{column}::text AS {column}", NAMED.get(name)
+    return column, None
