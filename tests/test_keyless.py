@@ -85,6 +85,18 @@ def test_a_consumers_row_trigger_fires_for_the_rows_that_changed(bag):
     assert bag.target("select op, count(*) from calls group by 1 order by 1") == [("DELETE", 3), ("INSERT", 2)]
 
 
+def test_a_run_switches_jit_off_for_its_session_although_the_database_says_on(bag):
+    # Postgres 18 with jit on ran the hash comparison of a table without a key in quadratic time (measurements 19)
+    bag.target(f"alter database {bag.target('select current_database()')[0][0]} set jit = on")
+    bag.target("create table seen (jit text)")
+    bag.target("create function note() returns trigger language plpgsql as "
+               "$$ begin insert into seen values (current_setting('jit')); return null; end $$")
+    bag.target("create trigger note after insert on raw_erp.bag for each row execute function note()")
+    bag.source("insert into bag values (101, 'new')")
+    rerun(bag)
+    assert bag.target("select * from seen") == [("off",)]
+
+
 def test_a_consumers_statement_trigger_fires_only_for_the_statements_a_run_sends(bag):
     bag.target("create table calls (op text)")
     bag.target("create function note() returns trigger language plpgsql as "

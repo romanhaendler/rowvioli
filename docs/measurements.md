@@ -414,6 +414,25 @@ Replaced as a whole and with autovacuum in between, the file swings between once
 
 Limitations: every number is a single measurement. Not measured: a reader beside the runs, rows changed side by side, a bag series long enough for autovacuum, duplicates at 10⁷ rows, the forced TID scan at 100 % changed, and a whole run of the program, in which the read from the source comes on top on both sides.
 
+## 19. JIT and the comparison of a table without a key on Postgres 18
+
+2026-12-16, by hand, no script in `experiments/`. `postgres:18` (18.7) in Docker on arm64, and the owner's production server, 18.7 on x86_64 Ubuntu. The statement is the `CREATE TEMP TABLE _diff AS SELECT ... GROUP BY` over all columns of a table without a key. 46 columns, 32 of them `numeric` without precision in the statement run by hand and `numeric(7,5)` in the runs of the program and in production, `work_mem` 1 GB, which makes the planner choose HashAggregate.
+
+| 593,302 rows | Duration |
+|---|---|
+| Postgres 14, HashAggregate | 3.0 s |
+| Postgres 18, `jit = on` | cancelled after 180 s |
+| Postgres 18, `jit = off` | 3.1 s |
+| Postgres 18, `jit_expressions = off` | 3.0 s |
+| Postgres 18, `jit_tuple_deforming = off` | cancelled after 120 s |
+| Postgres 18, `enable_hashagg = off` (sort) | 6.9 s |
+
+With `jit_above_cost = 0` and `work_mem` 1 GB on Postgres 18 the time grows with the square of the rows: 3,000 rows 0.9 s (14 ms with `jit = off`), 30,000 rows 84 s, 60,000 rows cancelled after 100 s. In production a table of 593,302 rows and 190 MB ran in 20 s on Postgres 14 and ended after `max_seconds = 3600` in every run after the move to Postgres 18, with 0.7.0 before and after. `target.SESSION` now sets `jit = off`.
+
+Through the program, on Postgres 18 with `jit_above_cost = 0` and `work_mem` 1 GB: 0.8.0 loaded 30,000 rows in 1.6 s and its second run did not end within 60 s, in that statement, active, with no wait event. With `jit = off` set by the session the second run takes 1.4 s at 30,000 rows and 14.6 s at 593,302 rows.
+
+Not tried: any other Postgres version than 14 and 18.7 (15 to 17 and other 18 minors); which part of the JIT is at fault beyond `jit_expressions`; a table with other column types; another machine than the two above. Single measurements.
+
 ## Summary
 
 | Claim | Evidence |
