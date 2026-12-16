@@ -116,3 +116,33 @@ its dimensions. Scripts: not kept in the repository.
 
 Opus: it changes the contract, the connector and staging together. After the packages of the review that touch
 `load.py`, `connectors/postgres.py` and `reason.py`.
+
+## Added on 2026-12-16: a single numeric goes the same way
+
+The `postgres` connector reads a `numeric` as text already and casts it to an Arrow decimal (`_cast`, `FALLBACK`),
+which is where `NaN`, `Infinity` and a value of more than 38 digits on a side fail. With `rowvioli:type` it delivers
+the text as it is, named `numeric` or `numeric(p,s)`: those values arrive, `_cast`, `_decimal` and `FALLBACK` go, and
+so does the trimming of trailing zeros in staging for it (a `1.50` of an unconstrained numeric arrives as `1.50`;
+equal to the mirror's `1.5`, so no row is rewritten for it). The mirror's type is as before. Measured with a million
+rows of 16 columns, two of them `numeric(12,2)` and one `integer[]`, read, write and the rewrite of `_stage`
+together: lists and decimals 5.8 s, the array as text 5.2 s, the numerics as text too 5.0 s.
+A `money` is read as `numeric` and goes with it.
+
+A single timestamp with `infinity` stays a failure: every timestamp column would pay the cast (1.9 times).
+
+## Measured for a later step: every type the driver cannot name
+
+46 single types through text and back: each value exact. What stands against doing it for all of them:
+
+- no equality at all, so the diff (`ROW(...) IS DISTINCT FROM ROW(...)`) cannot run: `xml`, `point`, `polygon`,
+  `jsonpath`, `pg_snapshot` (and `json`, which is why it is staged as `jsonb`);
+- an equality that is not identity, so a change would be missed: `box` and `circle` compare areas, `path` the number
+  of points, `citext` ignores case;
+- equality but no ordering or hashing, so a table without a key (`GROUP BY`) cannot run: `line`, `lseg`, `box`,
+  `path`, `circle`;
+- a type the target may not have: an enum, a domain, a type of an extension.
+
+Safe are the built-in types with a default btree operator class whose equality is identity: `inet`, `cidr`,
+`macaddr`, `macaddr8`, `bit`, `varbit`, `timetz`, `tsvector`, `tsquery`, `pg_lsn`, `xid8`, the ranges and
+multiranges of built-in types. Every mirror that holds one of them as text today would change the column's family.
+Not decided.
