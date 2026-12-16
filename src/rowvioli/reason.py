@@ -82,17 +82,12 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     cut, so that a password that occurs in the wrapper (`x`, `query`) does not keep it, and with a control or format
     character as `?`. A message that holds a traceback gives the text before it, or the exception's own line (the
     traceback's last) when nothing is before it; ADBC cuts long messages, and the line is cut at 1,000 characters, so
-    the end may be missing. A line saying so, with the exception's type, when there is no message. A database's
-    message that may hold a row's value is withheld (withheld); `source` is the source table, `name` the source's;
-    `keyless`: the table has no key."""
+    the end may be missing, and a quote the cut leaves open hides what follows it. A line saying so, with the
+    exception's type, when there is no message. A database's message that may hold a row's value is withheld
+    (withheld); `source` is the source table, `name` the source's; `keyless`: the table has no key."""
     if reason := withheld(e, step, source, name):
         return plain(scrub(values, reason))
     text = str(e)
-    # a value the connector reads and the connection lacks (`url`); a KeyError from deeper in a connector's code reads
-    # alike, which only this step accepts: a key a later step misses is none of the connection's
-    if step == "reading the source" and type(e) is KeyError and len(e.args) == 1 and isinstance(e.args[0], str):
-        text = (f"the connection of source {name} has no {e.args[0]}: it belongs in the source's connection block, "
-                "which apply stores")
     # first only a value with a line break or another control character, which the cut and the ? would break up
     text = scrub([v for v in values if v and any(map(unseen, v))], text).strip()
     raised = e.__traceback__
@@ -114,7 +109,12 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     # scrubbed before the cut, which would leave a part of a secret readable; cut before VALUE, which takes time
     # quadratic in a line without its pattern: an API's error body is one line, which needs no more in a reason. The
     # program's own reason is whole: its way out may be a statement to paste
-    line = VALUE.sub('"***"', scrub(values, line)[:None if own else 1000]).strip()
+    line = scrub(values, line)
+    if not own and len(line) > 1000:
+        line = line[:1000]
+        if line.count('"') % 2:  # the cut took the closing quote of a value: from its opening quote it is the value
+            line = line[:line.rindex('"')] + '"***"'
+    line = VALUE.sub('"***"', line).strip()
     where = "source" if step == "reading the source" else "target"
     line = re.sub(r"canceling statement due to statement timeout$", rf"\g<0>: the statement_timeout of the role in the "
                   rf"{where} ended it; to let a run take longer, ALTER ROLE <its role> IN DATABASE <its database> SET "
@@ -154,6 +154,15 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
                       r"_rowvioli.\1, which rowvioli init printed with the upgrade to version 4 "
                       '(docs/operation.md "The target")', line)
     return plain(scrub(values, line) or f"the driver gave no message while {step} ({type(e).__name__})")
+
+
+def missing_value(e, connection, name):
+    """The reason for a value the connector reads and the connection of source `name` lacks (`url`), or None: a
+    KeyError of a key the connection has, a connector's own `row["city"]` say, is an ordinary error."""
+    if type(e) is KeyError and len(e.args) == 1 and isinstance(e.args[0], str) and e.args[0] not in connection:
+        return (f"the connection of source {name} has no {e.args[0]}: it belongs in the source's connection block, "
+                "which apply stores")
+    return None
 
 
 # a frame of a function in the context Postgres gives an error, in every language that names its frames:

@@ -141,7 +141,7 @@ def test_a_publish_keeps_when_its_read_began_and_the_usual_run_time_with_each_ol
 def test_the_usual_run_time_counts_the_publish_with_its_wait_for_a_consumers_lock(erp):
     ok(erp)
     erp.target("update _rowvioli.tables set usual_run = null")  # this run's time alone
-    erp.source("update customers set city = 'Bonn' where customer_no = 1")  # a change for the change log
+    erp.source("update customers set city = 'Köln' where customer_no = 1")  # a change for the change log
     request(erp)
     with psycopg.connect(erp.target_url) as holder:
         holder.execute("lock table raw_erp.customers__log in access exclusive mode")  # a consumer holds the publish

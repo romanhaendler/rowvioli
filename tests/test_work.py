@@ -586,6 +586,13 @@ def test_lines_of_a_run_process_that_the_worker_does_not_know_are_skipped(ready)
     assert r.stderr.count(" ok ") == 2, r.stderr
 
 
+def test_a_line_of_a_run_process_with_a_librarys_text_before_it_is_read_from_its_brace(ready):
+    two_tables(ready)
+    # a library's print(..., end="") before the run took fd 1 glues its text to the claim
+    r = ready.run("run", env=site(ready, "print('some library 1.2: welcome', end='', flush=True)"))
+    assert r.returncode == 0 and r.stderr.count(" ok ") == 2, r.stderr
+
+
 def test_a_run_whose_answer_the_worker_does_not_know_gets_the_answer_of_its_row(ready):
     two_tables(ready)
     ready.source("insert into customers values (1)")
@@ -613,6 +620,32 @@ def test_a_run_process_that_cannot_start_is_said_once_as_a_crash(ready, command)
         err = e.value.stderr.decode()  # bytes, what it had said by then
     assert "Traceback" not in err, err
     assert err.count("✘ a run process could not start: [Errno 24] Too many open files") == 1, err
+
+
+def test_work_reads_its_runs_while_a_run_process_cannot_start_and_starts_one_again_once_it_can(ready):
+    two_tables(ready)
+    failing = ready.dir / "failing"
+    failing.touch()
+    (ready.dir / "site").mkdir()  # in the worker: from its second run process on, as under a pids limit
+    (ready.dir / "site" / "sitecustomize.py").write_text(
+        "import os, subprocess, sys\n"
+        "if 'work' in sys.orig_argv:\n"
+        "    real, started = subprocess.Popen, []\n"
+        "    def popen(*args, **kwargs):\n"
+        f"        if started and os.path.exists({str(failing)!r}):\n"
+        "            raise OSError(11, 'Resource temporarily unavailable')\n"
+        "        started.append(1)\n"
+        "        return real(*args, **kwargs)\n"
+        "    subprocess.Popen = popen\n")
+    worker = ready.start("work", "--slots", "4", env={"PYTHONPATH": str(ready.dir / "site")})
+    lines = said(worker)
+    first = until(lambda: next((m[1] for line in lines if (m := re.search(r"✔ (raw_erp\.\w+) +ok ", line))), None))
+    assert any(re.search(rf"▶ {first} +started ", line) for line in lines), lines
+    assert any("✘ a run process could not start: [Errno 11]" in line for line in lines), lines
+    failing.unlink()
+    until(lambda: ready.target("select count(*) from _rowvioli.status where status = 'ok'") == [(2,)])
+    worker.send_signal(signal.SIGTERM)
+    assert worker.wait(timeout=20) == 0
 
 
 def test_a_run_process_whose_target_the_program_refuses_says_why_before_its_claim(ready):  # ticket 15, I1

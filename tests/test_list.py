@@ -170,12 +170,14 @@ def test_list_and_run_of_a_source_whose_connection_lacks_a_field_name_the_field(
             assert ready.run("apply", "sources").returncode == 0
             cwd.mkdir()
         r = ready.run("list", "erp", cwd=cwd)
-        assert r.returncode == 1 and r.stderr.strip() == "the connection of source erp has no url", r.stderr
+        assert r.returncode == 1 and r.stderr.strip() == MISSING_URL, r.stderr
     file.write_text(file.read_text() + '"public.t" = {}\n')
     assert ready.run("apply", "sources").returncode == 0
     r = ready.run("run")
-    assert r.returncode == 1 and json.loads(r.stdout)["tables"]["raw_erp.t"]["reason"] == (
-        "the connection of source erp has no url: it belongs in the source's connection block, which apply stores")
+    assert r.returncode == 1 and json.loads(r.stdout)["tables"]["raw_erp.t"]["reason"] == MISSING_URL
+
+
+MISSING_URL = "the connection of source erp has no url: it belongs in the source's connection block, which apply stores"
 
 
 def test_list_from_a_definition_hides_a_password_libpq_quotes_and_leaves_the_apply_hint_out(ready):

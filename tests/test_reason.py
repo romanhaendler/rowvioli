@@ -1,7 +1,7 @@
 """The reason line from real driver messages, without a database."""
 import pytest
 
-from rowvioli.reason import reason_line
+from rowvioli.reason import missing_value, reason_line
 from test_checks import MISSING
 
 TRACEBACK = ('. Detail: Python exception: Traceback (most recent call last):\n'
@@ -186,6 +186,23 @@ def test_a_long_message_is_cut_after_its_secrets_are_scrubbed_and_in_linear_time
     assert time.perf_counter() - started < 0.5 and said.startswith("the API answered 400: {") and len(said) <= 1000
     said = reason("x" * 990 + "Geheim-Passwort" + "y" * 200, ["Geheim-Passwort"])
     assert "Geh" not in said and said.startswith("x" * 990 + "***")
+
+
+@pytest.mark.parametrize("message", ['invalid input syntax for type integer: "{}"', 'value "{}" is out of range for '
+                                     'type integer', 'cannot parse row: "{}"'])
+def test_a_quoted_value_longer_than_the_cut_is_hidden_whole_though_the_cut_took_its_closing_quote(message):
+    said = reason(message.format("Anna Example, IBAN DE02120300000000202051 " * 40))
+    assert said == message.format("***").partition(" is out")[0], said
+
+
+def test_a_key_error_is_a_value_the_connection_lacks_only_where_the_connection_lacks_that_key():
+    assert missing_value(KeyError("url"), {"host": "x"}, "erp") == (
+        "the connection of source erp has no url: it belongs in the source's connection block, which apply stores")
+    # a connector's own row["url"], a key that is no text, none: an ordinary error
+    for error, connection in [(KeyError("url"), {"url": "x"}), (KeyError(1), {}), (KeyError(), {}),
+                              (ValueError("url"), {})]:
+        assert missing_value(error, connection, "erp") is None
+    assert reason_line([], KeyError("city"), "reading the source", "public.t", "erp") == "'city'"
 
 
 def test_a_drivers_message_shows_a_control_or_format_character_as_a_question_mark():  # psql and a dashboard read it

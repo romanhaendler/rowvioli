@@ -132,6 +132,8 @@ def _read_as(field, array, name, written):
         return f"{column}{money}::text AS {column}", f"numeric{typmod}{brackets}"
     if driver == b"oid" and not array:
         return f"{column}::bigint AS {column}", None
+    if array and name == "regproc":  # the driver reads its oids, its text is names: the driver's list, as before 0.10.0
+        return column, None
     if array and (type := "bigint" if driver == b"oid" else NAMED.get(name) or ITEM.get(str(item))):
         return f"{column}::text AS {column}", type + "[]"
     if name in NAMED or isinstance(item, pa.OpaqueType) and pa.types.is_binary(item.storage_type):

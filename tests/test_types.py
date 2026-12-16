@@ -68,10 +68,10 @@ def max_run(rv):
 
 
 @pytest.mark.parametrize("before, after, old, new", [
-    ("integer", "text", 7, "seven"), ("text", "integer", "seven", 7), ("boolean", "integer", True, 1),  # B8
+    ("integer", "text", 7, "seven"), ("text", "integer", "7", 7), ("boolean", "integer", True, 1),  # B8
     ("integer", "boolean", 1, True),
     ("timestamp", "timestamptz", "2024-01-01 12:00", "2024-01-01 12:00+00"),  # B6
-    ("integer[]", "bigint[]", "{1}", "{2}"),  # B13
+    ("integer[]", "numeric[]", "{1}", "{2}"),  # B13
 ])
 def test_B6_B8_B13_a_type_of_another_family_goes_and_comes_in_one_run_and_the_log_keeps_the_old_values(
         erp, before, after, old, new):
@@ -228,6 +228,82 @@ def test_a_text_key_column_whose_values_all_cast_takes_the_sources_type_in_place
     log_replays(erp, "raw_erp.hosts")
 
 
+@pytest.mark.parametrize("statement, named", [
+    ("create index lowered on raw_erp.hosts (lower(ip))", "index raw_erp.lowered"),
+    ("alter table raw_erp.hosts add constraint filled check (ip <> '')", "constraint filled on table raw_erp.hosts"),
+    ("create table public.refs (ip text references raw_erp.hosts)", "constraint refs_ip_fkey on table public.refs")])
+def test_a_text_column_that_takes_the_sources_type_in_place_stops_at_a_consumers_index_check_or_foreign_key(
+        erp, statement, named):
+    erp.source("create table hosts (ip text primary key, n int); insert into hosts values ('10.0.0.1', 1)")
+    apply(erp, definition(erp, '"public.hosts" = { key = ["ip"] }\n'))
+    ok(erp)
+    erp.target(statement)  # its function or operator is one of text: Postgres cannot carry it over to inet
+    erp.source("alter table hosts alter ip type inet using ip::inet")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == ('"raw_erp"."hosts" would be given the source\'s type, which each of its values casts to, '
+                           f"column ip to inet, but {named} depends on column ip of table raw_erp.hosts: change or "
+                           "drop that, and the next run goes on")
+    assert types(erp, "ip", "raw_erp.hosts") == ["text", "text"]
+    erp.target("drop table if exists public.refs; drop index if exists raw_erp.lowered; "
+               "alter table raw_erp.hosts drop constraint if exists filled")
+    again(erp)
+    assert types(erp, "ip", "raw_erp.hosts") == ["inet", "inet"]
+
+
+def test_a_text_column_whose_source_column_became_a_date_goes_and_comes_and_the_change_log_keeps_its_text(erp):
+    # the target would read the text by its own DateStyle, which may not be the order the source wrote it in
+    amounts(erp, "text", "(1, '03/04/2020'), (2, null)")
+    erp.source("alter table amounts alter a type date using to_date(a, 'DD/MM/YYYY')")
+    again(erp)
+    run = max_run(erp)
+    assert types(erp, "a") == ["date", "date"]
+    assert erp.target(f"select a__{run}, a::text from raw_erp.amounts__history where id = 1 order by _valid_from") \
+        == [("03/04/2020", None), (None, "2020-04-03")]
+    log_replays(erp, "raw_erp.amounts")
+
+
+@pytest.mark.parametrize("was, value, now", [("text", "1.234", "numeric(10,2)"),
+                                             ("text[]", "{1.234}", "numeric(10,2)[]")])
+def test_a_text_column_whose_value_the_sources_numeric_would_round_goes_and_comes_and_keeps_it(erp, was, value, now):
+    amounts(erp, was, f"(1, '{value}'), (2, null)")
+    erp.source(f"alter table amounts alter a type {now} using a::{now}")
+    again(erp)
+    run = max_run(erp)
+    assert types(erp, "a") == [now, now]
+    assert erp.target(f"select a__{run}::text from raw_erp.amounts__log where id = 1 and _run < {run}") == [(value,)]
+
+
+def test_a_text_key_column_whose_values_would_become_one_goes_the_way_of_a_key_of_another_family(erp):
+    erp.source("create table hosts (ip text primary key, n int); "
+               "insert into hosts values ('10.0.0.1', 1), ('10.0.0.1/32', 2)")
+    apply(erp, definition(erp, '"public.hosts" = { key = ["ip"] }\n'))
+    ok(erp)
+    erp.source("delete from hosts where n = 2; alter table hosts alter ip type inet using ip::inet")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == ("column ip has changed its type from text to inet, a type of another family in the key, so "
+                           "a row before cannot be told from one after: give the table another target_table, which "
+                           "begins a new mirror")
+
+
+@pytest.mark.parametrize("log", [True, False])
+def test_an_integer_array_of_0_9_3_for_an_oid_array_takes_bigint_in_place(erp, log):
+    erp.source("create table amounts (id int primary key, a integer[]); insert into amounts values (1, '{1,2}'), "
+               "(2, null)")  # 0.9.3 loaded an oid[] as integer[], which now arrives as bigint[]
+    apply(erp, definition(erp, f'"public.amounts" = {{ key = ["id"]{"" if log else ", log = false"} }}\n'))
+    ok(erp)
+    erp.source("alter table amounts alter a type oid[] using a::oid[]")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.amounts"] == {"status": "ok", "inserted": 0, "updated": 0,
+                                                               "deleted": 0}
+    assert erp.target("select format_type(atttypid, atttypmod) from pg_attribute where attname = 'a' and attrelid = "
+                      "'raw_erp.amounts'::regclass") == [("bigint[]",)]
+    if log:
+        assert types(erp, "a") == ["bigint[]", "bigint[]"]
+        assert [c for (c,) in erp.target("select attname from pg_attribute where attrelid = "
+                                         "'raw_erp.amounts__log'::regclass and attnum > 0 and not attisdropped")] \
+            == ["_run", "_op", "_loaded_at", "id", "a"]
+
+
 def test_an_array_of_0_9_3_flattened_from_two_dimensions_is_written_again_once_in_its_shape(erp):
     amounts(erp, "integer[]", "(1, '{{1,2},{3,4}}'), (2, '{5,6}')")
     for table in ("raw_erp.amounts", "raw_erp.amounts__log"):  # as 0.9.3 left them
@@ -256,7 +332,7 @@ def test_C7_a_key_column_is_widened_like_any_other_and_a_consumers_foreign_key_k
 
 
 def test_B19_a_column_empty_in_every_row_that_changes_its_family_writes_no_row(erp):
-    amounts(erp, "boolean", "(1, null), (2, null)")  # not text, which takes the new type in place
+    amounts(erp, "text", "(1, null), (2, null)")
     erp.source("alter table amounts alter a type integer using null")
     again(erp)
     run = max_run(erp)

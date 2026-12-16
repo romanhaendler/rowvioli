@@ -104,6 +104,9 @@ def test_a_text_that_does_not_cast_to_its_rowvioli_type_fails_naming_the_column_
 @pytest.mark.parametrize("meta, said", [
     ('"rowvioli:type" = "nonsense"', "rowvioli:type"), ('"rowvioli:type" = "integer; drop table x"', "rowvioli:type"),
     ('"rowvioli:type" = "varchar(0)"', "rowvioli:type"), ('"rowvioli:type" = "integer"', "rowvioli:type"),
+    # a modifier but numeric's would cut or round a text without an error
+    ('"rowvioli:type" = "varchar(5)"', "rowvioli:type"), ('"rowvioli:type" = "bit(3)"', "rowvioli:type"),
+    ('"rowvioli:type" = "timestamp(0)"', "rowvioli:type"), ('"rowvioli:type" = "varchar(5)[]"', "rowvioli:type"),
     ('"rowvioli:infinity" = "true"', "rowvioli:infinity")])
 def test_contract_metadata_a_column_cannot_take_fails_the_run_naming_connector_and_column(erp, meta, said):
     rows = "[1, 2]" if meta.endswith('= "integer"') or "infinity" in meta else '["1", "2"]'  # integer: no text

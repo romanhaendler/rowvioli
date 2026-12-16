@@ -206,8 +206,8 @@ def print_tables(directory, name):
         tables = connector.tables(s["connection"])
     except Exception as e:  # a driver may quote the connection in its message
         values = reason.connection_values(s["connection"], reason.READABLE.get(s["type"], ()))
-        if isinstance(e, KeyError) and e.args and isinstance(e.args[0], str) and e.args[0] not in s["connection"]:
-            raise SystemExit(reason.scrub(values, f"the connection of source {name} has no {e.args[0]}"))
+        if text := reason.missing_value(e, s["connection"], name):
+            raise SystemExit(reason.plain(reason.scrub(values, text)))
         line = reason.reason_line(values, e, "reading the source")
         # its hint on a stored connection fits a list from the target, not one from a definition read just now
         hint = "; the connection is the one the last apply stored"

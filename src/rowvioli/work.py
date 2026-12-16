@@ -231,7 +231,9 @@ def loop(slots, source="", table="", once=False):
                 crash = f"a run process could not start: {e}"
                 break
             runs[p] = None
-        if crash := crash or listen(runs, answers, ended, 2, lines, said):
+        # always: while a run process cannot start, those that run still speak, end and reach max_seconds
+        heard = listen(runs, answers, ended, 2, lines, said)
+        if crash := crash or heard:
             if crash not in said:  # a cause that stays is said once, not with every run process
                 say(crash, "✘")
             said[:], crashed = [crash], True
@@ -286,8 +288,8 @@ def listen(runs, answers, ended, seconds, lines, said):
         except queue.Empty:
             continue
         if line:
-            try:
-                says = json.loads(line)
+            try:  # from its first brace: a library's print(..., end="") before the run took fd 1 glues its text to it
+                says = json.loads(line[max(line.find("{"), 0):])
             except ValueError:
                 says = None
             # a line the worker does not know is skipped: a library's before the run took fd 1, a newer program's

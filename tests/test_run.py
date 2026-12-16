@@ -289,6 +289,15 @@ def test_an_oid_above_2_31_arrives_as_bigint_single_and_in_an_array(erp):
     assert rows(erp.target, "select * from raw_erp.objects") == [(1, 4000000000, [4000000000, 1]), (2, None, None)]
 
 
+def test_a_regproc_array_arrives_as_the_drivers_list_of_oids_as_before(erp):
+    erp.source("create table procs (id int primary key, ps regproc[])")
+    erp.source("insert into procs values (1, '{now,pg_backend_pid}'), (2, null)")  # names, read by the driver as oids
+    apply(erp, definition(erp, '"public.procs" = { key = ["id"] }\n'))
+    ok(erp)
+    assert column_types(erp, "raw_erp.procs") == [("id", "integer"), ("ps", "integer[]")]
+    assert rows(erp.target, "select * from raw_erp.procs") == rows(erp.source, "select id, ps::oid[]::int[] from procs")
+
+
 # arrays of the types the driver reads as lists, with two values each, and the type the mirror has: the one the list
 # made, so that a mirror of before keeps its column, but for numeric and money, oid and json
 ARRAYS = {"i": ("int[]", "1", "-2147483648", "integer[]"), "si": ("smallint[]", "1", "-32768", "smallint[]"),

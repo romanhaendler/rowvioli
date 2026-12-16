@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from . import contract, seal, target
-from .reason import READABLE, connection_values, lost, plain, reason_line, target_secrets
+from .reason import READABLE, connection_values, lost, missing_value, plain, reason_line, target_secrets
 from .definition import CONTROL, RESERVED
 from .target import CLAIMABLE, UNBOUNDED, literal, quote, sql
 
@@ -88,7 +88,12 @@ def claim(conn, worker, source, table, since=""):
 def load(conn, t):
     """Steps 2 to 6. Raises with the reason when the run fails."""
     t["step"] = "reading the source"
-    rows_read = stage(conn, t)
+    try:
+        rows_read = stage(conn, t)
+    except KeyError as e:  # a value the connector reads and the connection lacks, in the program's words
+        if text := "fields" in t and t["step"] == "reading the source" and missing_value(e, t["fields"], t["source"]):
+            raise Exception(text) from None
+        raise
     t["step"] = "checking the data"
     delivered = staged = sql(conn, COLUMNS, ["pg_temp._stage"])
     mirror = sql(conn, COLUMNS, [t["mirror"]])  # empty before the first run
@@ -226,17 +231,20 @@ def check(conn, t, staged, mirror, log_columns, renamed):
         proofs = proven(conn, t, mirror, staged, log_columns, renamed)
         renamed.update({new: old for new, (old, _) in proofs.items()})
         plan["proven"] = {new: note for new, (_, note) in proofs.items()}
-    # a text column of a source with a catalog whose type is now of another family takes it in place, as a widening,
-    # where every value of mirror and change log casts to it: the text a type wrote, such as 0.9.3's for an inet
-    # (decision 54, 2026-12-16). Not a file's or REST's, whose types the definition gives or the data guess
+    # a text column of a source with a catalog whose type is now one of IN_PLACE takes it in place, as a widening,
+    # where every value of mirror and change log casts to it unchanged: the text a type wrote, such as 0.9.3's for an
+    # inet; and 0.9.3's integer[] for an oid[] (decision 54, item 9). Not a file's or REST's, whose types the
+    # definition gives or the data guess
     if cast := [(n, types[n]) for n, type in mirror if not t["catalog"] and n in types and n not in renamed.values()
                 and family(types[n]) != family(type) and (logged.get(n) if log_columns else type) == type
-                and (type == "text" or type == "text[]" and types[n].endswith("[]"))]:
+                and ((type == "text" or type == "text[]" and types[n].endswith("[]")) and IN_PLACE.fullmatch(
+                    types[n].removesuffix("[]")) or (type, types[n]) == ("integer[]", "bigint[]"))]:
         with long(f"reading {', '.join(n for n, _ in cast)} in every row of {t['name']}"
                   + (" and its change log" if log_columns else "") + " to tell whether each value casts to the "
                   "source's type; raise max_seconds once, until a run has told it"):
-            plan["cast"] = dict(casts(conn, t["log_table"], casts(conn, t["mirror"], cast)) if log_columns
-                                else casts(conn, t["mirror"], cast))
+            plan["cast"] = dict(casts(conn, t["mirror"], cast, key))
+            if log_columns:
+                plan["cast"] = dict(casts(conn, t["log_table"], list(plan["cast"].items())))
     for name, type in mirror:
         if name in renamed.values():
             continue
@@ -586,18 +594,31 @@ def fit(conn, t, staged, mirror, log_columns, renamed, cast):
     return [(name, taken.get(name, type)) for name, type in staged], widened, [name for _, name, _ in follow]
 
 
-def casts(conn, table, columns):
-    """The (column, type) of `columns` whose every value in `table` casts to the type, in one scan; a value that does
-    not raises, and column by column finds which."""
+# the types a text column takes in place (decision 54, item 9), without []: those whose text reads the same under any
+# setting of the target, as format_type writes them. Not a date's or a time's, whose text DateStyle and TimeZone read
+IN_PLACE = re.compile(r"numeric(\(\d+,-?\d+\))?|inet|cidr|macaddr8?|bit varying|time with time zone|tsvector|tsquery"
+                      r"|pg_lsn|xid8|(int4|int8|num)(multi)?range")
+
+
+def casts(conn, table, columns, key=()):
+    """The (column, type) of `columns` whose every value in `table` casts to the type unchanged, in one scan: a value a
+    numeric's modifier rounds does not, nor two values of a `key` column that become one. A value that does not cast
+    raises, and column by column finds which."""
     if not columns:
         return []
+
+    def unchanged(n, type):
+        n, plain = quote(n), re.sub(r"\(.*?\)", "", type)
+        return " AND ".join([f"count({n}::{type}) = count({n})"]
+                            + [f"bool_and({n}::{type} = {n}::{plain}) IS NOT FALSE"] * (plain != type)
+                            + [f"count(DISTINCT {n}::{type}) = count(DISTINCT {n})"] * (n in map(quote, key)))
     try:
-        sql(conn, f"SELECT {', '.join(f'count({quote(n)}::{type})' for n, type in columns)} FROM ONLY {table}")
-        return columns
+        [row] = sql(conn, f"SELECT {', '.join(unchanged(n, type) for n, type in columns)} FROM ONLY {table}")
+        return [c for c, same in zip(columns, row) if same]
     except Exception as e:
         if not (getattr(e, "sqlstate", None) or "").startswith("22"):  # data_exception: a value that is none of it
             raise
-        return [] if len(columns) == 1 else [c for column in columns for c in casts(conn, table, [column])]
+        return [] if len(columns) == 1 else [c for column in columns for c in casts(conn, table, [column], key)]
 
 
 def misfits(conn, columns):
@@ -636,7 +657,7 @@ def stage(conn, t):
         connection = seal.unseal(os.environ["ROWVIOLI_KEY_FILE"], t["key_id"], t["source"], t["connection"])
     except Exception as e:
         raise Exception(f"the connection of source {t['source']} cannot be decrypted on worker {t['worker']}: {e}")
-    t["values"] = connection_values(connection, READABLE.get(t["type"], ()))
+    t["values"], t["fields"] = connection_values(connection, READABLE.get(t["type"], ())), set(connection)
     options = dict(t["options"])
     options.pop("renamed", None)  # the run's, not the connector's (decision 54)
     batches = stream(connector.read(connection, t["source_table"], options), t["type"])
@@ -741,8 +762,9 @@ def stage(conn, t):
     return rows_read
 
 
-# the text of a type a connector names (contract.TYPE): a name, an optional modifier and an optional []
-TYPED = re.compile(r"[A-Za-z_][A-Za-z0-9_ ]*(\(\d+(, ?-?\d+)?\))?(\[\])?")
+# the text of a type a connector names (contract.TYPE): a name and an optional []; a modifier only for numeric, since
+# another's cast cuts or rounds without an error (varchar(5), bit(3), timestamp(0))
+TYPED = re.compile(r"(numeric\(\d+(, ?-?\d+)?\)|[A-Za-z_][A-Za-z0-9_ ]*)(\[\])?")
 
 
 def regtype(conn, type):
@@ -1352,12 +1374,30 @@ IN_THE_WAY = """
     SELECT describe, what, coalesce(rel = to_regclass($3), false) FROM on_it ORDER BY describe, what"""
 
 
+# what a change of type of columns $2 (a JSON list) of table $1 fails for, where a function or an operator it uses has
+# no form for the new type (undefined_function, datatype_mismatch): a consumer's index on an expression or with a
+# condition, a check, exclusion or foreign key constraint, a default. Not a plain index nor a primary key or a unique
+# constraint, which Postgres builds anew
+TYPED_IN_THE_WAY = """
+    SELECT DISTINCT pg_describe_object(d.classid, d.objid, 0),
+                    pg_describe_object(d.refclassid, d.refobjid, d.refobjsubid)
+      FROM pg_depend d JOIN pg_attribute a ON (a.attrelid, a.attnum) = (d.refobjid, d.refobjsubid)
+      LEFT JOIN pg_index i ON d.classid = 'pg_class'::regclass AND i.indexrelid = d.objid
+      LEFT JOIN pg_constraint c ON d.classid = 'pg_constraint'::regclass AND c.oid = d.objid
+     WHERE d.refclassid = 'pg_class'::regclass AND a.attrelid = $1::regclass AND d.deptype IN ('a', 'n')
+       AND a.attname IN (SELECT json_array_elements_text($2::json))
+       AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL OR i.indexrelid IS NULL)
+       AND c.contype IS DISTINCT FROM 'p' AND c.contype IS DISTINCT FROM 'u'
+     ORDER BY 1, 2"""
+
+
 def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True):
     """A change Postgres refuses while a consumer's object depends on it: the reason says what would have changed,
     then Postgres's detail, which names the object (decision 54). Kept in `t["blocked"]` while carry_out goes on, so
     that the stop names every object in the way and one round of work clears it. The change is of `columns` of `table`,
     of all of it for none, or of its `constraint`: a drop, else a change of type, for which Postgres names one object,
-    and the catalogue gives all (IN_THE_WAY). Says whether the change was made.
+    and the catalogue gives all (IN_THE_WAY), or none where the new type lacks a function or an operator an object on
+    the columns uses (TYPED_IN_THE_WAY). Says whether the change was made.
     A drop locks what depends on what it drops before it refuses: a consumer who reads such a view while the run holds
     the mirror waits for the run, so the run does not wait for the view, which would be a deadlock (story 43); the
     catalogue names it then. Every object is named with its schema: no schema of a person's is on the session's
@@ -1369,11 +1409,18 @@ def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True
     except Exception as e:
         details = {k.decode(): v.decode() for k, v in getattr(e, "details", None) or []}
         state = details.get("PG_DIAG_SQLSTATE")
+        typed = state in ("42883", "42804") and not drop  # undefined_function, datatype_mismatch: TYPED_IN_THE_WAY
         # dependent_objects_still_exist, feature_not_supported for a type a view's column holds, lock_not_available
-        if state not in ("2BP01", "0A000", "55P03") or state != "55P03" and "PG_DIAG_MESSAGE_DETAIL" not in details:
+        if not typed and (state not in ("2BP01", "0A000", "55P03")
+                          or state != "55P03" and "PG_DIAG_MESSAGE_DETAIL" not in details):
             raise
         sql(conn, "ROLLBACK TO SAVEPOINT alter")
         done = False
+        if typed:
+            if not (found := sql(conn, TYPED_IN_THE_WAY, [table, json.dumps(columns)])):
+                raise
+            t["blocked"].append(f"{why}, but " + "; ".join(f"{d} depends on {w}" for d, w in found))
+            return done
         found = sql(conn, IN_THE_WAY, [table, json.dumps(columns), t["history"] if t["key"] and t["log"] else None,
                                        constraint, drop])
         named = "; ".join(f"{d} depends on {w}" for d, w, history in found if not history)

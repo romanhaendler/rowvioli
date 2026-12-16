@@ -164,7 +164,8 @@ def toml_files(directory):
     read stops, since skipping it would disable its sources. Links to folders are not followed. A folder or a dangling
     link named *.toml is listed too: it cannot be read as a file, which stops there."""
     def unreadable(e):
-        raise SystemExit(f"{e.filename}: cannot be read: {e.strerror}")
+        raise SystemExit(f"{e.filename}: cannot be read: {e.strerror}; make it readable, or keep the definition in a "
+                         "folder of its own, since every folder below it is read")
     return sorted(Path(root, name) for root, dirs, names in os.walk(directory, onerror=unreadable)
                   for name in [*dirs, *names] if name.endswith(".toml"))
 

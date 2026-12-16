@@ -51,8 +51,11 @@ def batches(connection, options):
     if "records" in options:  # objects, a column per key
         yield pa.RecordBatch.from_pylist(options["records"])
         return
-    n = pa.array(options.get("rows", [1, 2, 3]))
-    yield pa.record_batch([n], schema=pa.schema([pa.field("n", n.type, metadata=options.get("meta"))]))
+    if "meta" in options:  # the column with its Arrow field's metadata
+        n = pa.array(options.get("rows", [1, 2, 3]))
+        yield pa.record_batch([n], schema=pa.schema([pa.field("n", n.type, metadata=options["meta"])]))
+        return
+    yield pa.record_batch({"n": options.get("rows", [1, 2, 3])})
     if options.get("fail") == "deep":
         leak(connection)
 

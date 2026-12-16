@@ -506,6 +506,10 @@ def test_a_folder_a_file_or_a_link_that_cannot_be_read_stops_apply_and_names_it(
         for args in (("apply", "--check", "sources"), ("apply", "sources")):
             r = ready.run(*args, env=ENV)
             assert r.returncode == 1 and named in r.stderr and "Traceback" not in r.stderr, (args, r.stderr)
+            # a folder with no .toml in it too, such as a volume's lost+found, which skipping cannot tell
+            assert r.stderr.endswith(": cannot be read: Permission denied; make it readable, or keep the definition "
+                                     "in a folder of its own, since every folder below it is read\n") == (
+                named == "team"), r.stderr
             assert tables(ready) == before
     finally:
         (sub).chmod(0o755), (sub / "crm.toml").chmod(0o644)
