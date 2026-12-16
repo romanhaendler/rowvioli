@@ -379,6 +379,8 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                             f"COMMENT ON COLUMN {t['log_table']}.{quote(name)} IS {literal(text)}")
     if key:
         names = ", ".join(quote(k) for k in key)
+        # without statistics the planner expects few keys and hashes them, which spills a batch per row under a small work_mem
+        sql(conn, f"ANALYZE _stage ({names})")
         if sql(conn, f"SELECT 1 FROM _stage WHERE {' OR '.join(quote(k) + ' IS NULL' for k in key)} LIMIT 1"):
             # a source without a catalog delivers a field its data lack, or name otherwise, as null
             missing = " or missing from its data, where it may be named otherwise, also in case" if t["catalog"] else ""
