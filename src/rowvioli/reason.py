@@ -100,7 +100,8 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
         raised = raised.tb_next
     # the program's own reason is one line: a name in it may hold a control character. A plain Exception raised
     # elsewhere, by a connector of one's own, is cut as a driver's message is, since its next lines may quote a row
-    if type(e) is Exception and raised and os.path.abspath(raised.tb_frame.f_code.co_filename).startswith(OWN):
+    own = type(e) is Exception and raised and os.path.abspath(raised.tb_frame.f_code.co_filename).startswith(OWN)
+    if own:
         # a name its way out quotes with one is written with Unicode escapes, so that the statement works when pasted
         text = re.sub(r'"(?:[^"]|"")*"', lambda m: "U&" + "".join(
             (f"\\{ord(c):04X}" if ord(c) < 0x10000 else f"\\+{ord(c):06X}") if unseen(c) else c
@@ -111,8 +112,9 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     first, *rest = (WRAPPER.sub("", before).strip() or traceback.strip().split("\n")[-1]).split("\n")
     line = f"{first} {rest[0].strip()}" if first.endswith(":") and rest else first
     # scrubbed before the cut, which would leave a part of a secret readable; cut before VALUE, which takes time
-    # quadratic in a line without its pattern: an API's error body is one line, which needs no more in a reason
-    line = VALUE.sub('"***"', scrub(values, line)[:1000]).strip()
+    # quadratic in a line without its pattern: an API's error body is one line, which needs no more in a reason. The
+    # program's own reason is whole: its way out may be a statement to paste
+    line = VALUE.sub('"***"', scrub(values, line)[:None if own else 1000]).strip()
     where = "source" if step == "reading the source" else "target"
     line = re.sub(r"canceling statement due to statement timeout$", rf"\g<0>: the statement_timeout of the role in the "
                   rf"{where} ended it; to let a run take longer, ALTER ROLE <its role> IN DATABASE <its database> SET "
