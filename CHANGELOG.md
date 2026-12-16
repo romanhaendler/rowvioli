@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.2 (2026-12-16)
+
+A run is faster, with nothing to configure and the same result. Found by timing every step of a run over table shapes, phases and 35 setting profiles on Postgres 16 and 18 ([measurements](docs/measurements.md#20-a-grid-of-runs-where-the-time-goes-and-what-was-made-faster)). At 10⁶ rows of 16 columns a first load takes 6.0 s instead of 9.1 s and a run in which nothing changed 5.7 s instead of 6.8 s; at 100,000 rows of 300 columns 8.2 s instead of 13.1 s and 6.9 s instead of 11.5 s.
+
+Changed:
+
+- A run writes the rows into the target while it reads the next ones from the source; before, it read a batch and wrote it in turn. The source is read as before, so a connector of one's own notices nothing. A run holds up to four batches in memory instead of one.
+- The first load of a table with a key creates the mirror, inserts the rows and adds the primary key after them, in the same transaction; before, it copied every row once more and filled the index row by row. An event trigger on `ALTER TABLE` therefore fires for a first load too.
+- The `postgres` connector reads a `numeric` column as the server's text, which costs the server less than the binary form cost the driver. The values and types that arrive are the same.
+- Every session in the target runs with `vacuum_cost_delay = 0` and `default_statistics_target = 100`: a run now analyzes the key columns of its staging table, and both settings shape that.
+
+Fixed:
+
+- On Postgres 18 under `work_mem = 64kB` with `hash_mem_multiplier = 1`, the check for a key that occurs twice took 5.4 s for 10⁶ rows instead of 0.4 s (1.3 s on Postgres 16): without statistics the planner hashed the keys and spilled a batch per row. The run analyzes the key columns first.
+
 ## 0.9.1 (2026-12-16)
 
 A run no longer depends on the settings a server, a database or a role carries: every session of rowvioli pins what the program counts on. Found by loading under 64 setting profiles on Postgres 15 to 19.
