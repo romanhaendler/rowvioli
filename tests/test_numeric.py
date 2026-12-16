@@ -37,6 +37,25 @@ def test_a_new_mirror_has_the_sources_precision_and_scale_and_a_second_run_finds
     assert run(erp, "erp")[1]["tables"]["raw_erp.prices"] == UNCHANGED
 
 
+def test_a_numeric_without_precision_and_one_beyond_38_digits_arrive_without_trailing_zeros(erp):
+    # the connector delivers both as decimal256, which the run stages as text and Postgres reads as numeric
+    prices(erp, "n numeric, w numeric(60, 20)",
+           "(1, 0, 0), (2, -0, -0), (3, 1.5, -1.5), (4, 100, 1200), (5, 1e20, 1e20), (6, 1e-20, -1e-20),"
+           " (7, 12345678901234567890.123456789, 12345678901234567890.123456789), (8, 2.500, 2.500), (9, null, null),"
+           " (10, 12345678901234567890123456789012345678.12345678901234567890123456789012345678,"
+           " 9999999999999999999999999999999999999999.99999999999999999999),"
+           " (11, -0.00000000000000000000000000000000000001,"
+           " -9999999999999999999999999999999999999999.99999999999999999999)")
+    ok(erp)
+    assert column_types(erp, "raw_erp.prices") == [("id", "integer"), ("n", "numeric"), ("w", "numeric")]
+    for c in "nw":
+        assert erp.target(f"select id, {c}::text, scale({c}) from raw_erp.prices order by id") == erp.source(
+            f"select id, trim_scale({c})::text, scale(trim_scale({c})) from prices order by id")
+    assert erp.target("select n::text, scale(n), w::text, scale(w) from raw_erp.prices where id in (4, 8) "
+                      "order by id") == [("100", 0, "1200", 0), ("2.5", 1, "2.5", 1)]
+    assert run(erp, "erp")[1]["tables"]["raw_erp.prices"] == UNCHANGED
+
+
 def test_an_existing_numeric_10_2_table_with_a_view_takes_an_unconstrained_numeric_whose_values_fit(erp):
     prices(erp, "price numeric", "(1, 137), (2, 1.5), (3, null)")
     erp.target("create schema raw_erp; create table raw_erp.prices (id int primary key, price numeric(10, 2));"
