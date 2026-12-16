@@ -453,3 +453,4 @@ Not tried: any other Postgres version than 14 and 18.7 (15 to 17 and other 18 mi
 | The first run after the upgrade reads a change log under two keys at about 0.6 s per million rows | experiment 16 |
 | A change of columns of a mirror of 500,000 rows locks out its readers for 1.4 to 3.4 s; under load no run failed on a lock and no reader waited longer than 0.32 s | experiment 17 |
 | A table without a key changed by the difference of two bags writes 4 kB of WAL when nothing changed and 21 % of a full replace when 1 % did, keeps its size where a replace doubles it or, under a held snapshot, adds the whole table per run; a run takes 1.7 times as long at 1 % changed and 6 times at 100 % | experiment 18 |
+| On Postgres 18 with `jit` on, the hash comparison of a table without a key takes quadratic time (30,000 rows 84 s); with `jit = off`, which a session of the program sets, about 600,000 rows take 3 s | experiment 19, by hand |
