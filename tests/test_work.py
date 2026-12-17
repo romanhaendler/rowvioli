@@ -641,7 +641,8 @@ def test_work_reads_its_runs_while_a_run_process_cannot_start_and_starts_one_aga
     lines = said(worker)
     first = until(lambda: next((m[1] for line in lines if (m := re.search(r"✔ (raw_erp\.\w+) +ok ", line))), None))
     assert any(re.search(rf"▶ {first} +started ", line) for line in lines), lines
-    assert any("✘ a run process could not start: [Errno 11]" in line for line in lines), lines
+    # said after the round in which the worker listened, so it may come after the first run's answer
+    until(lambda: any("✘ a run process could not start: [Errno 11]" in line for line in lines))
     failing.unlink()
     until(lambda: ready.target("select count(*) from _rowvioli.status where status = 'ok'") == [(2,)])
     worker.send_signal(signal.SIGTERM)
