@@ -836,6 +836,24 @@ def test_a_trigger_that_keeps_a_row_of_the_mirror_from_changing_stops_the_run_an
     assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")
 
 
+def test_a_trigger_that_keeps_the_insert_of_a_row_deleted_while_the_run_compared_is_named_for_the_update(erp):
+    # a review's: the row of a U a person deleted comes back by an insert, whose trigger the stop did not look up
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"] }\n'))
+    ok(erp)
+    # a person's delete between the compare and the update, as a trigger after the run's delete makes it
+    for statement in (NULL + "create function gone() returns trigger language plpgsql as $$ begin if "
+                      "pg_trigger_depth() = 1 then delete from raw_erp.customers where customer_no = 2; end if; "
+                      "return null; end $$;\n"
+                      "create trigger gone after delete on raw_erp.customers execute function gone();\n"
+                      "create trigger keep before insert on raw_erp.customers for each row execute function "
+                      "nothing()").split(";\n"):
+        erp.target(statement)
+    erp.source("update customers set city = 'Köln' where customer_no in (1, 2); delete from customers where "
+               "customer_no = 3")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == KEPT.format(table="customers", kept="1 of 2 rows from being updated")
+
+
 RULE = ("raw_erp.{table} has the rule keep, which does something instead of what a run writes into it, so the mirror "
         "would differ from the source: drop it, and the next run goes on: DROP RULE \"keep\" ON "
         "\"raw_erp\".\"{table}\"")
@@ -990,10 +1008,12 @@ def test_a_consumers_trigger_that_writes_the_mirror_in_a_subtransaction_stops_no
 
 @pytest.mark.parametrize("table, on, way", [
     ("customers", "customers", "force"), ("notes", "notes", "force"), ("customers", "customers__log", "force"),
-    ("customers", "customers", "owner"), ("customers", "customers", "bypassrls")])
+    ("customers", "customers", "owner"), ("customers", "customers", "bypassrls"), ("customers", "customers", "other"),
+    ("customers", "customers__log", "other"), ("customers", "customers", "other forced")])
 def test_row_level_security_that_hides_rows_from_the_worker_stops_the_run_before_it_reads(erp, table, on, way):
     # a shakedown's: a table without a key grew at every run by what the run could not see, one with a key failed with
-    # a duplicate key and advice that could not help
+    # a duplicate key and advice that could not help; a review's: DISABLE, offered where another role owns the table,
+    # switched off its policies for every role
     from test_history import WORKER
     db = erp.target("select current_database()")[0][0]
     worker = f"rls_{db}"
@@ -1007,7 +1027,9 @@ def test_row_level_security_that_hides_rows_from_the_worker_stops_the_run_before
         assert erp.run("run", env=env).returncode == 0
         erp.target(f"alter table raw_erp.{on} enable row level security; create policy p on raw_erp.{on} using (false) "
                    "with check (true)")
-        if way != "owner":
+        if "other" in way:  # a consumer's table the worker may write, its policies the consumer's
+            erp.target(f"alter table raw_erp.{on} owner to current_user; grant all on raw_erp.{on} to {worker}")
+        if way in ("force", "other forced", "bypassrls"):
             erp.target(f"alter table raw_erp.{on} force row level security")
         if way == "bypassrls":
             erp.target(f"alter role {worker} bypassrls")
@@ -1015,16 +1037,24 @@ def test_row_level_security_that_hides_rows_from_the_worker_stops_the_run_before
         erp.target("update _rowvioli.tables set requested_at = now()")
         before = rows(erp.target, f"select * from raw_erp.{table}")
         r = erp.run("run", env=env)
-        if way != "force":  # the owner without FORCE, a role with BYPASSRLS: row security is not active for it
+        if way in ("owner", "bypassrls"):  # the owner without FORCE, one with BYPASSRLS: row security is not active
             assert r.returncode == 0, r.stdout
             assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")
             return
         assert r.returncode == 1
-        assert erp.target("select reason from _rowvioli.runs order by run desc limit 1")[0][0] == (
+        [(said,)] = erp.target("select reason from _rowvioli.runs order by run desc limit 1")
+        assert said == (
             f"row level security is active on raw_erp.{on} for the worker's role {worker}, which sees only the rows "
             "its policies let through, so a run would write again what it does not see; the program cannot tell a "
             "policy that lets every row through: drop it, or let the role through, and the next run goes on: ALTER "
-            f'TABLE "raw_erp"."{on}" NO FORCE ROW LEVEL SECURITY, or ALTER ROLE "{worker}" BYPASSRLS')
+            f'TABLE "raw_erp"."{on}" ' + {"force": "", "other": f'OWNER TO "{worker}"',
+                                          "other forced": f'OWNER TO "{worker}", '}[way]
+            + ("NO FORCE ROW LEVEL SECURITY" if "forc" in way else "")
+            + f', or ALTER ROLE "{worker}" BYPASSRLS')
         assert rows(erp.target, f"select * from raw_erp.{table}") == before
+        erp.target(said.split("goes on: ")[1].split(", or ")[0])  # the way out, pasted: the policy stays for others
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        assert erp.run("run", env=env).returncode == 0
+        assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")
     finally:
         erp.target(f"drop schema raw_erp cascade; drop owned by {worker}; drop role {worker}")

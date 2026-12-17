@@ -2,7 +2,7 @@
 log keeps them."""
 import pytest
 
-from test_checks import MIRROR, UNPUBLISHED, failed
+from test_checks import KEPT, MIRROR, NULL, UNPUBLISHED, failed
 from test_columns_go_and_come import log_replays
 from test_history import LOADED_AT, again, at
 from test_run import apply, definition, erp, ok, rows, run  # noqa: F401 (erp is a fixture)
@@ -171,3 +171,36 @@ def test_a_mirror_that_is_a_partition_stops_where_the_run_would_change_its_colum
     erp.target('alter table all_customers detach partition raw_erp.customers')
     erp.target("update _rowvioli.tables set requested_at = now()")
     ok(erp)
+
+
+def test_a_mirror_that_is_a_partition_whose_parent_a_consumer_widened_loads_and_its_change_log_follows(erp):
+    # a review's: the change log's column alone following stopped every run as though the mirror's would change
+    erp.source("alter table customers add column qty int")
+    ok(erp)
+    erp.target("create table public.all_customers (customer_no int primary key, name text, city text, qty int) "
+               "partition by range (customer_no)")
+    erp.target("alter table public.all_customers attach partition raw_erp.customers for values from (0) to (100)")
+    erp.target("alter table public.all_customers alter column qty type bigint")
+    erp.source("update customers set city = 'Köln' where customer_no = 1")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert rows(erp.target, MIRROR) == rows(erp.source, "select customer_no, name, city, qty from customers")
+    assert erp.target("select format_type(atttypid, atttypmod) from pg_attribute where attname = 'qty' and attrelid = "
+                      "'raw_erp.customers__log'::regclass") == [("bigint",)]
+
+
+def test_a_trigger_on_the_parent_of_a_mirror_that_is_a_partition_that_keeps_a_row_is_named(erp):
+    # a review's: on Postgres 14 the parent's trigger is the partition's as an internal one, which the stop left out
+    ok(erp)
+    erp.target("create table public.all_customers (customer_no int primary key, name text, city text) partition by "
+               "range (customer_no)")
+    erp.target("alter table public.all_customers attach partition raw_erp.customers for values from (0) to (100)")
+    erp.target(NULL.rstrip(";\n"))
+    erp.target("create trigger keep before delete on public.all_customers for each row execute function nothing()")
+    erp.source("delete from customers where customer_no = 2")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert (said := failed(erp)) == KEPT.format(table="customers", kept="1 of 1 rows from being deleted")
+    erp.target(said.split("goes on: ")[1])
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert rows(erp.target, MIRROR) == rows(erp.source, "select customer_no, name, city from customers")

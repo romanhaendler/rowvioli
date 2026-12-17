@@ -67,7 +67,7 @@ columns, partial, over an expression, deferrable, not valid) and against a take-
 disorder; a Postgres source under opposed settings with domains, ranges, arrays of every shape and a chain of forty
 type changes; statements a reason proposes pasted as printed under twenty kinds of hostile names; no secret of 1 to
 12 characters in any output under any failure of a connection; thirty healthy set-ups of a consumer's triggers,
-rules, children, row security and materialized views that stop no run; a worker that recovers without a restart
+rules, children, row security without `FORCE` and materialized views that stop no run; a worker that recovers without a restart
 when a limit is raised, a target comes back or a network returns.
 
 Compared with the sixteenth run: that run found a worker of the older version undoing the new types; this one found
@@ -76,3 +76,25 @@ looked at: a table that is not the program's, a consumer's guarantees, a consume
 with drivers other than Postgres's. Each wave still found defects in the fixes of the wave before (the false alarm
 of the row comparison, the patterns that hid too little and too much), which is why the last state was reviewed
 once more before the release.
+
+## The last look, at the state that is released
+
+Two more hosts and three reviews went over the final state, after the three waves.
+
+| Who | What it found | Where it went |
+|---|---|---|
+| F2 (52 tables with a consumer's objects on mirror and change log) | Row level security with `FORCE` and a policy that hides rows: a keyless table ended `ok` at every run while the mirror grew, a keyed one failed with a duplicate key, in 0.10.0 as well | fixed: the run stops before it reads, naming the ways out; a policy that lets every row through stops too, which the changelog says |
+| F2 | A role that is no superuser wrote `permission denied to set parameter "lc_messages"` into the target's server log at every connection, in 0.10.0 as well | fixed: the program asks first whether the role may |
+| F2 | A mirror that is a partition: the statement a reason gave for a column that left failed pasted; a column that came failed with a withheld message | fixed: the run stops naming the parent and the `DETACH PARTITION` |
+| F2 | The stop of a trigger that keeps rows named only the table | fixed: it names the trigger and gives the `DISABLE TRIGGER` |
+| F2 (a connector's author) | A `KeyError` was read as a value the connection lacks whatever was looked up; the guide contradicted itself on Arrow's errors | fixed: only the connection and the options raise that reason |
+| F2 | A consumer's own `RAISE` is withheld with the function named; columns a consumer added to a mirror with a change log leave one per run | left |
+| The review of the whole diff | The staged values of a `postgres` source were read twice on Postgres 16 and later; leftovers of the rounds | fixed: the pre-check is for the other connectors |
+| The review of the words | The changelog as a list of rounds; eight places of the docs behind the program; Ctrl+C in `status` ended in a traceback | fixed |
+| The review of that last patch | The partition stop counted work on the change log alone, so that a parent a consumer widened stopped every run; the row security stop offered `DISABLE ROW LEVEL SECURITY` to a worker that is not the owner; on Postgres 14 a trigger of a partition's parent was not named | fixed |
+| F1 (a beginner by the README; the upgrade from 0.10.0 beside a 0.10.0 left running as the control) | nothing | |
+
+What held up in it: every harmful object on the 52 tables stopped its run and no healthy one did; nine tables of
+four connectors equal to their sources after every step of the ordinary path; the output of `run`, `status` and
+`work` and of 25 commands with ordinary mistakes the same as 0.10.0's; a person who deletes or changes rows of the
+mirror while a run compares stops no run but where the row is put back.
