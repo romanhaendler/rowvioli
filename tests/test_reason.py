@@ -457,6 +457,13 @@ def test_a_missing_right_of_the_worker_on_a_server_not_in_english_still_gives_th
     assert reason_line([], german("42501", "keine Berechtigung für Tabelle runs"), "publishing") == (
         "a statement was refused a right in the target (SQLSTATE 42501): the worker's role lacks one in _rowvioli, as "
         'docs/operation.md "The target" lists them (GRANT <the right> ON _rowvioli.<the table> TO "etl"), or USAGE and '
-        'CREATE on the mirror\'s schema (GRANT USAGE, CREATE ON SCHEMA <it> TO "etl"); the target\'s server writes its '
-        "messages in a language other than English, which rowvioli cannot read: ALTER ROLE <the worker's role> SET "
+        'CREATE on the mirror\'s schema (GRANT USAGE, CREATE ON SCHEMA <it> TO "etl"), or a right on the mirror or its '
+        'change log, which the worker\'s role is to own (ALTER TABLE <it> OWNER TO "etl"); the target\'s server writes '
+        "its messages in a language other than English, which rowvioli cannot read: ALTER ROLE <the worker's role> SET "
         "lc_messages = 'C', by a superuser, brings the precise reasons back")
+    # in English its words tell which right, as before
+    from test_settings_load import UPDATE, Driver
+    english = Driver(f"{UPDATE}ERROR:  permission denied for table runs", "42501", "permission denied for table runs")
+    assert reason_line([], english, "publishing") == (
+        'permission denied for table runs: the worker\'s role lacks a right in _rowvioli, as docs/operation.md "The '
+        'target" lists them: GRANT SELECT, INSERT, UPDATE ON _rowvioli.runs TO "etl"')

@@ -384,7 +384,8 @@ def withheld(e, step, source, name=None):
         return ("a statement was refused a right in the target (SQLSTATE 42501): the worker's role lacks one in "
                 "_rowvioli, as docs/operation.md \"The target\" lists them (GRANT <the right> ON _rowvioli.<the "
                 f"table> TO {to}), or USAGE and CREATE on the mirror's schema (GRANT USAGE, CREATE ON SCHEMA <it> TO {to})"
-                f"{language}")
+                f", or a right on the mirror or its change log, which the worker's role is to own (ALTER TABLE <it> "
+                f"OWNER TO {to}){language}")
     if state == "57014":  # in English only the words tell the statement_timeout from a cancel
         return (f"a statement in the {where} was canceled (SQLSTATE 57014): the statement_timeout of the role in the "
                 f"{where} ended it, or a cancel (pg_cancel_backend); to let a run take longer, ALTER ROLE <its role> IN "

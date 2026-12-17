@@ -155,6 +155,11 @@ def test_a_share_stop_of_a_table_taken_over_says_first_that_rowvioli_has_not_pub
                            "names the table meant; if so, max_delete_share = 1.0 on the table lets one run through")
 
 
+PARTITION = ("raw_erp.customers is a partition of public.all_customers, which gives it its columns and its key, and "
+             "this run would change them: detach it, and the next run goes on: ALTER TABLE public.all_customers DETACH "
+             'PARTITION "raw_erp"."customers"')
+
+
 @pytest.mark.parametrize("change", ["alter table customers add column phone text",
                                     "alter table customers drop column city"])
 def test_a_mirror_that_is_a_partition_stops_where_the_run_would_change_its_columns_naming_the_parent(erp, change):
@@ -165,9 +170,7 @@ def test_a_mirror_that_is_a_partition_stops_where_the_run_would_change_its_colum
     erp.target("alter table public.all_customers attach partition raw_erp.customers for values from (0) to (100)")
     erp.source(change)
     erp.target("update _rowvioli.tables set requested_at = now()")
-    assert failed(erp) == ("raw_erp.customers is a partition of public.all_customers, which gives it its columns, and "
-                           "this run would change them: detach it, and the next run goes on: ALTER TABLE "
-                           'public.all_customers DETACH PARTITION "raw_erp"."customers"')
+    assert failed(erp) == PARTITION
     erp.target('alter table all_customers detach partition raw_erp.customers')
     erp.target("update _rowvioli.tables set requested_at = now()")
     ok(erp)
@@ -217,3 +220,17 @@ def test_a_mirror_that_is_a_partition_takes_another_key_where_its_parent_has_non
     ok(erp)
     assert erp.target("select pg_get_constraintdef(oid) from pg_constraint where contype = 'p' and conrelid = "
                       "'raw_erp.customers'::regclass") == [("PRIMARY KEY (customer_no, name)",)]
+
+
+def test_a_mirror_that_is_a_partition_stops_before_another_key_where_its_key_is_its_parents(erp):
+    # a review's: Postgres refused the new key with a SQLSTATE 42P16 the reason withheld, at every run
+    ok(erp)
+    erp.target("create table public.all_customers (customer_no int primary key, name text, city text) partition by "
+               "range (customer_no)")
+    erp.target("alter table public.all_customers attach partition raw_erp.customers for values from (0) to (100)")
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no", "name"] }\n'))
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == PARTITION
+    erp.target("alter table all_customers detach partition raw_erp.customers")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)

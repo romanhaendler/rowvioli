@@ -1185,14 +1185,17 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     changes, view = {}, None
     added = not new and dict(staged).keys() - {moved.get(n, n) for n, _ in mirror}
     # the change log's columns following a person's widening of the mirror's leave the mirror's as they are, and so
-    # does another key
-    if (added or any(v for k, v in plan.items() if k not in ("closed", "widen", "followed", "key"))
-            or any(into == t["mirror"] for into, *_ in plan["widen"])) and (parent := sql(
-            conn, "SELECT inhparent::regclass::text FROM pg_inherits JOIN pg_class ON oid = inhrelid WHERE inhrelid = "
-                  "$1::regclass AND relispartition", [t["mirror"]])):  # Postgres refuses each change but on the parent
-        raise Exception(f"{t['name']} is a partition of {parent[0][0]}, which gives it its columns, and this run would "
-                        f"change them: detach it, and the next run goes on: ALTER TABLE {parent[0][0]} DETACH "
-                        f"PARTITION {t['mirror']}")
+    # does another key, unless the mirror's key index is attached to one of the parent's
+    columns = added or any(v for k, v in plan.items() if k not in ("closed", "widen", "followed", "key")) or any(
+        into == t["mirror"] for into, *_ in plan["widen"])
+    if (columns or plan["key"]) and (parent := sql(
+            conn, "SELECT inhparent::regclass::text, EXISTS (SELECT FROM pg_index i JOIN pg_inherits h ON h.inhrelid = "
+                  "i.indexrelid WHERE i.indrelid = $1::regclass AND i.indisprimary) FROM pg_inherits JOIN pg_class ON "
+                  "oid = inhrelid WHERE inhrelid = $1::regclass AND relispartition", [t["mirror"]])) and (
+            columns or parent[0][1]):  # Postgres refuses each change but on the parent
+        raise Exception(f"{t['name']} is a partition of {parent[0][0]}, which gives it its columns and its key, and "
+                        f"this run would change them: detach it, and the next run goes on: ALTER TABLE {parent[0][0]} "
+                        f"DETACH PARTITION {t['mirror']}")
     if any(v for k, v in plan.items() if k != "closed"):  # anything but added columns and closed ones, rows alone
         lock(conn, t)
         changes, view = carry_out(conn, t, plan)
