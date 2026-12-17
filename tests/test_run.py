@@ -159,21 +159,23 @@ def test_an_enum_and_a_domain_arrive_as_text_and_as_their_base_type(erp):  # cas
 def test_a_domain_arrives_as_its_base_type_with_its_modifier_single_and_as_an_array(erp, key):
     # ticket arrays/03: an array of a domain over numeric arrived as text[], two dimensions flattened, in a run that
     # ended ok, one over inet as one text value; a single one over numeric without its modifier, over inet as text; a
-    # domain over an array flattened
+    # domain over an array flattened. An array of a domain over an array holds arrays' texts, which no type holds as
+    # arrays: it arrives as text[] of them (the driver failed on it)
     erp.source("create domain amount as numeric(10,2); create domain price as amount check (value > 0); "
                "create domain address as inet; create domain whole as int; create domain grid as int[]")
     domains = {"n": ("amount", "numeric(10,2)"), "p": ("price", "numeric(10,2)"), "ip": ("address", "inet"),
                "w": ("whole", "integer")}
     erp.source("create table doms (id int, " + ", ".join(f"{c} {d}, {c}s {d}[]" for c, (d, _) in domains.items())
-               + ", g grid)")
+               + ", g grid, gs grid[])")
     erp.source("insert into doms values (1, 1.5, '{{1.5,2},{3,4}}', 2, '[0:1]={1,2}', '10.0.0.1/8', "
-               "'{{10.0.0.1},{::1}}', 7, '{{1,2},{3,4}}', '{{5,6},{7,8}}'), "
-               "(2, null, '{}', null, '{null}', null, '{}', null, '{}', null)")
+               "'{{10.0.0.1},{::1}}', 7, '{{1,2},{3,4}}', '{{5,6},{7,8}}', '{\"{1,2}\",\"{{3,4},{5,6}}\"}'), "
+               "(2, null, '{}', null, '{null}', null, '{}', null, '{}', null, '{NULL}')")
     apply(erp, definition(erp, f'"public.doms" = {key}\n'))
     ok(erp)
     assert column_types(erp, "raw_erp.doms") == [("id", "integer")] + [
-        (c + s, b + "[]" * bool(s)) for c, (_, b) in domains.items() for s in ("", "s")] + [("g", "integer[]")]
-    cols = ", ".join(f"{c}::text, {c}s::text" for c in domains) + ", g::text"
+        (c + s, b + "[]" * bool(s)) for c, (_, b) in domains.items() for s in ("", "s")] + [
+        ("g", "integer[]"), ("gs", "text[]")]
+    cols = ", ".join(f"{c}::text, {c}s::text" for c in domains) + ", g::text, gs::text"
     assert rows(erp.target, f"select id, {cols} from raw_erp.doms") == rows(erp.source, f"select id, {cols} from doms")
     assert run(erp, "erp")[1]["tables"]["raw_erp.doms"] == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
 

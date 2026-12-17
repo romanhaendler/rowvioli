@@ -34,7 +34,8 @@ ITEM = {"int16": "smallint", "int32": "integer", "int64": "bigint", "float": "re
         "string": "text", "extension<arrow.uuid>": "uuid", "extension<arrow.json>": "jsonb"}
 # per column: whether it is an array (int2vector and oidvector are read as lists too, but are none), the name of its
 # type or its element's where pg_catalog has it (nothing a person created), and that type with its modifier. A domain
-# is its base type, with the domain's modifier, an array of one or a domain over an array too (ticket arrays/03)
+# is its base type, with the domain's modifier, an array of one or a domain over an array too (ticket arrays/03). An
+# array of a domain over an array stops at the inner array, whose texts are its items
 CATALOGUE = """WITH RECURSIVE c(name, is_array, type, typmod) AS (
                    SELECT attname::text, false, atttypid, atttypmod FROM pg_attribute
                     WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
@@ -42,11 +43,11 @@ CATALOGUE = """WITH RECURSIVE c(name, is_array, type, typmod) AS (
                    SELECT name, is_array OR d.typtype <> 'd', coalesce(nullif(d.typbasetype, 0), e.oid),
                           CASE WHEN typmod = -1 THEN d.typtypmod ELSE typmod END
                      FROM c JOIN pg_type d ON d.oid = c.type LEFT JOIN pg_type e ON e.typarray = d.oid
-                    WHERE d.typtype = 'd' OR e.oid IS NOT NULL)
+                    WHERE d.typtype = 'd' OR e.oid IS NOT NULL AND NOT is_array)
                SELECT name, is_array, CASE WHEN b.typnamespace = 'pg_catalog'::regnamespace THEN b.typname::text END,
                       format_type(b.oid, typmod)
                  FROM c JOIN pg_type b ON b.oid = c.type
-                WHERE b.typtype <> 'd' AND NOT EXISTS (SELECT FROM pg_type e WHERE e.typarray = b.oid)"""
+                WHERE b.typtype <> 'd' AND (is_array OR NOT EXISTS (SELECT FROM pg_type e WHERE e.typarray = b.oid))"""
 
 
 def _pin(cur):
@@ -132,6 +133,8 @@ def _read_as(field, array, name, written):
     column = quote(field.name)
     item = field.type.value_type if pa.types.is_list(field.type) else field.type
     brackets = "[]" if array else ""
+    if array and written.endswith("[]"):  # no type holds an array of arrays: the driver failed, the target takes texts
+        return f"{column}::text AS {column}", "text[]"
     if name in ("numeric", "money"):
         m = re.match(r"numeric(\((\d+),(\d+)\))", written)  # a negative scale Postgres 14 cannot have
         typmod = m[1] if m and int(m[3]) <= int(m[2]) else ""

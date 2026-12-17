@@ -118,7 +118,7 @@ def test_B6_B8_without_a_change_log_a_type_of_another_family_stops_and_says_how_
                       "and attrelid = 'raw_erp.amounts'::regclass") == [("timestamp with time zone",)]
 
 
-def test_without_a_change_log_every_column_of_another_family_is_named_in_the_one_stop_with_its_drop(erp):
+def test_without_a_change_log_every_column_gone_or_of_another_family_is_named_in_the_one_stop_with_its_drop(erp):
     # the shakedown of 0.10.0: a table with two such columns took a run for each
     erp.source("create table amounts (id int primary key, a timestamp, b int, c text)")
     erp.source("insert into amounts values (1, '2024-01-01 12:00', 1, 'x')")
@@ -130,6 +130,13 @@ def test_without_a_change_log_every_column_of_another_family_is_named_in_the_one
     assert failed(erp) == ("column a has changed its type from timestamp without time zone to timestamp with time "
                            "zone, column b from integer to text, and no change log keeps their values, so a person "
                            f"drops them and the next run adds them anew: {drop}")
+    erp.source("alter table amounts drop column c")  # and one gone: the same stop names it first
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == ("column c is missing in the source, column a has changed its type from timestamp without "
+                           "time zone to timestamp with time zone, column b from integer to text, and no change log "
+                           "keeps their values, so a person drops them and the next run adds those whose type changed "
+                           f'anew: ALTER TABLE "raw_erp"."amounts" DROP COLUMN "c", DROP COLUMN "a", DROP COLUMN "b"')
+    erp.target("alter table raw_erp.amounts drop column c")
     erp.target(drop)  # the way out
     again(erp)
     assert erp.target("select attname, format_type(atttypid, atttypmod) from pg_attribute where attname in ('a', 'b') "
@@ -368,6 +375,44 @@ def test_a_text_column_under_a_consumers_unique_index_whose_values_would_become_
     assert erp.target(f"select id, ip__{run} from raw_erp.hosts__log where _run < {run} order by id") == [
         (1, "10.0.0.1"), (2, "10.0.0.1/32"), (3, "::1")]
     log_replays(erp, "raw_erp.hosts")
+
+
+@pytest.mark.parametrize("index", ["(id) include (ip)", "(ip, id)", "(ip) where id > 100"])
+def test_a_text_column_under_a_unique_index_that_does_not_hold_it_unique_alone_takes_the_sources_type_in_place(
+        erp, index):
+    # the review of arrays/02: such a column got the count of distinct values, and a table without a change log stopped
+    erp.source("create table hosts (id int primary key, ip text); "
+               "insert into hosts values (1, '10.0.0.1'), (2, '10.0.0.1/32')")
+    apply(erp, definition(erp, '"public.hosts" = { key = ["id"], log = false }\n'))
+    ok(erp)
+    erp.target(f"create unique index ips on raw_erp.hosts {index}")  # a consumer's
+    erp.source("alter table hosts alter ip type inet using ip::inet")
+    again(erp)
+    assert dict(column_types(erp, "raw_erp.hosts"))["ip"] == "inet"
+
+
+@pytest.mark.parametrize("statement, named", [
+    ("create index ips on raw_erp.hosts (ip text_pattern_ops)", "index raw_erp.ips"),  # an operator class of text
+    ("create unique index ips on raw_erp.hosts ((ip || ''))", "index raw_erp.ips"),  # values that become one
+    ("alter table raw_erp.hosts add constraint ips exclude using btree (ip with =)",
+     "constraint ips on table raw_erp.hosts")])
+def test_a_text_column_that_takes_the_sources_type_in_place_stops_at_a_consumers_index_or_constraint_it_breaks(
+        erp, statement, named):
+    # the review of arrays/02: each failed every run with Postgres's sentence, which named no way out
+    erp.source("create table hosts (id int primary key, ip text); "
+               "insert into hosts values (1, '10.0.0.1'), (2, '10.0.0.1/32'), (3, '::1')")
+    apply(erp, definition(erp, '"public.hosts" = { key = ["id"] }\n'))
+    ok(erp)
+    erp.target(statement)
+    erp.source("update hosts set ip = '10.0.0.2' where id = 2; alter table hosts alter ip type inet using ip::inet")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == ('"raw_erp"."hosts" would be given the source\'s type, which each of its values casts to, '
+                           f"column ip to inet, but {named} depends on column ip of table raw_erp.hosts: change or "
+                           "drop that, and the next run goes on")
+    assert types(erp, "ip", "raw_erp.hosts") == ["text", "text"]
+    erp.target("alter table raw_erp.hosts drop constraint if exists ips; drop index if exists raw_erp.ips")
+    again(erp)
+    assert types(erp, "ip", "raw_erp.hosts") == ["inet", "inet"]
 
 
 @pytest.mark.parametrize("log", [True, False])

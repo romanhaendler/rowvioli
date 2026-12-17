@@ -242,14 +242,15 @@ def check(conn, t, staged, mirror, log_columns, renamed):
         with long(f"reading {', '.join(n for n, _ in cast)} in every row of {t['name']}"
                   + (" and its change log" if log_columns else "") + " to tell whether each value casts to the "
                   "source's type; raise max_seconds once, until a run has told it"):
-            # a consumer's unique index too, which the cast builds anew (ticket arrays/02)
+            # a consumer's unique index too, which the cast builds anew, where it holds the column unique by itself
+            # (ticket arrays/02); one on an expression or a condition alter() names
             unique = sql(conn, "SELECT a.attname::text FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid "
-                               "AND a.attnum = ANY (i.indkey) WHERE i.indrelid = $1::regclass AND i.indisunique",
-                         [t["mirror"]])
+                               "AND a.attnum = i.indkey[0] WHERE i.indrelid = $1::regclass AND i.indisunique AND "
+                               "i.indnkeyatts = 1 AND i.indexprs IS NULL AND i.indpred IS NULL", [t["mirror"]])
             plan["cast"] = dict(casts(conn, t["mirror"], cast, [*key, *(n for (n,) in unique)]))
             if log_columns:
                 plan["cast"] = dict(casts(conn, t["log_table"], list(plan["cast"].items())))
-    drops = []
+    missing, drops = [], []  # stopped after the loop, together, so that one statement leads out
     for name, type in mirror:
         if name in renamed.values():
             continue
@@ -271,8 +272,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                             f"ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}")
         if name not in types:
             if not log_columns:
-                raise Exception(f"column {name} is missing in the source, and no change log keeps its values, so a "
-                                f"person drops it: ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}")
+                missing.append(name)
             plan["gone"].append(name)
         elif family(types[name]) != family(type) and name not in plan["cast"]:  # goes and comes (decision 54)
             changed = f"column {name} has changed its type from {type} to {types[name]}"
@@ -288,16 +288,20 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                                     f"and the next run adds it anew: ALTER TABLE {t['mirror']} DROP COLUMN "
                                     f"{quote(name)}")
                 plan["unpinned"].append(name)
-            if not log_columns:  # stopped below, with every other one, so that one drop leads out
+            if not log_columns:
                 drops.append((name, type))
             plan["gone"].append(name)
-    if drops:
-        one = len(drops) == 1
-        raise Exception(", ".join(f"column {n} " + ("has changed its type " if n == drops[0][0] else "")
-                                  + f"from {type} to {types[n]}" for n, type in drops)
-                        + f", and no change log keeps {'its' if one else 'their'} values, so a person drops "
-                        f"{'it' if one else 'them'} and the next run adds {'it' if one else 'them'} anew: ALTER TABLE "
-                        f"{t['mirror']} " + ", ".join(f"DROP COLUMN {quote(n)}" for n, _ in drops))
+    if missing or drops:
+        one = len(missing + drops) == 1
+        them = "it" if one else "them"
+        anew = "" if not drops else f" and the next run adds {them} anew" if not missing else \
+            " and the next run adds those whose type changed anew"
+        raise Exception(", ".join([f"column {n} is missing in the source" for n in missing] + [
+                            f"column {n} " + ("has changed its type " if n == drops[0][0] else "")
+                            + f"from {type} to {types[n]}" for n, type in drops])
+                        + f", and no change log keeps {'its' if one else 'their'} values, so a person drops {them}"
+                        f"{anew}: ALTER TABLE {t['mirror']} "
+                        + ", ".join(f"DROP COLUMN {quote(n)}" for n in [*missing, *(n for n, _ in drops)]))
     # decision 54: the columns the last run recorded and its key (this target name's: an old one that stays keeps the
     # key it had)
     recorded = sql(conn, 'SELECT "column", mirror, "key" FROM _rowvioli.columns WHERE id = $1 AND target_schema = $2 '
@@ -1393,9 +1397,11 @@ IN_THE_WAY = """
 
 
 # what a change of type of columns $2 (a JSON list) of table $1 fails for, where a function or an operator it uses has
-# no form for the new type (undefined_function, datatype_mismatch): a consumer's index on an expression or with a
-# condition, a check, exclusion or foreign key constraint, a default. Not a plain index nor a primary key or a unique
-# constraint, which Postgres builds anew
+# no form for the new type (undefined_function, datatype_mismatch): a consumer's index on an expression, with a
+# condition or an operator class not the default (text_pattern_ops), a check, exclusion or foreign key constraint, a
+# default. Not a plain index nor a primary key or a unique constraint, which Postgres builds anew. Or the index or
+# constraint $3 that Postgres could not build anew, since values the new type makes one break it (unique_violation,
+# exclusion_violation)
 TYPED_IN_THE_WAY = """
     SELECT DISTINCT pg_describe_object(d.classid, d.objid, 0),
                     pg_describe_object(d.refclassid, d.refobjid, d.refobjsubid)
@@ -1404,8 +1410,11 @@ TYPED_IN_THE_WAY = """
       LEFT JOIN pg_constraint c ON d.classid = 'pg_constraint'::regclass AND c.oid = d.objid
      WHERE d.refclassid = 'pg_class'::regclass AND a.attrelid = $1::regclass AND d.deptype IN ('a', 'n')
        AND a.attname IN (SELECT json_array_elements_text($2::json))
-       AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL OR i.indexrelid IS NULL)
-       AND c.contype IS DISTINCT FROM 'p' AND c.contype IS DISTINCT FROM 'u'
+       AND CASE WHEN $3::text IS NULL
+                THEN (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL OR i.indexrelid IS NULL
+                      OR EXISTS (SELECT FROM pg_opclass o WHERE o.oid = ANY (i.indclass::oid[]) AND NOT o.opcdefault))
+                     AND c.contype IS DISTINCT FROM 'p' AND c.contype IS DISTINCT FROM 'u'
+                ELSE $3 = coalesce(c.conname, (SELECT relname::text FROM pg_class WHERE oid = i.indexrelid)) END
      ORDER BY 1, 2"""
 
 
@@ -1427,7 +1436,8 @@ def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True
     except Exception as e:
         details = {k.decode(): v.decode() for k, v in getattr(e, "details", None) or []}
         state = details.get("PG_DIAG_SQLSTATE")
-        typed = state in ("42883", "42804") and not drop  # undefined_function, datatype_mismatch: TYPED_IN_THE_WAY
+        # undefined_function, datatype_mismatch, unique_violation, exclusion_violation: TYPED_IN_THE_WAY
+        typed = state in ("42883", "42804", "23505", "23P01") and not drop
         # dependent_objects_still_exist, feature_not_supported for a type a view's column holds, lock_not_available
         if not typed and (state not in ("2BP01", "0A000", "55P03")
                           or state != "55P03" and "PG_DIAG_MESSAGE_DETAIL" not in details):
@@ -1435,7 +1445,8 @@ def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True
         sql(conn, "ROLLBACK TO SAVEPOINT alter")
         done = False
         if typed:
-            if not (found := sql(conn, TYPED_IN_THE_WAY, [table, json.dumps(columns)])):
+            if not (found := sql(conn, TYPED_IN_THE_WAY, [table, json.dumps(columns),
+                                                          details.get("PG_DIAG_CONSTRAINT_NAME")])):
                 raise
             t["blocked"].append(f"{why}, but " + "; ".join(f"{d} depends on {w}" for d, w in found))
             return done
