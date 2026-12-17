@@ -483,7 +483,8 @@ def test_a_file_that_is_not_utf8_fails_apply_with_a_message(rv):
     rv.definition({"erp.toml": ERP})
     (rv.dir / "sources" / "erp.toml").write_bytes(ERP.replace('"dbo.Notes"', '"dbo.K\xfcnde"').encode("latin-1"))
     r = rv.run("apply", "--check", "sources", env=NO_TARGET)
-    assert r.returncode == 1 and r.stderr.startswith("erp.toml: ") and "Traceback" not in r.stderr, r.stderr
+    assert r.returncode == 1, r.stderr
+    assert r.stderr.strip() == "erp.toml: cannot be read: it is not UTF-8; save it as UTF-8", r.stderr
 
 
 @pytest.mark.parametrize("named", ["team", "team/crm.toml", "team/x.toml", "team/.#y.toml"])

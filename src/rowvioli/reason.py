@@ -256,10 +256,15 @@ def withheld(e, step, source, name=None):
                 f"a column, or one a view of it reads; rowvioli list {name} shows the tables, and a table renamed or "
                 "moved in the source keeps its mirror and history when the definition names it anew and keeps its "
                 "target_table")
+    # the run's session has the path of target.connect: a consumer's function that names no schema finds nothing
+    path = ("; if the function names a table, a function or a type without its schema: the run's session has "
+            "search_path = pg_catalog, pg_temp, so name the schema there, or give the function a path of its own "
+            "(ALTER FUNCTION <it> SET search_path = <its schemas>)"
+            ) if function and where == "target" and state in ("42P01", "42883", "42704") else ""
     return (f"{who} raised an error{f' (SQLSTATE {state})' if state and state.isalnum() else ''} in the {where}"
             f"{f', reading {source}' if source and where == 'source' else ''}; its message may hold a row's values, "
             f"so it is left out here: the {where}'s server log{' or a trace' if where == 'source' else ''} has it"
-            f"{language}")
+            f"{path}{language}")
 
 
 def scrub(values, text):

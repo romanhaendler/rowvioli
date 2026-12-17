@@ -10,7 +10,7 @@ from nacl.public import PrivateKey, PublicKey, SealedBox
 
 def new_key():
     """Writes worker.key (mode 600) and worker.pub into the current directory, base64, one key per line.
-    Overwrites neither."""
+    Overwrites neither, and leaves neither when it cannot write both."""
     for path in ("worker.key", "worker.pub"):
         if os.path.exists(path):
             raise SystemExit(f"{path} exists, not overwriting it" + (  # reached only without worker.key
@@ -26,6 +26,8 @@ def new_key():
         with open(path, "xb") as f:
             f.write(key.public_key.encode(Base64Encoder) + b"\n")
     except OSError as e:
+        if path == "worker.pub":  # both or neither: a worker.key left alone would stop the next call
+            os.remove("worker.key")
         raise SystemExit(f"{os.path.abspath(path)}: {e.strerror}")
 
 

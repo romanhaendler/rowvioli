@@ -61,8 +61,10 @@ def read(directory, env=None, only=None):
         try:
             with open(path, "rb") as f:  # TOML is UTF-8, whatever the platform's encoding is
                 data = tomllib.load(f)
-        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        except tomllib.TOMLDecodeError as e:
             raise SystemExit(f"{label}: {e}")
+        except UnicodeDecodeError:
+            raise SystemExit(f"{label}: cannot be read: it is not UTF-8; save it as UTF-8") from None
         except OSError as e:
             raise SystemExit(f"{label}: cannot be read: {e.strerror}")
         for name, s in data.items():
@@ -88,6 +90,14 @@ def read(directory, env=None, only=None):
                             "options": ordered({k: v for k, v in s.items() if k not in SOURCE_SETTINGS}),
                             "connection": fill(s["connection"], f"{where}: connection",
                                               env if only in (None, name) else None)})
+            url = sources[-1]["connection"].get("url") if s["type"] == "postgres" else None
+            # what every run and `list` refuse; a placeholder left unfilled (`$`) is not known here
+            if isinstance(url, str) and not url.startswith(("postgresql://", "postgres://", "$")):
+                from .connectors import postgres  # its sentence, raised before it connects
+                try:
+                    postgres._connect(url)
+                except Exception as e:
+                    raise SystemExit(f"{where}: connection.url: {e}") from None
             for table, t in s["tables"].items():
                 clean(where, "source table", table)
                 spot = f"{where}: {table}"

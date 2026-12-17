@@ -28,6 +28,14 @@ def test_key_new_after_the_private_key_was_lost_names_the_way_out(rv):
     assert "remove worker.pub" in r.stderr and "apply" in r.stderr, r.stderr
 
 
+def test_key_new_that_cannot_write_worker_pub_leaves_no_worker_key_behind(rv):
+    (rv.dir / "worker.pub").symlink_to(rv.dir / "nowhere")  # a dangling link: not there, and not to be created
+    for _ in range(2):  # the second call fails as the first, not at a worker.key the first left behind
+        r = rv.run("key", "new")
+        assert r.returncode == 1 and r.stderr.strip() == f"{rv.dir / 'worker.pub'}: File exists", r.stderr
+        assert not (rv.dir / "worker.key").exists()
+
+
 def test_key_new_twice_gives_different_pairs(rv):
     assert rv.run("key", "new").returncode == 0
     first = (rv.dir / "worker.pub").read_text()

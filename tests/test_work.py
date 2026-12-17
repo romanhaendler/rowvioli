@@ -580,25 +580,29 @@ def test_a_run_process_that_does_not_exit_after_its_answer_is_killed_and_frees_i
 def test_lines_of_a_run_process_that_the_worker_does_not_know_are_skipped(ready):
     two_tables(ready)
     # what a library may print before the run takes fd 1, or a newer program may say
-    noise = ["some library 1.2: welcome", "[1, 2]", '"text"', "3", '{"new": 1}', '{"long": "a step"}', '{"status": "x"}']
+    noise = ["some library 1.2: welcome", "[1, 2]", '"text"', "3", '{"new": 1}', '{"long": "a step"}',
+             '{"status": "x"}', '{"claimed": "x"}']  # a key the worker knows without the fields it reads, as a later format may send
     r = ready.run("run", env=site(ready, f"print(*{noise!r}, sep='\\n', flush=True)"))
     assert r.returncode == 0 and "Traceback" not in r.stderr, r.stderr
     assert r.stderr.count(" ok ") == 2, r.stderr
 
 
-def test_a_line_of_a_run_process_with_a_librarys_text_before_it_is_read_from_its_brace(ready):
+@pytest.mark.parametrize("text", ["some library 1.2: welcome", 'some library {"version": "1.2"} {: welcome'])
+def test_a_line_of_a_run_process_with_a_librarys_text_before_it_is_read_from_its_brace(ready, text):
     two_tables(ready)
-    # a library's print(..., end="") before the run took fd 1 glues its text to the claim
-    r = ready.run("run", env=site(ready, "print('some library 1.2: welcome', end='', flush=True)"))
+    # a library's print(..., end="") before the run took fd 1 glues its text to the claim, braces of its own too
+    r = ready.run("run", env=site(ready, f"print({text!r}, end='', flush=True)"))
     assert r.returncode == 0 and r.stderr.count(" ok ") == 2, r.stderr
 
 
-def test_a_run_whose_answer_the_worker_does_not_know_gets_the_answer_of_its_row(ready):
+# a newer program's answer, as a worker of the older version reads it: under another key, or without a field it reads
+@pytest.mark.parametrize("answer", ["{'answer': o}", "{k: v for k, v in o.items() if k != 'table'}"])
+def test_a_run_whose_answer_the_worker_does_not_know_gets_the_answer_of_its_row(ready, answer):
     two_tables(ready)
     ready.source("insert into customers values (1)")
     ready.source("drop table orders")
-    # a newer program's answer, as a worker of the older version reads it
-    env = site(ready, "import json; d = json.dumps; json.dumps = lambda o, **k: d({'answer': o} if 'table' in o else o, **k)")
+    env = site(ready, f"import json; d = json.dumps; json.dumps = lambda o, **k: d({answer} if 'table' in o else o, "
+                      "**k)")
     r = ready.run("run", env=env)
     [(reason,)] = ready.target("select reason from _rowvioli.status where target_table = 'raw_erp.orders'")
     assert json.loads(r.stdout)["tables"] == {"raw_erp.customers": {"status": "ok", "inserted": 1, "updated": 0, "deleted": 0},
@@ -620,6 +624,42 @@ def test_a_run_process_that_cannot_start_is_said_once_as_a_crash(ready, command)
         err = e.value.stderr.decode()  # bytes, what it had said by then
     assert "Traceback" not in err, err
     assert err.count("✘ a run process could not start: [Errno 24] Too many open files") == 1, err
+    if command == "run":  # the tables it never tried fail with the cause, in its lines and its answer
+        cause = "a run process could not start: [Errno 24] Too many open files"
+        assert json.loads(r.stdout)["tables"] == {t: {"status": "failed", "reason": cause}
+                                                  for t in ("raw_erp.customers", "raw_erp.orders")}, err
+        assert all(re.search(rf"✘ raw_erp\.{t} +failed +0\.0s  {re.escape(cause)}", err)
+                   for t in ("customers", "orders")), err
+
+
+def at_most_two_runs(rv):
+    """PYTHONPATH that lets the worker start a run process only while fewer than two of its run processes live, as
+    a limit of processes or open files does that fails only some starts."""
+    (rv.dir / "site").mkdir()
+    (rv.dir / "site" / "sitecustomize.py").write_text(
+        "import subprocess, sys\n"
+        "if 'work' in sys.orig_argv:\n"
+        "    real, started = subprocess.Popen, []\n"
+        "    def popen(*args, **kwargs):\n"
+        "        if sum(p.poll() is None for p in started) >= 2:\n"
+        "            raise OSError(11, 'Resource temporarily unavailable')\n"
+        "        started.append(real(*args, **kwargs))\n"
+        "        return started[-1]\n"
+        "    subprocess.Popen = popen\n")
+    return {"PYTHONPATH": str(rv.dir / "site")}
+
+
+def test_a_start_that_fails_between_starts_that_succeed_is_said_once_and_not_after_every_claim(ready):
+    slow(ready, "hanging", 30, 1)
+    names = ["a", "b", "c", "d", "e"]
+    for name in names:
+        ready.source(f"create table {name} (id int primary key)")
+    apply(ready, source(ready, "erp", "parallel = 4", '"public.hanging" = { key = ["id"] }\n'
+                        + "\n".join(f'"public.{n}" = {{ key = ["id"] }}' for n in names)))
+    worker = ready.start("work", "--slots", "4", env=at_most_two_runs(ready))
+    lines = said(worker)
+    until(lambda: ready.target("select count(*) from _rowvioli.status where status = 'ok'") == [(5,)], timeout=40)
+    assert sum("✘ a run process could not start: [Errno 11]" in line for line in lines) == 1, lines
 
 
 def test_work_reads_its_runs_while_a_run_process_cannot_start_and_starts_one_again_once_it_can(ready):

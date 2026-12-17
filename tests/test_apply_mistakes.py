@@ -193,6 +193,20 @@ def test_a_source_url_whose_password_breaks_it_fails_apply_and_shows_no_part_of_
         assert password not in r.stderr and "nowhere" not in r.stderr
 
 
+@pytest.mark.parametrize("url, env", [
+    ("host=nowhere.invalid dbname=erp password=$ERP_PASSWORD", ENV),
+    ("$ERP_URL", {"ERP_URL": "host=nowhere.invalid dbname=erp password=s3cret-pw"})])
+def test_a_source_url_of_keywords_and_values_fails_apply_and_list_with_the_connectors_sentence(rv, url, env):
+    rv.definition({"erp.toml": ERP.replace("postgresql://reader:$ERP_PASSWORD@nowhere.invalid:1/erp", url)})
+    for command in (["apply", "sources"], ["list", "erp"]):  # every run and `list` refused what apply took
+        r = rv.run(*command, env={**NO_TARGET, **env})
+        assert r.returncode == 1 and r.stderr.strip() == (
+            "erp.toml: erp: connection.url: the url of a postgres source must be a URL, "
+            "postgresql://user:password@host:port/database, not a keyword/value string (host=... dbname=...)"), r.stderr
+    # without the variables a reference stays unknown, and passes
+    assert (rv.run("apply", "--check", "sources", env=NO_TARGET).returncode == 0) == url.startswith("$")
+
+
 def test_a_target_address_with_several_hosts_and_a_query_string_is_no_slip(rv):
     url = "postgresql://postgres:harness-pw-7@127.0.0.1:1,127.0.0.1:2/db?connect_timeout=1&application_name=a"
     r = rv.run("status", env={"ROWVIOLI_TARGET_URL": url}, timeout=20)

@@ -1,8 +1,10 @@
 """The worker loop of `run` and `work`: ask what is claimable, start a fresh process per run."""
+import contextlib
 import json
 import math
 import os
 import queue
+import re
 import signal
 import socket
 import subprocess
@@ -27,6 +29,9 @@ CLAIMABLE_AND_BUSY = f"""SELECT (SELECT count(*) FROM ({CLAIMABLE}) c),
                                 count(*) FILTER (WHERE status = 'failed' AND due_at > now()),
                                 min(due_at) FILTER (WHERE status = 'failed' AND due_at > now())
                            FROM _rowvioli.status WHERE {SCOPE}"""
+# what in scope is due and was not tried since a `run` began, when it stops starting runs at a crash before a claim
+UNTRIED = f"""SELECT target_table FROM _rowvioli.status WHERE {SCOPE} AND status <> 'loading' AND due_at <= now()
+                  AND coalesce(attempted_at < nullif($3::text, '')::timestamptz, true) ORDER BY target_table"""
 # of the given runs, those whose table is no longer loading: their lock went with their connection (decision 7); one
 # whose row the run closed itself has ended on its own and its answer is on its way, unless a claim closed it as lost
 LOST = """SELECT r.run FROM _rowvioli.runs r JOIN _rowvioli.status s ON s.id = r."table"
@@ -122,16 +127,18 @@ def say(text, mark=""):
 def loop(slots, source="", table="", once=False):
     """Every two seconds, or as soon as a run process ends, asks what in scope is claimable and starts a run
     process for each, up to `slots` at a time. With `once` it returns ({target table: answer}, crashed) when
-    nothing in scope is due or loading, a table tried since it began counting as not due: each is tried once. `crashed`: a run process died before it claimed anything; `once` then
-    starts no more, so it cannot start processes forever. Without `once`, SIGTERM (Ctrl+Break on Windows) makes it
-    start nothing new and return once its runs have ended (decision 33). SIGINT (Ctrl+C), with or without `once`,
-    and SIGTERM with `once`, kill the run processes, say so in one line and exit with 130 (143 for SIGTERM); nothing
-    is recorded, the tables close as `worker lost` (decision 7). A question to the target waits at most BOUND seconds,
-    and not past a signal (ask)."""
+    nothing in scope is due or loading, a table tried since it began counting as not due: each is tried once. `crashed`:
+    the cause of a run process that could not start or died before it claimed anything; `once` then starts no more, so
+    it cannot start processes forever, and answers the tables it did not try with that cause. Without `once`, SIGTERM
+    (Ctrl+Break on Windows) makes it start nothing new and return once its runs have ended (decision 33). SIGINT
+    (Ctrl+C), with or without `once`, and SIGTERM with `once`, kill the run processes, say so in one line and exit with
+    130 (143 for SIGTERM); nothing is recorded, the tables close as `worker lost` (decision 7). A question to the target
+    waits at most BOUND seconds, and not past a signal (ask)."""
     global WIDTH
     worker = f"{socket.gethostname()}:{os.getpid()}"
-    answers, runs, crashed = {}, {}, False  # runs: process -> what it said after its claim, None until then
+    answers, runs, crashed = {}, {}, None  # runs: process -> what it said after its claim, None until then
     said = []  # the cause of a crash before the claim last said: a cause that stays is said once, until a claim
+    unstarted = None  # the cause of a start that failed: said once, until a round in which every start succeeded
     ended = []  # runs that ended without an answer the worker takes: their row is read, the worker's reason recorded
     signal.signal(signal.SIGINT, lambda *_: HEARD.append(("Ctrl+C", 130)))
     lines = queue.Queue()  # what the run processes say, from one reader thread each
@@ -204,14 +211,17 @@ def loop(slots, source="", table="", once=False):
                         else reason.reason_line(reason.target_secrets(), e, "asking the target")), "⚠")
                 conn, claimable = None, 0
         if (once and not runs and (crashed or not busy)) or (stopping and not runs):
+            for (untried,) in ask(sql, conn, UNTRIED, [source, table, since]) if once and crashed else []:
+                answers[untried] = {"status": "failed", "reason": crashed}
+                say_answer({"claimed": untried, "started": time.monotonic()}, answers[untried])
             if conn:
                 conn.close()
             if once and not source and not answers and pausing:
                 say_waiting(pausing, first)
             return answers, crashed
         # a signal heard since the top, between two questions, starts nothing new either
-        crash = None
-        for _ in range(0 if HEARD or (once and crashed) else min(claimable, slots - len(runs))):
+        failed = None
+        for _ in range(starts := 0 if HEARD or (once and crashed) else min(claimable, slots - len(runs))):
             p = None
             try:
                 p = subprocess.Popen([sys.executable, "-m", "rowvioli.load", worker, source, table, since],
@@ -228,15 +238,21 @@ def loop(slots, source="", table="", once=False):
                 if p:  # nobody would read it: it ends before it claims, or as `worker lost`
                     with p:
                         p.kill()
-                crash = f"a run process could not start: {e}"
+                failed = f"a run process could not start: {e}"
                 break
             runs[p] = None
         # always: while a run process cannot start, those that run still speak, end and reach max_seconds
         heard = listen(runs, answers, ended, 2, lines, said)
-        if crash := crash or heard:
-            if crash not in said:  # a cause that stays is said once, not with every run process
+        if starts and not failed:  # a limit that fails only some starts lets claims through: they do not end its spell
+            unstarted = None
+        if crash := failed or heard:
+            if crash not in (unstarted, *said):  # a cause that stays is said once, not with every run process
                 say(crash, "✘")
-            said[:], crashed = [crash], True
+            if failed:
+                unstarted = failed
+            else:
+                said[:] = [heard]
+            crashed = crash
             if not once:  # and the next run process starts after the usual two seconds
                 time.sleep(2)
 
@@ -288,28 +304,37 @@ def listen(runs, answers, ended, seconds, lines, said):
         except queue.Empty:
             continue
         if line:
-            try:  # from its first brace: a library's print(..., end="") before the run took fd 1 glues its text to it
-                says = json.loads(line[max(line.find("{"), 0):])
-            except ValueError:
-                says = None
+            # a library's print(..., end="") before the run took fd 1 glues its text to it, braces too: from the last
+            # `{"` that reads, since inside the run's JSON a quote after a brace only opens an object
+            says = None
+            for start in reversed([m.start() for m in re.finditer(r'\{"', line)]):
+                with contextlib.suppress(ValueError):
+                    says = json.loads(line[start:])
+                    break
             # a line the worker does not know is skipped: a library's before the run took fd 1, a newer program's
             known = {"long", "status"} if runs[p] else {"error", "claimed"}  # after its claim, before it
             if not isinstance(says, dict) or not says.keys() & known:
                 continue
-            if "error" in says:  # before its claim
-                p.error = says["error"]
-            elif "claimed" in says:  # the clock for max_seconds starts here
-                runs[p] = says | {"deadline": time.monotonic() + says["max_seconds"], "started": time.monotonic()}
-                say_run(runs[p], "started", f"run {says['run']}")
-                said.clear()  # a cause before the claim that comes back is said again
-            elif "long" in says:  # a step of a change that may outlast max_seconds, or its end (decision 54)
-                runs[p]["long"] = says["long"]
-            elif says["status"] != "ok" and ("reason" in runs[p] or says["reason"] == "connection to the target lost"):
-                # asked by the worker, whose reason wins, or unable to record its own: its row tells once it has ended
-                runs[p].setdefault("reason", says["reason"])
-            else:
-                answers[says.pop("table")] = runs[p]["answer"] = says
-                say_answer(runs[p], says)
+            try:  # a known key without a field the worker reads, a later format's, is skipped too: read before kept
+                if "error" in says:  # before its claim
+                    p.error = says["error"]
+                elif "claimed" in says:  # the clock for max_seconds starts here
+                    claim = says | {"deadline": time.monotonic() + says["max_seconds"], "started": time.monotonic()}
+                    say_run(claim, "started", f"run {says['run']}")
+                    runs[p] = claim
+                    said.clear()  # a cause before the claim that comes back is said again
+                elif "long" in says:  # a step of a change that may outlast max_seconds, or its end (decision 54)
+                    runs[p]["long"] = says["long"]
+                elif says["status"] != "ok" and ("reason" in runs[p]
+                                                 or says["reason"] == "connection to the target lost"):
+                    # asked by the worker, whose reason wins, or unable to record its own: its row tells once it ended
+                    runs[p].setdefault("reason", says["reason"])
+                else:
+                    table = says.pop("table")
+                    say_answer(runs[p], says)
+                    answers[table] = runs[p]["answer"] = says
+            except KeyError:
+                continue
             if "status" in says:  # its answer: 5 seconds to end
                 runs[p]["deadline"] = min(runs[p]["deadline"], time.monotonic() + 5)
             continue

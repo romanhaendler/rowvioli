@@ -21,6 +21,10 @@ def failed(rv, *args):
 
 
 MIRROR = "select * from raw_erp.customers"
+# what a reason adds for an object a consumer's function on the target does not find
+SEARCH_PATH = ("; if the function names a table, a function or a type without its schema: the run's session has "
+               "search_path = pg_catalog, pg_temp, so name the schema there, or give the function a path of its own "
+               "(ALTER FUNCTION <it> SET search_path = <its schemas>)")
 # what a reason says of an object the source does not have (ticket 17, L2, G2)
 MISSING = ("an object the statement reading {table} names does not exist (SQLSTATE {state}): the table itself, a "
            "column, or one a view of it reads; rowvioli list erp shows the tables, and a table renamed or moved in "
@@ -488,7 +492,22 @@ def test_a_message_a_consumers_trigger_raises_on_the_target_is_withheld_and_the_
     erp.source("update customers set name = 'Anna2' where customer_no = 1")
     erp.target("update _rowvioli.tables set requested_at = now()")
     assert withheld(erp) == (f"function public.guard() raised an error (SQLSTATE {sqlstate}) in the target; its message may "
-                             "hold a row's values, so it is left out here: the target's server log has it")
+                             "hold a row's values, so it is left out here: the target's server log has it"
+                             + (SEARCH_PATH if sqlstate == "42P01" else ""))
+
+
+def test_a_consumers_trigger_function_that_names_a_table_without_its_schema_gets_a_reason_that_says_why(erp):
+    ok(erp)
+    erp.target("create table public.audit (at timestamptz)")
+    erp.target("create function public.note() returns trigger language plpgsql as $$ begin "
+               "insert into audit values (now()); return null; end $$")
+    erp.target("create trigger note after update on raw_erp.customers for each statement "
+               "execute function public.note()")
+    erp.source("update customers set name = 'Anna2' where customer_no = 1")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert withheld(erp) == ("function public.note() raised an error (SQLSTATE 42P01) in the target; its message may "
+                             "hold a row's values, so it is left out here: the target's server log has it"
+                             + SEARCH_PATH)
 
 
 def test_a_message_from_a_consumers_function_in_c_that_names_no_frame_is_withheld_while_publishing(erp):

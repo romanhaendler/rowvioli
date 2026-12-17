@@ -197,16 +197,13 @@ URL_ONLY = ("the url of a postgres source must be a URL, postgresql://user:passw
             "keyword/value string (host=... dbname=...)")
 
 
-def test_a_postgres_source_written_as_keywords_and_values_fails_list_and_run_with_no_part_of_it(ready):
+def test_a_postgres_source_written_as_keywords_and_values_fails_list_and_apply_with_no_part_of_it(ready):
     """libpq reads a password with a space in such a string as two words and quotes the second in its refusal."""
     ready.source("create table t (id int primary key)")
     url = urlsplit(ready.source_url)
     file = source(ready, "erp", "postgres", f'url = "host={url.hostname} port={url.port} user={url.username} '
                                             f'password=$PW dbname={url.path[1:]}"')
-    env = {"PW": "se cret"}
-    r = ready.run("list", "erp", env=env)
-    assert r.returncode == 1 and r.stderr == URL_ONLY + "\n", r.stderr
     file.write_text(file.read_text() + '"public.t" = {}\n')
-    assert ready.run("apply", "sources", env=env).returncode == 0
-    r = ready.run("run")
-    assert r.returncode == 1 and json.loads(r.stdout)["tables"]["raw_erp.t"]["reason"] == URL_ONLY, r.stdout
+    for command in (["list", "erp"], ["apply", "sources"]):  # apply took it, and every run refused it
+        r = ready.run(*command, env={"PW": "se cret"})
+        assert r.returncode == 1 and r.stderr == "erp.toml: erp: connection.url: " + URL_ONLY + "\n", r.stderr
