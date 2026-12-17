@@ -10,7 +10,7 @@ from test_columns_go_and_come import log_replays
 from test_file import files, load  # noqa: F401 (files is a fixture)
 from test_history import MIRROR, again, at
 from test_run import apply, definition, erp, ok, rows, run  # noqa: F401 (erp is a fixture)
-from test_upgrade import old, release
+from test_upgrade import old, released_0_9_3  # noqa: F401 (released_0_9_3 is a fixture)
 
 TYPES = ("select format_type(atttypid, atttypmod) from pg_attribute where attname = %s and attrelid in "
          "(%s::regclass, (%s || '__log')::regclass) order by attrelid::regclass::text")
@@ -118,11 +118,6 @@ def test_B6_B8_without_a_change_log_a_type_of_another_family_stops_and_says_how_
                       "and attrelid = 'raw_erp.amounts'::regclass") == [("timestamp with time zone",)]
 
 
-@pytest.fixture(scope="session")
-def released_0_9_3(tmp_path_factory):
-    return release(tmp_path_factory, "v0.9.3")
-
-
 # types 0.9.3 delivered as text or text[] (an array of a type the driver cannot name as text), which now arrive as
 # themselves
 OF_0_9_3 = {"n": "numeric[]", "m": "money[]", "ip": "inet", "r": "int4range", "ips": "inet[]"}
@@ -140,8 +135,10 @@ def test_a_column_0_9_3_loaded_as_text_for_a_type_that_now_arrives_as_itself_tak
     erp.source("insert into amounts values (1, '{1.50,NaN}', '{2.00}', '10.0.0.1/8', '[1,5)', '{10.0.0.1,::1}'), "
                "(2, '{{1,2},{3,4}}', '{}', '::1', 'empty', '{}'), (3, null, null, null, null, null)")
     erp.definition({"erp.toml": definition(erp, f'"public.amounts" = {table}\n')})
+    erp.target("update _rowvioli.meta set schema_version = 6")  # a target of 0.9.3: version 7 adds no object
     for args in (["apply", "sources"], ["run"]):
         assert old(erp, released_0_9_3, *args).returncode == 0
+    assert erp.run("init").returncode == 0  # the upgrade
     logged = table == '{ key = ["id"] }'
     for name in ["raw_erp.amounts"] + ["raw_erp.amounts__log"] * logged:  # as 0.9.3 left them
         assert typed(erp, name) == {"n": "text[]", "m": "text[]", "ip": "text", "r": "text", "ips": "text"}

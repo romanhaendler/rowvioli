@@ -6,7 +6,7 @@ from importlib.resources import files
 
 import adbc_driver_postgresql.dbapi as adbc
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 # schema.sql is version 3; the step at index i brings version 3 + i to 3 + i + 1 (decision 54), with what a worker's
 # role needs on the objects it creates: the program grants nothing, so init prints it
 MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _rowvioli.columns TO worker;\n"
@@ -14,7 +14,8 @@ MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _
               # the new columns of tables and the index need no right of their own; status shows kept with this one
               ("sql/migrate_4_5.sql", "GRANT SELECT ON _rowvioli.freshness TO worker;"),
               # new columns of tables and the views replaced in place: no new object, no new right
-              ("sql/migrate_5_6.sql", "")]
+              ("sql/migrate_5_6.sql", ""),
+              ("sql/migrate_6_7.sql", "")]
 
 # docs/target.md "Failures": a dead client or network is noticed by Postgres within seconds to a minute. The URL's
 # keepalive is libpq's, so the worker notices a dead server; SESSION is the server's, so Postgres notices a dead worker

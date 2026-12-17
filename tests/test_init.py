@@ -29,7 +29,7 @@ def test_init_twice_leaves_the_same_schema_and_meta(rv):
     second = rv.run("init")
     assert second.returncode == 0, second.stderr
     assert rv.target(SHAPE) == shape
-    assert rv.target("select schema_version, max_running from _rowvioli.meta") == [(6, 20)]
+    assert rv.target("select schema_version, max_running from _rowvioli.meta") == [(7, 20)]
 
 
 def test_the_columns_table_and_its_log_are_read_by_the_tables_id_through_an_index(rv):  # every run reads them so
@@ -77,7 +77,7 @@ def version_3(rv):
     rv.target("update _rowvioli.meta set schema_version = 3")
 
 
-def test_init_brings_a_version_3_target_to_6_and_changes_nothing_else(rv):
+def test_init_brings_a_version_3_target_to_7_and_changes_nothing_else(rv):
     rv.run("init")
     shape = rv.target(SHAPE)
     rv.target("insert into _rowvioli.sources (name, type) values ('erp', 'postgres')")
@@ -85,14 +85,14 @@ def test_init_brings_a_version_3_target_to_6_and_changes_nothing_else(rv):
     assert rv.target(SHAPE) != shape
     assert rv.run("init").returncode == 0
     assert rv.target(SHAPE) == shape
-    assert rv.target("select schema_version from _rowvioli.meta") == [(6,)]
+    assert rv.target("select schema_version from _rowvioli.meta") == [(7,)]
     assert rv.target("select name from _rowvioli.sources") == [("erp",)]
 
 
 READY = "the schema _rowvioli is ready in the target\n"
 
 
-def test_init_brings_a_version_4_target_to_6_and_changes_nothing_else(rv):
+def test_init_brings_a_version_4_target_to_7_and_changes_nothing_else(rv):
     rv.run("init")
     shape, indexes = rv.target(SHAPE), rv.target("select indexdef from pg_indexes where schemaname = '_rowvioli'")
     version_4(rv)
@@ -104,11 +104,11 @@ def test_init_brings_a_version_4_target_to_6_and_changes_nothing_else(rv):
         "GRANT SELECT ON _rowvioli.freshness TO worker;"], r.stdout
     assert rv.target(SHAPE) == shape
     assert sorted(rv.target("select indexdef from pg_indexes where schemaname = '_rowvioli'")) == sorted(indexes)
-    assert rv.target("select schema_version from _rowvioli.meta") == [(6,)]
+    assert rv.target("select schema_version from _rowvioli.meta") == [(7,)]
     assert rv.run("init").stdout == "the schema _rowvioli is ready in the target\n"
 
 
-def test_init_brings_a_version_5_target_to_6_without_a_grant_and_a_role_keeps_its_right_to_read_the_views(rv):
+def test_init_brings_a_version_5_target_to_7_without_a_grant_and_a_role_keeps_its_right_to_read_the_views(rv):
     rv.run("init")
     shape = rv.target(SHAPE)
     version_5(rv)
@@ -119,7 +119,7 @@ def test_init_brings_a_version_5_target_to_6_without_a_grant_and_a_role_keeps_it
         rv.target(f"grant usage on schema _rowvioli to {role}")
         rv.target(f"grant select on _rowvioli.status, _rowvioli.freshness to {role}")
         r = rv.run("init")
-        assert r.returncode == 0 and r.stdout == "the schema _rowvioli is brought from version 5 to 6\n" + READY, r.stdout
+        assert r.returncode == 0 and r.stdout == "the schema _rowvioli is brought from version 5 to 7\n" + READY, r.stdout
         assert rv.target(SHAPE) == shape
         with psycopg.connect(rv.target_url.replace("postgres:harness-pw-7@", f"{role}:v@")) as c:
             c.execute("select late, warning from _rowvioli.status")
@@ -307,7 +307,7 @@ def test_init_refuses_a_target_older_than_version_3_and_leaves_it(rv):  # the st
     shape = rv.target(SHAPE)
     r = rv.run("init")
     assert r.returncode != 0
-    assert re.search(r"\b2\b", r.stderr) and re.search(r"\b6\b", r.stderr), r.stderr
+    assert re.search(r"\b2\b", r.stderr) and re.search(r"\b7\b", r.stderr), r.stderr
     assert rv.target(SHAPE) == shape
     assert rv.target("select schema_version from _rowvioli.meta") == [(2,)]
 
@@ -322,7 +322,7 @@ def test_every_command_using_the_target_refuses_another_schema_version_naming_bo
     shape = rv.target(SHAPE)
     r = rv.run(*command, timeout=20)
     assert r.returncode != 0
-    assert re.search(r"\b99\b", r.stderr) and re.search(r"\b6\b", r.stderr), r.stderr
+    assert re.search(r"\b99\b", r.stderr) and re.search(r"\b7\b", r.stderr), r.stderr
     assert "init brings" not in r.stderr  # only an older target is brought up
     assert rv.target(SHAPE) == shape
     assert rv.target("select count(*) from _rowvioli.sources") == [(0,)]
@@ -335,7 +335,7 @@ def test_a_version_3_target_is_refused_by_every_command_but_init_naming_both_ver
     version_3(rv)
     r = rv.run(*command, timeout=20)
     assert r.returncode != 0
-    assert "the target has schema version 3, this program works with version 6; rowvioli init brings it to 6" \
+    assert "the target has schema version 3, this program works with version 7; rowvioli init brings it to 7" \
         in r.stderr, r.stderr
 
 
@@ -404,7 +404,7 @@ def test_two_inits_at_once_both_end_as_on_a_ready_target(rv):
         until(lambda: rv.target(WAITING)[0][0] == 2)
     out = [p.communicate(timeout=30) + (p.returncode,) for p in inits]
     assert [code for _, _, code in out] == [0, 0], out
-    assert rv.target("select schema_version from _rowvioli.meta") == [(6,)]
+    assert rv.target("select schema_version from _rowvioli.meta") == [(7,)]
 
 
 def test_three_inits_at_once_on_an_empty_target_all_end_as_on_a_ready_target(rv):
@@ -412,7 +412,7 @@ def test_three_inits_at_once_on_an_empty_target_all_end_as_on_a_ready_target(rv)
     inits = [rv.start("init") for _ in range(3)]
     out = [p.communicate(timeout=30) + (p.returncode,) for p in inits]
     assert [code for _, _, code in out] == [0, 0, 0], out
-    assert rv.target("select schema_version from _rowvioli.meta") == [(6,)]
+    assert rv.target("select schema_version from _rowvioli.meta") == [(7,)]
 
 
 def as_role(rv, role):
