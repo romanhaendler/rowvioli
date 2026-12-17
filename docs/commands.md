@@ -17,7 +17,7 @@ Every command, what it needs, and what it says and returns.
 
 `rowvioli apply --init` saves the extra `init` on a fresh target, and does nothing more when the schema exists. It needs what `init` needs, `CREATE` on the database, so a pipeline role with only the GRANT lines in [The target](operation.md#the-target) applies without the flag to a target that an admin has initialised, after `rowvioli init`. It creates no key pair: a private key must not appear as a side effect where the definition is deployed, so `apply` without `worker.pub` stops and says that `rowvioli key new` creates it (decision 44).
 
-A target that accepts the connection and does not answer, behind a paused host or a firewall that drops packets, is given up after 60 seconds by `status`, `apply` and `list` from the target as by `run`: `the target gave no answer for 60 seconds`, exit code 1. `init` waits, as it may wait for another `init`.
+A target that accepts the connection and does not answer, behind a paused host or a firewall that drops packets, is given up after 60 seconds by `status`, `apply` and `list` from the target as by `run` and `work`: `the target gave no answer for 60 seconds: it cannot be reached, or a statement waits for a lock there (pg_stat_activity shows it)`, exit code 1. A statement that waits 60 seconds for a lock is given up the same way, since the program cannot tell the two apart: during an `init` that upgrades the schema, or behind a person's lock on a table of `_rowvioli`, `apply` changes nothing (it writes in one transaction) and is run again once the lock is gone. `init` waits, as it may wait for another `init`.
 
 `rowvioli --version` prints the version of the installed package.
 
@@ -72,5 +72,5 @@ Answer of `run` on stdout:
 | Exit code | Meaning |
 |---|---|
 | 0 | No table failed. |
-| 1 | At least one table failed. The other tables are published. A target lost while `run` waits for its runs answers each table in flight as failed with `connection to the target lost`, or, where the target stopped answering, with `the target gave no answer for 60 seconds`. A run process that could not start or ended before it claimed a table stops `run` from starting more: each table it did not try is answered as failed with the first such cause as its reason. |
+| 1 | At least one table failed. The other tables are published. A target lost while `run` waits for its runs answers each table in flight as failed with `connection to the target lost`, or, where the target stopped answering, with `the target gave no answer for 60 seconds: …`. A run process that could not start or ended before it claimed a table stops `run` from starting more: each table it did not try is answered as failed with the first such cause as its reason. |
 | 130 | Ctrl+C: the run processes are ended, one line on stderr says so, nothing is on stdout. |

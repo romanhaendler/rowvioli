@@ -195,7 +195,10 @@ def test_a_source_url_whose_password_breaks_it_fails_apply_and_shows_no_part_of_
 
 
 @pytest.mark.parametrize("url", ["postgresql://reader:$ERP_PASSWORD", "postgresql://reader:Secr3tPassX/erp",
-                                 "postgres://reader:$ERP_PASSWORD?sslmode=require"])
+                                 "postgres://reader:$ERP_PASSWORD?sslmode=require",
+                                 # a port after it, which the driver quoted with the password; full-width digits
+                                 "postgresql://reader:Secr3tPassX:5432/erp", "postgresql://reader:１２３Secr3t/erp",
+                                 "postgresql://reader:１２３４５/erp"])
 def test_a_source_url_without_a_host_after_its_password_fails_apply_and_list_and_shows_no_part_of_it(rv, url):
     # libpq reads user:password as host:port, and its refusal quoted the password as the port
     rv.definition({"erp.toml": ERP.replace("postgresql://reader:$ERP_PASSWORD@nowhere.invalid:1/erp", url)})
@@ -205,7 +208,23 @@ def test_a_source_url_without_a_host_after_its_password_fails_apply_and_list_and
             "erp.toml: erp: connection.url: its port is not a number, as where user:password has no @host after it: "
             "postgresql://user:password@host:port/database, or come from a variable ($NAME), which apply encodes"), \
             r.stderr
-        assert "s3cret" not in r.stderr and "Secr3t" not in r.stderr
+        assert "s3cret" not in r.stderr and "Secr3t" not in r.stderr and "１２３" not in r.stderr
+
+
+def test_apply_by_a_role_without_its_rights_in_rowvioli_says_postgres_words_and_no_grant_of_a_worker(rv):
+    assert rv.run("init").returncode == 0 and rv.run("key", "new").returncode == 0
+    db = rv.target("select current_database()")[0][0]
+    role = f"pipeline_{db}"
+    try:
+        rv.target(f"create role {role} login password 'p'; grant usage on schema _rowvioli to {role}; "
+                  f"grant select on _rowvioli.meta to {role}")
+        rv.definition({"erp.toml": ERP})
+        r = rv.run("apply", "sources", env={**ENV, "ROWVIOLI_TARGET_URL": rv.target_url.replace(
+            "postgres:harness-pw-7@", f"{role}:p@")})
+        # a worker's GRANT would be no way out for apply's role, whose rights docs/operation.md lists apart
+        assert r.returncode == 1 and r.stderr.strip().endswith("permission denied for table tables"), r.stderr
+    finally:
+        rv.target(f"drop owned by {role}; drop role {role}")
 
 
 @pytest.mark.parametrize("url, env", [

@@ -25,10 +25,12 @@ def reason(message, values=()):
 
 
 def test_a_cut_message_with_a_traceback_gives_the_cause_before_it():
-    assert reason(GET_NEXT + "Invalid: The string 'nan' is not a valid decimal256 number" + TRACEBACK
-                  + "pyarrow.lib.") == "The string '***' is not a valid decimal256 number."
-    assert reason(GET_NEXT + "Invalid: Rescaling Decimal value would cause data loss" + TRACEBACK
-                  + "pyarrow.lib.Arro") == "Rescaling Decimal value would cause data loss."
+    assert reason(GET_NEXT + "Unknown error: cannot read the page" + TRACEBACK + "RuntimeError: cannot read the "
+                  "page") == "cannot read the page."
+    # a type ADBC cut away may be one whose message holds a value: withheld whole
+    for cut in ("pyarrow.lib.", "pyarrow.lib.Arro"):
+        assert reason(GET_NEXT + "Invalid: Rescaling Decimal value would cause data loss" + TRACEBACK + cut) == \
+            WITHHELD_DATA.format("an exception")
 
 
 def test_a_connector_exception_inside_a_traceback_is_scrubbed_first():
@@ -37,9 +39,14 @@ def test_a_connector_exception_inside_a_traceback_is_scrubbed_first():
 
 
 def test_a_bare_traceback_gives_its_last_line():
-    assert reason("Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: bad") == "ValueError: bad"
+    assert reason("Traceback (most recent call last):\n  File \"x.py\", line 1\nOSError: bad") == "OSError: bad"
 
 
+# the reason of a message Python or Arrow builds from a value (decision 54, item 8), with the type named
+WITHHELD_DATA = ("{} while reading the source: Python or Arrow write its message from a value they could not take, "
+                 "which may be a row's, so it is left out here; look in the source for a value its column's type "
+                 "cannot take, or, in a connector of one's own, raise the connector's own exception where no value is "
+                 "at fault (docs/connector-guide.md, \"A row's values in your errors\")")
 AGAIN = "; the connection is the one the last apply stored: after changing a variable it reads, run apply again"
 
 
@@ -80,8 +87,12 @@ def test_a_password_without_a_host_after_it_is_hidden_where_the_driver_quotes_it
     values = connection_values({"url": "postgresql://postgres:Secr3tPassX/erp"})
     assert reason('invalid integer value "Secr3tPassX" for connection option "port"', values) == (
         'invalid integer value "***" for connection option "port"')
+    for url, password in [("postgresql://postgres:Secr3tPassX:5432/erp", "Secr3tPassX:5432"),
+                          ("postgresql://postgres:１２３４/erp", "１２３４")]:
+        assert password in connection_values({"url": url})
     for url in ("postgresql://h1:5432,h2:5433/erp", "postgresql://localhost/erp", "postgresql://[::1]:5432/erp",
-                "postgresql://h:/erp"):
+                "postgresql://h:/erp", "postgresql://[::1]/erp", "postgresql:///erp?host=/var/run/postgresql",
+                "postgresql://%2Fvar%2Frun%2Fpostgresql/erp", "postgresql://[::1]:5432,h2/erp"):
         assert connection_values({"url": url}) == [url]
 
 
@@ -223,8 +234,8 @@ def test_a_long_message_is_cut_after_its_secrets_are_scrubbed_and_in_linear_time
     ('invalid input syntax for type integer: "Anna Example"', 'invalid input syntax for type integer: "***"'),
     ('invalid input syntax for type integer: "Anna Example"\r\nCONTEXT:  COPY t, line 1',  # a driver on Windows
      'invalid input syntax for type integer: "***"'),
-    # a connector's own words in single quotes; a system's path stays (OSError)
-    ("invalid input syntax for type integer: 'Anna Example'", "invalid input syntax for type integer: '***'"),
+    # a connector's own words in single quotes are its author's (decision 54, item 8); a system's path stays
+    ("invalid input syntax for type integer: 'Anna Example'", "invalid input syntax for type integer: 'Anna Example'"),
     ("[Errno 2] No such file or directory: '/data/in'", "[Errno 2] No such file or directory: '/data/in'"),
     ('permission denied: "pg_class" is a system catalog', 'permission denied: "pg_class" is a system catalog')])
 def test_a_short_message_hides_the_value_it_quotes_and_keeps_a_name(message, said):
@@ -269,12 +280,12 @@ def test_a_quoted_value_longer_than_the_cut_is_hidden_whole_whatever_quotes_of_i
 @pytest.mark.parametrize("around", [
     "{}", "IO: [libpq] Failed to execute query: ERROR:  {}", "{}\nDETAIL:  more",
     GET_NEXT + "Unknown error: {}" + TRACEBACK + "RuntimeError: {}",
-    'Traceback (most recent call last):\n  File "x.py", line 1\n    f()\nValueError: {}'])
+    'Traceback (most recent call last):\n  File "x.py", line 1\n    f()\nRuntimeError: {}'])
 def test_a_quoted_value_with_a_line_break_is_hidden_whole_though_the_line_kept_ends_inside_it(message, value, around):
     # the first line kept ended inside the value, which VALUE, ending at the line's last quote, did not take
     said = reason(around.replace("{}", message.replace("{}", value)))
     # and the words after it, with the full stop ADBC puts after them
-    assert said.removeprefix("ValueError: ") == message.format("***") + (
+    assert said.removeprefix("RuntimeError: ") == message.format("***") + (
         "." if around.startswith(GET_NEXT) and " is out" in message else ""), said
 
 
@@ -290,37 +301,29 @@ def test_a_value_whose_quote_closes_on_the_line_kept_is_hidden_and_the_words_aro
     assert reason(message) == said
 
 
-# Arrow's own messages and Python's, which a connector of one's own may let through: each as pyarrow 21 and Python
-# write them, with the value hidden
-ARROW = [("Failed to parse string: '{}' as a scalar of type int64",
-          "Failed to parse string: '***' as a scalar of type int64"),
-         ("The string '{}' is not a valid decimal256 number", "The string '***' is not a valid decimal256 number"),
-         ("Could not convert '{}' with type str: tried to convert to int64",
-          "Could not convert '***' with type str: tried to convert to int64"),
-         ("In CSV column #0: CSV conversion error to int64: invalid value '{}'",
-          "In CSV column #0: CSV conversion error to int64: invalid value '***'"),
-         ("Failed to parse value: {}", "Failed to parse value: ***"),
-         ("CSV parse error: Expected 2 columns, got 1: {}", "CSV parse error: Expected 2 columns, got 1: ***"),
-         ("invalid literal for int() with base 10: '{}'", "invalid literal for int() with base 10: '***'"),
-         ("could not convert string to float: '{}'", "could not convert string to float: '***'"),
-         ("time data '{}' does not match format '%Y-%m-%d'", "time data '***' does not match format '%Y-%m-%d'")]
+# Arrow's own messages and Python's, which a connector of one's own may let through, as pyarrow 21 and Python write them
+ARROW = ["Failed to parse string: '{}' as a scalar of type int64", "The string '{}' is not a valid decimal256 number",
+         "Could not convert '{}' with type str: tried to convert to int64",
+         "In CSV column #0: CSV conversion error to int64: invalid value '{}'", "Failed to parse value: {}",
+         "invalid literal for int() with base 10: '{}'", "could not convert string to float: '{}'",
+         "time data '{}' does not match format '%Y-%m-%d'", "unconverted data remains: {}",
+         "{} has host bits set", "Cannot convert {} to Decimal128", "Could not convert {{'a': '{}'}} with type dict"]
 
 
-@pytest.mark.parametrize("message, said", ARROW)
-@pytest.mark.parametrize("value", ["SECRET VAL", "O'Brien", 'Anna "x', "' as a scalar of type x", "a: 'b'"])
-@pytest.mark.parametrize("around", ["{}", GET_NEXT + "Invalid: {}" + TRACEBACK + "pyarrow.lib.", "{}\nmore"])
-def test_a_value_in_a_message_of_arrow_or_python_is_hidden_wherever_it_stands(message, said, value, around):
-    # through ADBC a sentence ends in a full stop, which a value at the line's end takes with it; a type it cut away
-    # may be one of a value given, whose every quoted text is hidden
-    assert reason(around.format(message.replace("{}", value))) == (said.replace("'%Y-%m-%d'", "'***'") + (
-        "." if not said.endswith("***") else "") if "pyarrow" in around else said)
-
-
-@pytest.mark.parametrize("message, said", ARROW)
-def test_a_value_in_a_message_of_arrow_longer_than_the_cut_or_with_a_line_break_is_hidden_and_the_words_after_stay(
-        message, said):
-    for value in ["Anna\nMeier", "Anna\r\nMeier", "O'Brien\nx", "Anna Example, IBAN DE02120300000000202051 " * 40]:
-        assert reason(message.replace("{}", value)) == said, value
+@pytest.mark.parametrize("message", ARROW)
+@pytest.mark.parametrize("value", ["SECRET VAL", "O'Brien", "a: 'b'", "Anna\nMeier", "Anna Example, IBAN " * 60])
+def test_a_message_of_arrow_or_python_is_withheld_whole_as_their_type_or_relayed_by_adbc_and_a_connectors_is_shown(
+        message, value):
+    text = message.replace("{}", value)
+    for e, kind in [(ValueError(text), "ValueError"), (pa.ArrowInvalid(text), "ArrowInvalid"),
+                    (pa.ArrowTypeError(text), "ArrowTypeError"),
+                    (RuntimeError(GET_NEXT + f"Invalid: {text}" + TRACEBACK + f"pyarrow.lib.ArrowInvalid: {text}"),
+                     "ArrowInvalid")]:
+        assert reason_line([], e, "reading the source") == WITHHELD_DATA.format(kind)
+    # the same words raised by a connector of one's own as its own exception are its author's (decision 54, item 8);
+    # one cut, or with a line break, is cut as a driver's message is
+    if "\n" not in text and len(text) <= 1000:
+        assert reason(text) == text
 
 
 @pytest.mark.parametrize("message, said", [
@@ -344,7 +347,8 @@ def test_names_and_a_quoted_text_that_closes_on_the_line_kept_stay_readable(mess
 # what Python and Arrow raise for a value they were given, which a connector of one's own may let through
 GIVEN = [int, float, decimal.Decimal, datetime.date.fromisoformat, datetime.datetime.fromisoformat,
          datetime.time.fromisoformat, uuid.UUID, ipaddress.ip_address, ipaddress.IPv4Address, json.loads,
-         zoneinfo.ZoneInfo, {}.__getitem__, lambda v: (v + "\xff").encode("latin-1").decode(),
+         zoneinfo.ZoneInfo, lambda v: (v + "\xff").encode("latin-1").decode(), lambda v: [][len(v):][0],
+         lambda v: datetime.datetime.strptime("2020-01-01" + v, "%Y-%m-%d"), ipaddress.ip_network,
          *(lambda v, t=t: pa.array([v]).cast(t) for t in (pa.int64(), pa.float64(), pa.date32(),
                                                            pa.decimal128(10, 2), pa.timestamp("us")))]
 
@@ -372,17 +376,20 @@ def test_no_message_of_python_or_arrow_about_a_value_it_was_given_holds_a_piece_
 
 
 @pytest.mark.parametrize("error, said", [
-    (lambda: datetime.date.fromisoformat("Anna Secret"), "Invalid isoformat string: '***'"),
-    (lambda: int("x" * 300), "invalid literal for int() with base 10: '***"),  # Python cut its quote away
-    (lambda: pa.array([1234.5]).cast(pa.int64()), "Float value *** was truncated converting to int64"),
-    (lambda: pa.array([987654]).cast(pa.int16()), "Integer value *** not in range: -32768 to 32767"),
-    (lambda: pa.array([987654], type=pa.int16()), "Value *** too large to fit in C integer type"),
-    (lambda: {}["Anna Secret"], "KeyError: '***'"),
-    (lambda: ipaddress.ip_address("Anna Secret"), "'***' does not appear to be an IPv4 or IPv6 address"),
-    (lambda: zoneinfo.ZoneInfo("Anna Secret"), "ZoneInfoNotFoundError: '***'"),
-    (lambda: datetime.datetime(98765, 1, 1), "year *** is out of range"),
-    (lambda: "Ä".encode("ascii"), "'***' codec can't encode character '***' in position 0: ordinal not in range(128)")])
-def test_a_message_of_python_or_arrow_about_a_value_hides_every_quoted_text_and_the_value_it_counts(error, said):
+    (lambda: datetime.date.fromisoformat("Anna Secret"), WITHHELD_DATA.format("ValueError")),
+    (lambda: pa.array([987654]).cast(pa.int16()), WITHHELD_DATA.format("ArrowInvalid")),
+    (lambda: pa.array([{"a": "Anna Secret"}], type=pa.list_(pa.int64())), WITHHELD_DATA.format("ArrowTypeError")),
+    (lambda: zoneinfo.ZoneInfo("Anna Secret"), WITHHELD_DATA.format("ZoneInfoNotFoundError")),
+    (lambda: datetime.datetime(98765, 1, 1), WITHHELD_DATA.format("ValueError")),
+    (lambda: decimal.Context(Emax=9, traps=[decimal.Overflow]).create_decimal("1e99"),
+     WITHHELD_DATA.format("Overflow")),
+    (lambda: "Ä".encode("ascii"), WITHHELD_DATA.format("UnicodeEncodeError")),
+    # a field's name, the common slip in a connector, and fixed words: shown
+    (lambda: {}["city"], "KeyError: 'city'"), (lambda: [][0], "IndexError: list index out of range"),
+    (lambda: open("/nonexistent/in.csv"), "[Errno 2] No such file or directory: '/nonexistent/in.csv'"),
+    (lambda: "x".codec_that_is_none, "'str' object has no attribute 'codec_that_is_none'"),
+    (lambda: __import__("no_such_module_here"), "No module named 'no_such_module_here'")])
+def test_a_message_python_or_arrow_builds_from_a_value_is_withheld_with_its_type_and_any_other_is_shown(error, said):
     assert reason_line([], raised(lambda _: error(), None), "reading the source") == said
 
 
@@ -393,8 +400,8 @@ def test_a_key_error_is_a_value_the_connection_lacks_only_where_the_connection_l
     for error, connection in [(KeyError("url"), {"url": "x"}), (KeyError(1), {}), (KeyError(), {}),
                               (ValueError("url"), {})]:
         assert missing_value(error, connection, "erp") is None
-    # a value as much as a name: hidden
-    assert reason_line([], KeyError("city"), "reading the source", "public.t", "erp") == "KeyError: '***'"
+    # a field's name, the common slip of a connector of one's own: shown (decision 54, item 8)
+    assert reason_line([], KeyError("city"), "reading the source", "public.t", "erp") == "KeyError: 'city'"
 
 
 def test_a_drivers_message_shows_a_control_or_format_character_as_a_question_mark():  # psql and a dashboard read it

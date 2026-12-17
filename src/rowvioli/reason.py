@@ -16,12 +16,12 @@ ODBC_PASSWORD = re.compile(r"(?:^|;)\s*(?:PWD|Password)\s*=\s*(\{(?:[^}]|\}\})*\
 
 def url_password(url):
     """The password of a URL; urlsplit refuses a `[` in the host part (Invalid IPv6 URL), so the user info is cut by
-    hand. Without an @host after it, what follows the last colon if it is no port: the driver reads user:password as
+    hand. Without an @host after it, what follows the first colon if it is no port: the driver reads user:password as
     host:port and quotes the port it cannot read (a URL a version of before stored, check_address refuses it now)."""
     authority = re.split(r"[/?#]", url.partition("://")[2])[0]
     userinfo, at, _ = authority.rpartition("@")
-    _, colon, port = authority.rsplit("]", 1)[-1].rpartition(":") if not at and "," not in authority else ("", "", "")
-    return userinfo.partition(":")[2] or (port if colon and not port.isdigit() else None) or None
+    _, colon, port = authority.rsplit("]", 1)[-1].partition(":") if not at and "," not in authority else ("", "", "")
+    return userinfo.partition(":")[2] or (port if colon and not re.fullmatch("[0-9]*", port) else None) or None
 
 
 # the values of a connection that stay readable in a reason: a file source's directory, region and endpoint are no
@@ -61,23 +61,10 @@ WRAPPER = re.compile(r"^(?:[A-Z_]+: )?(?:\[libpq\] )?(?:Execution error \[PGRES_
 # a value quoted in a message without a SQLSTATE, a connector's of one's own say: last, after a colon (`invalid input
 # syntax for type integer: "abc"`), or before `is out of range` (`value "…"`, bare for a float), as Postgres quotes them
 VALUE = re.compile(r'(?<=: )"[^\n]*"\r?$|(?:^|(?<=\s))"[^\n]*"(?= is out of range)')
-# and in single quotes, as a connector's own words may give it, but for the path of a system's error (`[Errno 2] No
-# such file or directory: '/data/in'`)
-SINGLE = re.compile(r"^(?!\[Errno \d+\] )(.*?: )'[^\n]*'\r?$")
-# and the forms of Arrow's casts and parsers and of Python's, which a connector of one's own may let through (pyarrow's
-# `Failed to parse string: '…' as a scalar of type int64`, Python's int(): `…base 10: '…'`), a group their words before
-# it; through ADBC a full stop follows. The value is taken up to its form's last words, a quote of its own inside it too
-ARROW = re.compile(r"(Failed to parse string: )'.*'(?= as a scalar of type )|(The string )'.*'(?= is not a valid )"
-                   r"|(Could not convert ).*(?= with type \S+: tried to convert to )"
-                   r"|(time data )'.*'(?= does not match)|(invalid value |base \d+: |to float: )'.*'(?=\.?$)"
-                   r"|(Failed to parse value: |CSV parse error: Expected \d+ columns, got \d+: ).*")
 # where a value of these forms opens, and the words that follow its end: a line kept that ends before them is cut
 # inside it (the first quote of `value "` opens it: a name before, `relation "orders"`, does not)
 OPENS = [(re.compile(o), re.compile(c, re.M)) for o, c in (
-    (r'(?:^|(?<=\bvalue ))"', r'" is out of range'), (r'(?<=: )"', r'"\r?$'),
-    (r"(?<=Failed to parse string: )'", r"' as a scalar of type "), (r"(?<=The string )'", r"' is not a valid "),
-    (r"(?<=Could not convert )", r" with type \S+: tried to convert to "), (r"(?<=time data )'", r"' does not match"),
-    (r"(?<=invalid value )'", r"'\.?\r?$"))]
+    (r'(?:^|(?<=\bvalue ))"', r'" is out of range'), (r'(?<=: )"', r'"\r?$'))]
 
 
 def unclosed(line, q):
@@ -91,29 +78,26 @@ def unclosed(line, q):
     return None
 
 
-# what Python and Arrow raise for a value they were given (int(), fromisoformat, a cast, a key): whatever its words,
-# which no list of forms can know, every text it quotes is hidden, and the number it counts after `value` or `year`
-GIVEN = (ValueError, LookupError, ArithmeticError)
+# the types whose text Python or Arrow builds from the value they could not take (int(), fromisoformat, a decode, a
+# cast, json, a library's lookup such as ZoneInfo's): whatever its words, which no list of forms can know, such a
+# message is withheld whole (decision 54, item 8). Arrow's ArrowTypeError is a TypeError that quotes the value too;
+# Python's own TypeError names types. A KeyError or IndexError is shown: in a connector it is the common slip of a
+# field's name, `row["city"]`, more than a lookup of a value
+DATA = (ValueError, ArithmeticError, LookupError)
 
 
-def given(e, exception):
-    """Whether `e` is of GIVEN, or the traceback a driver relays ends in one (`exception`, its last line). One whose
-    type ADBC cut away, or that names a class of a module not loaded, counts as one."""
-    if isinstance(e, GIVEN) or not exception:
-        return isinstance(e, GIVEN)
-    module, _, name = re.match(r"[\w.]*", exception)[0].rpartition(".")
-    raised = getattr(sys.modules.get(module or "builtins"), name, None)
-    return not isinstance(raised, type) or issubclass(raised, GIVEN)
-
-
-def quoted(line):
-    """The line with every text in quotes hidden: it opens after a space or a sign and closes at the quote that is
-    followed by none of a word (`'O'Brien'`), or at the line's end."""
-    out, at, opening = "", 0, re.compile(r"""(?:^|(?<=[\s(\[{,=:<]))(['"])""")
-    while o := opening.search(line, at):
-        c = re.compile(rf"(?<!\\){o[1]}(?!\w)").search(line, o.end())
-        out, at = out + line[at:o.start()] + o[1] + "***" + (o[1] if c else ""), c.end() if c else len(line)
-    return out + line[at:]
+def data(e, exception):
+    """The name of the type of `e` where it is one of DATA but a plain KeyError or IndexError, or Arrow's
+    ArrowTypeError, or of the one the traceback a driver relays ends in (`exception`, its last line); else None. One
+    whose type ADBC cut away, or that names a class of a module not loaded, counts as one, named `an exception`."""
+    raised = type(e)
+    if exception and not isinstance(e, DATA):
+        module, _, name = re.match(r"[\w.]*", exception)[0].rpartition(".")
+        raised = getattr(sys.modules.get(module or "builtins"), name, None)
+        if not isinstance(raised, type):
+            return "an exception"
+    return raised.__name__ if issubclass(raised, DATA) and raised not in (KeyError, IndexError) or any(
+        c.__name__ == "ArrowTypeError" for c in raised.__mro__) else None
 
 
 def masked(line, at):
@@ -195,6 +179,12 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     exception = re.search(r"^\S[\s\S]*", last, re.M)
     first, *rest = (WRAPPER.sub("", before).strip() or exception and exception[0].strip()
                     or traceback.strip().split("\n")[-1]).split("\n")
+    if not own and (kind := data(e, exception and exception[0])):
+        return plain(scrub(values, f"{kind} while {step}" + (
+            f" ({source})" if source and step == "reading the source" else "") + ": Python or Arrow write its message "
+            "from a value they could not take, which may be a row's, so it is left out here; look in the source for a "
+            "value its column's type cannot take, or, in a connector of one's own, raise the connector's own "
+            "exception where no value is at fault (docs/connector-guide.md, \"A row's values in your errors\")"))
     joined = first.endswith(":") and rest
     line = f"{first} {rest[0].strip()}" if joined else first
     after = "\n".join(rest[1:] if joined else rest)  # a value with a line break runs on there
@@ -212,16 +202,12 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
                       and (end := max((e.start() for e in ends.finditer(whole)), default=-1)) >= kept]:
             at, end = min(opened)
             line = masked(line, at) + whole[end:].partition("\n")[0][whole[end] in "\"'":].rstrip("\r")
-    line = ARROW.sub(lambda m: (lead := next(filter(None, m.groups()))) + (
-        "'***'" if (v := m[0][len(lead):])[:1] == v[-1:] == "'" != v else "***" if v else ""), VALUE.sub('"***"', line))
-    line = SINGLE.sub(r"\1'***'", line)
+    line = line if own else VALUE.sub('"***"', line)
     # else, the values the line closes hidden, inside a text in quotes it does not close, or after an odd count of ",
     # whose last opens a value
     if cut and (opened := [o for o in (unclosed(line, '"'), unclosed(line, "'"),
                                        line.rindex('"') if line.count('"') % 2 else None) if o is not None]):
         line = masked(line, min(opened))
-    if not own and given(e, exception and exception[0]):
-        line = re.sub(r"(?i)\b((?:value|year) )-?\d[\w.+-]*", r"\1***", quoted(line))
     line = line.strip()
     where = "source" if step == "reading the source" else "target"
     line = re.sub(r"canceling statement due to statement timeout$", rf"\g<0>: the statement_timeout of the role in the "
@@ -259,7 +245,9 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
                       "another within a run, as well as one the source holds twice; drop it, or put it in again so that "
                       "Postgres checks it at the end of the statement: ALTER TABLE <the mirror> ADD EXCLUDE (<its "
                       "elements>) DEFERRABLE", line)
-    if step != "reading the source":  # a source may have a table of that name
+    # a source may have a table of that name; a command other than `run` and `work` (`running apply`) has a role of its
+    # own, whose rights docs/operation.md lists apart
+    if step != "reading the source" and not step.startswith("running "):
         to = pasted(ROLE) if ROLE else "<the worker's role>"
         line = re.sub(r"must be owner of table \S+$", lambda m: f"{m[0]}: the worker's role must own it, or be a "
                       f"member of the role that owns it, to change its columns with the mirror's (ALTER TABLE <it> "
@@ -325,9 +313,10 @@ SHOWN = {"08000", "08001", "08003", "08004", "08006", "08P01", "08S01",  # a con
 SHOWN_NATIVE = {("42000", "229"), ("42000", "230"), ("42000", "-272")}
 
 
-# an object a statement names that does not exist: a table, a column, a type or a function; ODBC's for a table and a
-# column. Its message may name a row's value (`relation "Anna" does not exist` of ::regclass), so the program says it
-MISSING = {"42P01", "42703", "42704", "42883", "42S02", "42S22"}
+# an object a statement names that does not exist: a table, a column, a type, a function or a schema (a quoted one
+# misspelt); ODBC's for a table and a column. Its message may name a row's value (`relation "Anna" does not exist` of
+# ::regclass), so the program says it
+MISSING = {"42P01", "42703", "42704", "42883", "3F000", "42S02", "42S22"}
 
 
 def withheld(e, step, source, name=None):

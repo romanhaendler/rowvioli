@@ -235,6 +235,15 @@ def test_a_token_outside_ascii_fails_without_showing_a_character_of_it():
     assert str(e.value) == "a: the token holds a character outside ASCII"
 
 
+@pytest.mark.parametrize("url", ["http://127.0.0.1:99999", "http://127.0.0.1:x9y", "http://[::1"])
+def test_a_connection_url_whose_port_or_host_cannot_be_read_fails_the_run_in_the_connectors_words(api, url):
+    api.url = url  # Python's words, `Port out of range 0-65535`, are a ValueError's, which a reason withholds
+    r, tables = load(api, 'a = { key = ["station"], path = "/x", columns = { station = "text" } }')
+    assert r.returncode == 1 and tables["raw_weather.a"]["reason"] == (
+        "a: the connection's url has a port or host that cannot be read; give it as http(s)://host:port with a port "
+        "from 0 to 65535, in the connection block"), tables
+
+
 def test_a_type_mismatch_names_table_column_and_type_but_not_the_value(api):
     r, _ = load(api, 'a = { key = ["station"], path = "/bad", columns = { station = "text", n = "int8" } }')
     assert r.returncode == 1

@@ -54,9 +54,9 @@ NOT_OWNER = "_rowvioli belongs to the role {0}: run rowvioli init as {0} or as a
 
 def check_address(url, name="ROWVIOLI_TARGET_URL", way=""):
     """Fails before connecting for an address that is no postgres URL, or has a second @, which the driver would
-    read as part of the host, or a port that is no number, which it would quote. Never prints the address: it may
-    hold a password. `name` says where it is written, `way` another way to write the password (a source's URL,
-    ticket 17)."""
+    read as part of the host, or, without an @, a port that is no number of ASCII digits or a second colon outside
+    brackets, which it would quote with the password before it. Never prints the address: it may hold a password.
+    `name` says where it is written, `way` another way to write the password (a source's URL, ticket 17)."""
     if not url.startswith(("postgresql://", "postgres://")):
         raise SystemExit(f"{name} must start with postgresql:// or postgres://")
     if url.split("://", 1)[-1].split("?", 1)[0].count("@") > 1:
@@ -68,7 +68,8 @@ def check_address(url, name="ROWVIOLI_TARGET_URL", way=""):
     port = host.rsplit(":", 1)[-1]
     # a password holding / or ? ends the authority early: what is left looks like host:word with an @ further on.
     # Several hosts (a comma) and an empty port are the driver's to judge.
-    if ":" in host and "@" not in authority and "," not in authority and port and not port.isdigit():
+    if ":" in host and "@" not in authority and "," not in authority and (
+            port and not re.fullmatch("[0-9]+", port) or host.count(":") > 1):
         if "@" in rest[len(authority):]:
             raise SystemExit(f"{name}: the password holds a / or ?, which must be percent-encoded (%2F, %3F){way}")
         # the driver would quote it as the port it cannot read

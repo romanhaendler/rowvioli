@@ -94,6 +94,25 @@ def test_list_without_a_definition_here_reads_the_source_from_the_target(ready):
     assert paste_apply_run(ready, file, r.stdout, env) == {"raw_erp.customers": 0, "raw_erp.notes": 0}
 
 
+def test_list_from_the_target_by_a_worker_role_without_its_right_gives_the_workers_grant(ready):
+    file = source(ready, "erp", "postgres", f'url = "{ready.source_url}"')
+    assert file and ready.run("apply", "sources").returncode == 0
+    db = ready.target("select current_database()")[0][0]
+    role = f"lister_{db}"
+    try:
+        ready.target(f"create role {role} login password 'l'; grant usage on schema _rowvioli to {role}; "
+                     f"grant select on _rowvioli.meta to {role}")
+        (worker := ready.dir / "worker").mkdir()
+        r = ready.run("list", "erp", cwd=worker, env={"ROWVIOLI_TARGET_URL": ready.target_url.replace(
+            "postgres:harness-pw-7@", f"{role}:l@")})
+        # it runs as a worker would (docs/operation.md "The target"), so the worker's grant is its way out
+        assert r.returncode == 1 and r.stderr.strip().endswith(
+            f'permission denied for table sources: the worker\'s role lacks a right in _rowvioli, as docs/operation.md '
+            f'"The target" lists them: GRANT SELECT ON _rowvioli.sources TO "{role}"'), r.stderr
+    finally:
+        ready.target(f"drop owned by {role}; drop role {role}")
+
+
 def test_list_without_sources_here_and_without_the_target_names_both_ways(ready):
     r = ready.run("list", "erp", env={"ROWVIOLI_TARGET_URL": ""})
     assert r.returncode == 1 and r.stderr.count("\n") == 1 and "Traceback" not in r.stderr

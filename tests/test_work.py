@@ -464,12 +464,19 @@ def test_a_target_that_does_not_answer_for_the_bound_is_unreachable_and_reachabl
                                stderr=subprocess.PIPE, text=True, env=env)
               for command, where in ((["status"], "."), (["status", "--check"], "."), (["apply"], "."),
                                      (["list", "erp"], "elsewhere"))]
+    # and one whose statement waits for a lock on a target that answers, as during an init
+    holder = psycopg.connect(ready.target_url)
+    holder.execute("lock table _rowvioli.tables in access exclusive mode")
+    others.append(subprocess.Popen([ROWVIOLI, "status"], cwd=ready.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, env=ready._env({})))
     ready.started.extend(others)
     time.sleep(2 + 60 + 2)  # the next question, the bound of a minute, and a try to connect again
     for other in others:
         assert other.wait(timeout=10) == 1
         err = other.stderr.read()
-        assert err.strip() == "the target gave no answer for 60 seconds" and not other.stdout.read(), err
+        assert err.strip() == ("the target gave no answer for 60 seconds: it cannot be reached, or a statement waits "
+                               "for a lock there (pg_stat_activity shows it)") and not other.stdout.read(), err
+    holder.close()
     gate.open.set()
     ready.target("update _rowvioli.tables set requested_at = now()")
     until(lambda: ready.target("select count(*) from _rowvioli.runs where status = 'ok'") == [(2,)], timeout=20)

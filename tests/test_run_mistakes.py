@@ -148,6 +148,11 @@ def test_a_table_the_source_does_not_have_is_said_in_the_programs_own_words(erp)
     assert failed(erp) == MISSING.format(table="public.customers2", state="42P01")
 
 
+def test_a_schema_the_source_does_not_have_is_said_in_the_programs_own_words(erp):  # as in 0.10.0
+    apply(erp, definition(erp, '\'"pubilc".customers\' = {}\n'))  # a quoted schema, misspelt
+    assert failed(erp) == MISSING.format(table='"pubilc".customers', state="3F000")
+
+
 def test_a_failed_rest_path_stays_in_the_reason(api):
     load(api, 'a = { key = ["station"], path = "/v1/items", columns = { station = "text" } }')
     assert "/v1/items answered 404" in reason(api)

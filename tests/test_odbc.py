@@ -326,7 +326,10 @@ def test_a_bytea_arrives_with_the_drivers_defaults_and_one_beyond_a_mebibyte_fai
     assert ready.target("select id, b from raw_erp.t order by 1") == [(1, b"\x00\xff"), (2, b""), (3, None)]
     ready.source("insert into t select 4, decode(repeat('ab', 2000000), 'hex')")
     ready.target("update _rowvioli.tables set requested_at = now()")
-    assert "a value is longer than the driver describes its column or than 1 MiB" in failed(ready, "erp")
+    reason = failed(ready, "erp")
+    assert "a value is longer than the driver describes its column or than 1 MiB" in reason, reason
+    # a set-up that added the option before 0.10.1 has its bytea described as 255 bytes
+    assert "remove ByteaAsLongVarBinary=0 from the connection string" in reason, reason
 
 
 SQLITE = arrow_odbc is not None and bool(shutil.which("odbcinst")) and "[SQLite3]" in subprocess.run(
@@ -348,6 +351,20 @@ def test_through_sqliteodbc_a_fraction_and_a_blob_arrive_and_an_integer_beyond_i
         db.execute("update s set i = 9223372036854775807 where id = 2")
     ready.target("update _rowvioli.tables set requested_at = now()")
     assert failed(ready, "erp").startswith("s: column i has an integer beyond the type the driver describes")
+
+
+@pytest.mark.skipif(not SQLITE, reason="needs the ODBC driver SQLite3 (libsqliteodbc on Debian), or tests/odbc/run.sh")
+def test_through_sqliteodbc_a_tinyint_beyond_its_signed_range_fails_naming_the_column(ready, tmp_path):
+    """sqliteodbc describes a tinyint as a signed 8-bit integer and gives 200, which arrow-odbc wrapped to -56."""
+    with sqlite3.connect(tmp_path / "s.db") as db:
+        db.executescript("create table s (id integer primary key, t tinyint); insert into s values (1, 100), (2, -1)")
+    erp(ready, '"s" = { key = ["id"] }', f"Driver={{SQLite3}};Database={tmp_path / 's.db'}")
+    assert run(ready, "erp")[0] == 0
+    assert ready.target("select id, t from raw_erp.s order by 1") == [(1, 100), (2, -1)]
+    with sqlite3.connect(tmp_path / "s.db") as db:
+        db.execute("insert into s values (3, 200)")
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(ready, "erp").startswith("s: column t has an integer beyond the type the driver describes")
 
 
 @pytest.mark.skipif(not SQLITE, reason="needs the ODBC driver SQLite3 (libsqliteodbc on Debian), or tests/odbc/run.sh")

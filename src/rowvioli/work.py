@@ -87,7 +87,9 @@ def ask(call, *args):
         if len(HEARD) > heard and not answer:
             raise Silent()
         if time.monotonic() > end and not answer:
-            raise Silent(f"no answer for {BOUND} seconds")
+            # a silent host, or a statement that waits for a lock (an init under way): the client cannot tell them
+            raise Silent(f"no answer for {BOUND} seconds: it cannot be reached, or a statement waits for a lock there "
+                         "(pg_stat_activity shows it)")
     result, error = answer[0]
     if error:
         raise error

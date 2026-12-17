@@ -49,8 +49,9 @@ def read(connection, table, options):
 # the mark of a column read as another type, with the type read() casts it back to
 AS = b"rowvioli:as"
 # an integer is read a size wider, as the driver writes it: a driver describes an unsigned one as signed (psqlODBC an
-# oid, MariaDB's its unsigned smallint, int and bigint, sqliteodbc an int that holds 64 bits), which arrow-odbc wrapped
-WIDER = {pa.int16(): pa.int32(), pa.int32(): pa.int64(), pa.int64(): pa.decimal128(20, 0)}
+# oid, MariaDB's its unsigned smallint to bigint), or by the declared type (sqliteodbc an int that holds 64 bits, a
+# tinyint 200), which arrow-odbc wrapped
+WIDER = {pa.int8(): pa.int16(), pa.int16(): pa.int32(), pa.int32(): pa.int64(), pa.int64(): pa.decimal128(20, 0)}
 
 
 def read_as(schema):
@@ -105,7 +106,8 @@ def without_value(e, table, times=()):
     longer = "too large to be written into the allocated buffer" in first
     return Exception(f"{table}: {first.split(': ')[0].strip()}" + (
         "; a value is longer than the driver describes its column or than 1 MiB, leave it out or cut it in a view of "
-        "the source" if longer else "") + (
+        "the source; for psqlODBC, remove ByteaAsLongVarBinary=0 from the connection string where it is set, under "
+        "which it describes a bytea as 255 bytes" if longer else "") + (
         "; a time with a fraction is one where the driver describes the column without one, as MariaDB's and "
         f"sqliteodbc do: cast {', '.join(times)} to text there" if longer and times else ""))
 

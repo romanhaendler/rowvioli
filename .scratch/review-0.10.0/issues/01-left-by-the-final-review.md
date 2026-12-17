@@ -1,6 +1,6 @@
 # What the final review of 0.10.0 left
 
-Status: needs-triage (what 0.10.1 took is marked; the rest is open)
+Status: resolved (in 0.10.1, but for the two points named at the end)
 
 - A reason's cut at 1,000 characters hides a value whose closing quote it took by counting quotes: a value with
   quotes of its own inside the part kept can break the count (`reason.reason_line`).
@@ -33,10 +33,7 @@ From the shakedown of 2026-12-17 (hosts H2, U1, H4, persona P20):
 - `apply` takes a postgres `url` written as keywords and values; the connector refuses it at the first run and at `list`.
 - A definition file that is not UTF-8 gives Python's sentence, not "save it as UTF-8".
 
-Taken in 0.10.1: the line behind a library's brace and the missing field in `listen`, `key new`, the stop that
-names every column, the single `regproc` and its like in the docs, the failed start said once per spell, the
-tables `run` never tried, `apply` and a url of keywords and values, the file that is not UTF-8, the hint on
-search_path. Open: the quote count of a reason's cut, the `closed` pass that reads the change log twice, the scan
-of a blocked cast in every run, the run of 0.9.3 between its check and its claim (no way from a later version),
-the wording of `no worker is free to take it` (it lives in the status view: a change of the target's schema), a
-single `regproc` above 2^31, and what is not tested.
+Taken in 0.10.1: every point above but two. Left, with the reason: a blocked cast in place scans mirror and
+change log in every run until the object in the way is gone (the reason's text depends on the scan, and the object
+is a person's to remove); the three exceptions of the statement rule stay as docs/target.md names them. Not tested
+still: Windows. The shakedown of 0.10.1 is `.scratch/shakedown/seventeenth-run.md`.

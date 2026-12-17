@@ -52,9 +52,14 @@ def read(connection, table, options):
     headers = {"Authorization": f"Bearer {connection['token']}"} if connection.get("token") else {}
     path, paged, page, previous = options["path"], "page" in options, 1, None
     address, shown = connection["url"] + path, urlsplit(path).path  # a query string may hold a secret
-    here, there = urlsplit(connection["url"]), urlsplit(address)
+    try:  # Python's ValueError, `Port out of range 0-65535`, a reason would withhold as a value's
+        here = (u := urlsplit(connection["url"])).scheme, u.hostname, u.port
+    except ValueError:
+        raise Exception(f"{table}: the connection's url has a port or host that cannot be read; give it as "
+                        "http(s)://host:port with a port from 0 to 65535, in the connection block") from None
+    there = urlsplit(address)
     # the token goes to the connection's host only: `.evil.com/x` or `@host/x` would move it
-    if not path.startswith("/") or (here.scheme, here.hostname, here.port) != (there.scheme, there.hostname, there.port):
+    if not path.startswith("/") or here != (there.scheme, there.hostname, there.port):
         raise Exception(f"{table}: the option path must start with / and stay on the connection's host")
     # one client for every page: its connection, and over TLS its handshake, are made once; max_seconds bounds the run
     with httpx.Client(headers=headers, timeout=None) as client:

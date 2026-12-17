@@ -61,7 +61,10 @@ def main():
         if a.command == "init" and e.sqlstate == "57014":  # Ctrl+C: the driver cancelled, the step is rolled back
             stop("init was interrupted; nothing was changed")
         stop("connection to the target lost" if reason.lost(e) else
-             reason.reason_line(reason.target_secrets(), e, "asking the target"))
+             # a worker's grants are the way out of a worker's step alone, and of `list`, which reads the target as a
+             # worker does: another command's role has its own
+             reason.reason_line(reason.target_secrets(), e, "asking the target" if a.command in ("run", "work", "list")
+                                else f"running {a.command}"))
     except work.Silent as e:  # the bound of `run` and `work` (work.ask)
         stop(f"the target gave {e.args[0]}")
     except SystemExit as e:
