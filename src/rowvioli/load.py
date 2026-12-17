@@ -30,15 +30,18 @@ from .target import CLAIMABLE, UNBOUNDED, literal, quote, sql
 TABLE = """SELECT t.id, s.name AS source, s.type, s.connection, s.key_id, t.source_table, t.target_schema AS schema,
                   t.target_table AS "table", t.key, t.log, t.max_seconds, (s.options || t.options)::text AS options,
                   t.max_delete_share::float8 AS max_delete_share, t.loaded_at IS NOT NULL AS loaded,
-                  (SELECT CASE WHEN c.relispartition
-                               THEN 'a partition of ' || (SELECT inhparent::regclass FROM pg_inherits
-                                                           WHERE inhrelid = c.oid)
-                               ELSE CASE c.relkind WHEN 'v' THEN 'a view' WHEN 'm' THEN 'a materialized view'
-                                    WHEN 'p' THEN 'a partitioned table' WHEN 'f' THEN 'a foreign table'
-                                    WHEN 'S' THEN 'a sequence' WHEN 'c' THEN 'a composite type'
-                                    WHEN 'i' THEN 'an index' WHEN 'I' THEN 'an index' END END
+                  (SELECT CASE c.relkind WHEN 'v' THEN 'a view' WHEN 'm' THEN 'a materialized view'
+                               WHEN 'p' THEN 'a partitioned table' WHEN 'f' THEN 'a foreign table'
+                               WHEN 'S' THEN 'a sequence' WHEN 'c' THEN 'a composite type'
+                               WHEN 'i' THEN 'an index' WHEN 'I' THEN 'an index' END
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace  -- no right on the schema needed
-                    WHERE n.nspname = t.target_schema AND c.relname = t.target_table) AS kind
+                    WHERE n.nspname = t.target_schema AND c.relname = t.target_table) AS kind,
+                  -- a rule that does something instead of the run's INSERT, UPDATE or DELETE, also on a condition
+                  (SELECT array_agg(r.rulename::text ORDER BY r.rulename)
+                     FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class
+                          JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = t.target_schema AND c.relname = t.target_table AND r.is_instead
+                      AND r.ev_type IN ('2', '3', '4')) AS instead
              FROM _rowvioli.tables t JOIN _rowvioli.sources s ON s.name = t.source WHERE t.id = $1"""
 
 # the columns of a table by name and type as Postgres shows them; none for a table that does not exist
@@ -104,6 +107,11 @@ def load(conn, t):
     if t["kind"]:  # what the claim found at the mirror's name, which no statement of a run fits
         raise Exception(f"{t['name']} is {t['kind']}, where the mirror is to be a table of its own, which rowvioli "
                         "creates or takes over: give the table another target_table")
+    if rules := t["instead"]:  # Postgres counts what the rule did, so no count of the run could tell
+        raise Exception(f"{t['name']} has the rule{'s' if rules[1:] else ''} {' and '.join(rules)}, which "
+                        f"do{'' if rules[1:] else 'es'} something instead of what a run writes into the mirror, so the "
+                        "mirror would differ from the source: drop it, and the next run goes on: "
+                        + "; ".join(f"DROP RULE {quote(r)} ON {t['mirror']}" for r in rules))
     t["step"] = "reading the source"
     try:
         rows_read = stage(conn, t)
@@ -186,13 +194,12 @@ def load(conn, t):
 
 
 def held(t, short):
-    """Fails the run where a consumer's trigger or rule on the mirror kept rows of it from changing, which Postgres
-    does without a word (a BEFORE trigger that returns NULL, a rule DO INSTEAD): `short`, (what, rows kept, rows the run
-    changed). Before COMMIT, so nothing is published."""
+    """Fails the run where a consumer's trigger on the mirror kept rows of it from changing, which Postgres does
+    without a word (a BEFORE trigger that returns NULL; a rule DO INSTEAD stops the run before, in load()): `short`,
+    (what, rows kept, rows the run changed). Before COMMIT, so nothing is published."""
     if said := [f"{n} of {of} rows from being {what}" for what, n, of in short if n]:
-        raise Exception(f"a trigger or rule on the mirror {t['name']} kept {' and '.join(said)}, so the mirror "
-                        "would differ from the source; nothing was published: drop it or disable it, and the next run "
-                        "goes on")
+        raise Exception(f"a trigger on the mirror {t['name']} kept {' and '.join(said)}, so the mirror would differ "
+                        "from the source; nothing was published: drop it or disable it, and the next run goes on")
 
 
 def acting(stated, had, delivered, logged):
@@ -1179,9 +1186,14 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         # that went, or a consumer's trigger or rule that kept it, which the diff's rows the mirror does not show tell
         if deleted < counts["deleted"] or updated + inserted < counts["updated"] + counts["inserted"]:
             first = quote(t["key"][0])
+            # a row this run wrote is its, whatever a trigger made of its values: the statements run in the
+            # transaction itself (alter() lets go of its savepoints), whose id is the row's xmin
             missed = dict(sql(conn, f"""SELECT d._op, count(*) FROM _diff d LEFT JOIN ONLY {t['mirror']} m ON {on}
-                                         WHERE CASE d._op WHEN 'D' THEN m.{first} IS NOT NULL ELSE m.{first} IS NULL
-                                               OR ROW({diffs}) IS DISTINCT FROM ROW({mirrors}) END GROUP BY 1"""))
+                                         WHERE CASE d._op WHEN 'D' THEN m.{first} IS NOT NULL
+                                                          WHEN 'I' THEN m.{first} IS NULL
+                                               ELSE m.{first} IS NULL OR m.xmin <> pg_current_xact_id()::xid
+                                                    AND ROW({diffs}) IS DISTINCT FROM ROW({mirrors}) END
+                                         GROUP BY 1"""))
             held(t, [("deleted", missed.get("D"), counts["deleted"]), ("updated", missed.get("U"), counts["updated"]),
                      ("inserted", missed.get("I"), counts["inserted"])])
         # the counts are the mirror's: a U only the change log gets, for a column that went, updates no row of it
@@ -1213,7 +1225,9 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     else:  # replaced as a whole (decision 54): a first run, a widened column, more than half gone without a key, or
         # under another key
         deleted = 0 if new else rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
-        if not new and deleted < t["before"]:  # fewer than load() counted: a trigger or rule kept those still there
+        # fewer than load() counted: a trigger kept those still there. shortcut: a row a person adds between the
+        # delete and the count is counted as kept; a data-modifying WITH, one snapshot, refuses a DO ALSO rule
+        if not new and deleted < t["before"]:
             held(t, [("deleted", sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']}")[0][0], t["before"])])
         counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _stage")
                   if rows_read else 0, "updated": 0, "deleted": deleted}
@@ -1653,6 +1667,7 @@ def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True
     try:
         sql(conn, statement)
         done = True
+        sql(conn, "RELEASE SAVEPOINT alter")  # the mirror's rows are written in the transaction itself (publish)
     except Exception as e:
         details = {k.decode(): v.decode() for k, v in getattr(e, "details", None) or []}
         state = details.get("PG_DIAG_SQLSTATE")
@@ -1664,6 +1679,7 @@ def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True
                           or state != "55P03" and "PG_DIAG_MESSAGE_DETAIL" not in details):
             raise
         sql(conn, "ROLLBACK TO SAVEPOINT alter")
+        sql(conn, "RELEASE SAVEPOINT alter")
         done = False
         found = sql(conn, IN_THE_WAY, [table, json.dumps(columns), t["history"] if t["key"] and t["log"] else None,
                                        constraint, drop])

@@ -106,9 +106,6 @@ def test_the_found_rows_come_before_the_runs_also_under_a_clock_set_back(erp):
     ("create table raw_erp.customers (customer_no int primary key, name text, city text) partition by range "
      "(customer_no); create table raw_erp.low partition of raw_erp.customers for values from (0) to (100)",
      "a partitioned table"),
-    ("create table raw_erp.all_customers (customer_no int primary key, name text, city text) partition by range "
-     "(customer_no); create table raw_erp.customers partition of raw_erp.all_customers for values from (0) to (100)",
-     "a partition of raw_erp.all_customers"),
     ("create sequence raw_erp.customers", "a sequence")])
 def test_a_relation_at_the_mirrors_name_that_is_no_table_of_its_own_stops_every_run_saying_what_it_is(erp, made, kind):
     # a shakedown's: a partitioned table failed with a duplicate key and advice that could not apply, a view stopped
@@ -122,6 +119,23 @@ def test_a_relation_at_the_mirrors_name_that_is_no_table_of_its_own_stops_every_
                            "creates or takes over: give the table another target_table")
     if "partition" in kind:
         assert erp.target("select count(*) from raw_erp.customers") == [(0,)]
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_a_mirror_that_is_a_partition_of_a_consumers_table_loads_published_or_found(erp, published):
+    # a review's: 0.10.1 stopped a published mirror a consumer attached as a partition, which holds its own rows
+    erp.target("create table public.all_customers (customer_no int primary key, name text, city text) partition by "
+               "range (customer_no)")
+    if published:
+        ok(erp)
+        erp.target("alter table public.all_customers attach partition raw_erp.customers for values from (0) to (100)")
+    else:
+        found(erp, FOUND)
+        erp.target("alter table public.all_customers attach partition raw_erp.customers for values from (0) to (100)")
+    erp.source("update customers set city = 'Köln' where customer_no = 1")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert rows(erp.target, MIRROR) == rows(erp.source, "select customer_no, name, city from customers")
 
 
 def test_a_found_table_that_another_inherits_from_is_not_taken_over(erp):

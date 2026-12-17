@@ -222,10 +222,25 @@ def test_list_for_postgres_writes_a_name_with_a_dot_in_double_quotes_and_it_load
     assert ready.run("apply", "sources", env=env).returncode == 0
     r = ready.run("run")
     assert json.loads(r.stdout)["tables"]["raw_erp.2"]["reason"] == (
-        'hv.v1.2 names another database; a part that holds a dot is written in double quotes, as rowvioli list '
+        'hv.v1.2 names another database; a name that holds a dot is written in double quotes, as rowvioli list '
         'writes it: hv."v1.2"')
     # database.schema.table of the source's own database reads as ever
     db = ready.source("select current_database()")[0][0]
     file.write_text(file.read_text().replace('"hv.v1.2"', f'"{db}.hv.\\"v1.2\\""'))
     assert ready.run("apply", "sources", env=env).returncode == 0, file.read_text()
     assert json.loads(ready.run("run").stdout)["tables"]["raw_erp.v1.2"]["status"] == "ok"
+
+
+def test_a_postgres_table_with_a_dot_in_the_default_schema_written_unquoted_is_told_how_to_write_it(ready):
+    # a shakedown's: my.dot said "SQLSTATE 3F000 in the source" and nothing else
+    ready.source('create table public."my.dot" (id int primary key); insert into public."my.dot" values (1)')
+    env = {"ERP_URL": ready.source_url}
+    file = source(ready, "erp", "postgres", 'url = "$ERP_URL"')
+    file.write_text(file.read_text() + '"my.dot" = {}\n')
+    assert ready.run("apply", "sources", env=env).returncode == 0
+    assert json.loads(ready.run("run").stdout)["tables"]["raw_erp.dot"]["reason"] == (
+        'my.dot: the schema my does not exist in the source; a name that holds a dot is written in double quotes, as '
+        'rowvioli list writes it: public."my.dot", or "my.dot" alone, which the source looks up on its search_path')
+    file.write_text(file.read_text().replace('"my.dot" = {}', '"\\"my.dot\\"" = {}'))  # the second way
+    assert ready.run("apply", "sources", env=env).returncode == 0
+    assert json.loads(ready.run("run").stdout)["tables"]["raw_erp.my.dot"]["status"] == "ok"
