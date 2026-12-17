@@ -1,7 +1,8 @@
 """Delivers the option `rows` (or `columns`, as it arrives) as a table with one column `n`, or `records`, objects, a
 column per key. With the option `fail` it raises with the connection,
 its values and the password of its URL (and of an ODBC `string`) in the message: `at_once` when called, `deep` from
-a nested call while the batches are read; `unreadable` raises an exception whose text cannot be read. With the option
+a nested call while the batches are read; `unreadable` raises an exception whose text cannot be read; with the option
+`said` it raises with that text, as a connector of one's own may quote a value. With the option
 `odd` it delivers what the contract does not allow: `list` a list for a batch, `schemas` two batches of two schemas.
 With the option `print` it writes the connection to stderr, as a chatty driver might, and a progress bar to stdout, as DuckDB does. With the option `threads` it writes the thread that calls it,
 reads each batch and closes it to the file it names. With the option `days` it delivers them as dates, days since 1970,
@@ -30,6 +31,8 @@ def read(connection, table, options):
         raise KeyError
     if options.get("fail") == "unreadable":
         raise Unreadable()
+    if "said" in options:
+        raise RuntimeError(options["said"])
     if "columns" in options:  # delivered as rows, to show how the option arrived
         options = {**options, "rows": options["columns"]}
     if options.get("nothing"):  # not even a batch with the columns

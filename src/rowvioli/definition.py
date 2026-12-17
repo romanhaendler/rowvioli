@@ -61,8 +61,10 @@ def read(directory, env=None, only=None):
         try:
             with open(path, "rb") as f:  # TOML is UTF-8, whatever the platform's encoding is
                 data = tomllib.load(f)
-        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        except tomllib.TOMLDecodeError as e:
             raise SystemExit(f"{label}: {e}")
+        except UnicodeDecodeError:
+            raise SystemExit(f"{label}: cannot be read: it is not UTF-8; save it as UTF-8") from None
         except OSError as e:
             raise SystemExit(f"{label}: cannot be read: {e.strerror}")
         for name, s in data.items():
@@ -88,6 +90,12 @@ def read(directory, env=None, only=None):
                             "options": ordered({k: v for k, v in s.items() if k not in SOURCE_SETTINGS}),
                             "connection": fill(s["connection"], f"{where}: connection",
                                               env if only in (None, name) else None)})
+            url = sources[-1]["connection"].get("url") if s["type"] == "postgres" else None
+            # what every run and `list` refuse; a placeholder left unfilled (`$`) is not known here
+            if isinstance(url, str) and not url.startswith("$"):
+                from .connectors import postgres  # its sentence, without connecting
+                if sentence := postgres.refused(url):
+                    raise SystemExit(f"{where}: connection.url: {sentence}")
             for table, t in s["tables"].items():
                 clean(where, "source table", table)
                 spot = f"{where}: {table}"
@@ -115,9 +123,12 @@ def read(directory, env=None, only=None):
                 if reserved := [n for n in renamed if n in RESERVED]:
                     raise SystemExit(f"{spot}: renamed {reserved[0]}: the program keeps this name for the change log "
                                      "and the history view")
-                # a file's extension is not a name part: `customers.csv` becomes `customers`
+                # a file's extension is not a name part: `customers.csv` becomes `customers`; a last part in double
+                # quotes may hold a dot: `hv."v1.2"` becomes `v1.2`
+                last = re.search(r'"((?:[^"]|"")*)"$|[^.]*$', table)
                 target = t["target_table"] if "target_table" in t else (
-                    Path(table).stem if s["type"] == "file" else table.rsplit(".", 1)[-1]).lower()
+                    Path(table).stem if s["type"] == "file" else
+                    last[0] if last[1] is None else last[1].replace('""', '"')).lower()
                 schema = t.get("target_schema", s.get("target_schema", f"raw_{name}"))
                 clean(spot, "target_schema", schema, invisible=True)
                 clean(spot, "target_table", target, invisible=True)
@@ -129,6 +140,9 @@ def read(directory, env=None, only=None):
                 if not schema or not target or schema == "_rowvioli":
                     raise SystemExit(f"{spot}: target_schema and target_table must not be empty, "
                                      "and the schema must not be _rowvioli")
+                if schema.startswith("pg_") or schema == "information_schema":  # Postgres refuses to create pg_*
+                    raise SystemExit(f"{spot}: target_schema {schema} is a schema of Postgres itself: the schemas pg_* "
+                                     "and information_schema are its own")
                 for suffix in ("", "__log", "__history"):
                     if (schema, target + suffix) in names:
                         first_path, first = names[schema, target + suffix]

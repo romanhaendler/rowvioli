@@ -3,8 +3,9 @@ stories 20 and 22). They need an ODBC driver manager with psqlODBC; tests/odbc/r
 has both."""
 import importlib.metadata
 import shutil
+import sqlite3
 import subprocess
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from urllib.parse import urlsplit
 
@@ -275,3 +276,109 @@ def test_a_date_of_infinity_the_driver_gives_as_no_date_fails_naming_the_column_
     ready.target("update _rowvioli.tables set requested_at = now()")
     assert failed(ready, "erp") == ("public.t: column d has a date the driver gives as no date, as psqlODBC gives "
                                     "infinity and -infinity; cast it in a view of the source")
+
+
+@needs_driver
+def test_an_integer_beyond_the_signed_type_the_driver_describes_fails_naming_the_column_and_others_arrive(ready):
+    """psqlODBC describes an oid as a signed integer, as MariaDB's driver its unsigned smallint, int and bigint:
+    4294967295 arrived as -1 (host H7). The connector reads every integer a size wider and stops where one does not fit
+    the type the driver describes."""
+    ready.source("create table t (id int primary key, o oid, s smallint, b bigint); insert into t values (1, "
+                 "2147483647, -32768, 9223372036854775807), (2, 0, 32767, -9223372036854775808), (3, null, null, null)")
+    erp(ready, '"public.t" = { key = ["id"] }')
+    assert run(ready, "erp")[0] == 0
+    assert ready.target("select id, o, s, b from raw_erp.t order by 1") == [
+        (1, 2147483647, -32768, 9223372036854775807), (2, 0, 32767, -9223372036854775808), (3, None, None, None)]
+    assert ready.target("select data_type from information_schema.columns where table_name = 't' order by "
+                        "ordinal_position") == [("integer",), ("integer",), ("smallint",), ("bigint",)]
+    ready.source("insert into t values (4, 4294967295, 0, 0)")
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(ready, "erp") == ("public.t: column o has an integer beyond the type the driver describes, as an "
+                                    "unsigned one it describes as signed; cast it to a wider type in a view of the "
+                                    "source")
+
+
+@needs_driver
+def test_a_time_arrives_whole_and_one_of_24_hours_fails_naming_the_column(ready):
+    """psqlODBC gives Postgres' 24:00:00 as text, which arrow-odbc read as 00:00:00, as MariaDB's -01:00:00 (host H7);
+    the connector reads times as text and stops where one is no time of day."""
+    ready.source("create table t (id int primary key, t time, t0 time(0)); insert into t values "
+                 "(1, '13:45:59.123456', '13:45:59'), (2, '00:00:00', '23:59:59'), (3, null, null)")
+    erp(ready, '"public.t" = { key = ["id"] }')
+    assert run(ready, "erp")[0] == 0
+    assert ready.target("select id, t, t0 from raw_erp.t order by 1") == [
+        (1, time(13, 45, 59, 123456), time(13, 45, 59)), (2, time(0), time(23, 59, 59)), (3, None, None)]
+    assert ready.target("select data_type from information_schema.columns where table_name = 't' and column_name "
+                        "like 't%' order by ordinal_position") == [("time without time zone",)] * 2
+    ready.source("insert into t values (4, '24:00:00', null)")
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(ready, "erp") == ("public.t: column t has a time the type time cannot hold, as a negative one or one "
+                                    "of 24 hours and more; cast it in a view of the source")
+
+
+@needs_driver
+def test_a_bytea_arrives_with_the_drivers_defaults_and_one_beyond_a_mebibyte_fails_with_the_way_out(ready):
+    """psqlODBC describes bytea as a long binary of no length, which arrow-odbc refused before reading (host H7)."""
+    ready.source("create table t (id int primary key, b bytea);"
+                 "insert into t values (1, '\\x00ff'), (2, ''), (3, null)")
+    erp(ready, '"public.t" = { key = ["id"] }')
+    assert run(ready, "erp")[0] == 0
+    assert ready.target("select id, b from raw_erp.t order by 1") == [(1, b"\x00\xff"), (2, b""), (3, None)]
+    ready.source("insert into t select 4, decode(repeat('ab', 2000000), 'hex')")
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    reason = failed(ready, "erp")
+    assert "a value is longer than the driver describes its column or than 1 MiB" in reason, reason
+    # a set-up that added the option before 0.10.1 has its bytea described as 255 bytes
+    assert "remove ByteaAsLongVarBinary=0 from the connection string" in reason, reason
+
+
+SQLITE = arrow_odbc is not None and bool(shutil.which("odbcinst")) and "[SQLite3]" in subprocess.run(
+    ["odbcinst", "-q", "-d"], capture_output=True, text=True).stdout
+
+
+@pytest.mark.skipif(not SQLITE, reason="needs the ODBC driver SQLite3 (libsqliteodbc on Debian), or tests/odbc/run.sh")
+def test_through_sqliteodbc_a_fraction_and_a_blob_arrive_and_an_integer_beyond_its_declared_type_fails(ready, tmp_path):
+    """sqliteodbc describes a datetime with no fraction and delivers one, which arrow-odbc dropped, an int as a 32-bit
+    integer, which wrapped 9223372036854775807 to -1, and a blob as a binary of 255 bytes (host H7)."""
+    with sqlite3.connect(tmp_path / "s.db") as db:
+        db.execute("create table s (id integer primary key, ts datetime, bl blob, i int)")
+        db.execute("insert into s values (1, '2020-02-29 13:45:59.123456', x'00ff', 1), (2, null, null, null)")
+    erp(ready, '"s" = { key = ["id"] }', f"Driver={{SQLite3}};Database={tmp_path / 's.db'}")
+    assert run(ready, "erp")[0] == 0
+    assert ready.target("select id, ts, bl, i from raw_erp.s order by 1") == [
+        (1, datetime(2020, 2, 29, 13, 45, 59, 123456), b"\x00\xff", 1), (2, None, None, None)]
+    with sqlite3.connect(tmp_path / "s.db") as db:
+        db.execute("update s set i = 9223372036854775807 where id = 2")
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(ready, "erp").startswith("s: column i has an integer beyond the type the driver describes")
+
+
+@pytest.mark.skipif(not SQLITE, reason="needs the ODBC driver SQLite3 (libsqliteodbc on Debian), or tests/odbc/run.sh")
+def test_through_sqliteodbc_a_tinyint_beyond_its_signed_range_fails_naming_the_column(ready, tmp_path):
+    """sqliteodbc describes a tinyint as a signed 8-bit integer and gives 200, which arrow-odbc wrapped to -56."""
+    with sqlite3.connect(tmp_path / "s.db") as db:
+        db.executescript("create table s (id integer primary key, t tinyint); insert into s values (1, 100), (2, -1)")
+    erp(ready, '"s" = { key = ["id"] }', f"Driver={{SQLite3}};Database={tmp_path / 's.db'}")
+    assert run(ready, "erp")[0] == 0
+    assert ready.target("select id, t from raw_erp.s order by 1") == [(1, 100), (2, -1)]
+    with sqlite3.connect(tmp_path / "s.db") as db:
+        db.execute("insert into s values (3, 200)")
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(ready, "erp").startswith("s: column t has an integer beyond the type the driver describes")
+
+
+@pytest.mark.skipif(not SQLITE, reason="needs the ODBC driver SQLite3 (libsqliteodbc on Debian), or tests/odbc/run.sh")
+def test_a_time_with_a_fraction_the_driver_describes_without_one_fails_naming_the_column_and_the_way_out(
+        ready, tmp_path):
+    """sqliteodbc and MariaDB's driver describe a time with a fraction as one of 8 characters, so its text does not fit
+    the reader's buffer, which arrow-odbc sizes by that and no option changes; before, the fraction was dropped."""
+    with sqlite3.connect(tmp_path / "s.db") as db:
+        db.executescript("create table s (id integer primary key, t time); insert into s values (1, '13:45:59')")
+    erp(ready, '"s" = { key = ["id"] }', f"Driver={{SQLite3}};Database={tmp_path / 's.db'}")
+    assert run(ready, "erp")[0] == 0
+    assert ready.target("select t from raw_erp.s") == [(time(13, 45, 59),)]
+    with sqlite3.connect(tmp_path / "s.db") as db:
+        db.execute("insert into s values (2, '13:45:59.123')")
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(ready, "erp").endswith("; a time with a fraction is one where the driver describes the column "
+                                         "without one, as MariaDB's and sqliteodbc do: cast t to text there")

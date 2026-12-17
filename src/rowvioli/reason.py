@@ -1,6 +1,7 @@
 """The reason of a failure as it is stored, shown and logged: without a secret of a connection, without a value of a row."""
 import os
 import re
+import sys
 import unicodedata
 from urllib.parse import unquote
 
@@ -14,9 +15,13 @@ ODBC_PASSWORD = re.compile(r"(?:^|;)\s*(?:PWD|Password)\s*=\s*(\{(?:[^}]|\}\})*\
 
 
 def url_password(url):
-    """The password of a URL; urlsplit refuses a `[` in the host part (Invalid IPv6 URL), so the user info is cut by hand."""
-    userinfo = re.split(r"[/?#]", url.partition("://")[2])[0].rpartition("@")[0]
-    return userinfo.partition(":")[2] or None
+    """The password of a URL; urlsplit refuses a `[` in the host part (Invalid IPv6 URL), so the user info is cut by
+    hand. Without an @host after it, what follows the first colon if it is no port: the driver reads user:password as
+    host:port and quotes the port it cannot read (a URL a version of before stored, check_address refuses it now)."""
+    authority = re.split(r"[/?#]", url.partition("://")[2])[0]
+    userinfo, at, _ = authority.rpartition("@")
+    _, colon, port = authority.rsplit("]", 1)[-1].partition(":") if not at and "," not in authority else ("", "", "")
+    return userinfo.partition(":")[2] or (port if colon and not re.fullmatch("[0-9]*", port) else None) or None
 
 
 # the values of a connection that stay readable in a reason: a file source's directory, region and endpoint are no
@@ -55,13 +60,71 @@ WRAPPER = re.compile(r"^(?:[A-Z_]+: )?(?:\[libpq\] )?(?:Execution error \[PGRES_
 
 # a value quoted in a message without a SQLSTATE, a connector's of one's own say: last, after a colon (`invalid input
 # syntax for type integer: "abc"`), or before `is out of range` (`value "…"`, bare for a float), as Postgres quotes them
-VALUE = re.compile(r'(?<=: )"[^\n]*"$|(?:^|(?<=\s))"[^\n]*"(?= is out of range)')
+VALUE = re.compile(r'(?<=: )"[^\n]*"\r?$|(?:^|(?<=\s))"[^\n]*"(?= is out of range)')
+# where a value of these forms opens, and the words that follow its end: a line kept that ends before them is cut
+# inside it (the first quote of `value "` opens it: a name before, `relation "orders"`, does not)
+OPENS = [(re.compile(o), re.compile(c, re.M)) for o, c in (
+    (r'(?:^|(?<=\bvalue ))"', r'" is out of range'), (r'(?<=: )"', r'"\r?$'))]
+
+
+def unclosed(line, q):
+    """Where a text quoted in q opens in the line without a quote that closes it after, or None: it opens after a space
+    or a sign (`'Anna`, `(1, 'Anna`; not the apostrophe of `can't`) and closes before one or the end."""
+    at, opening, closing = 0, re.compile(rf"(?:^|(?<=[\s(\[{{,=:])){q}"), re.compile(rf"{q}(?!\w)")
+    while o := opening.search(line, at):
+        if not (c := closing.search(line, o.end())):
+            return o.start()
+        at = c.end()
+    return None
+
+
+# the types whose text Python or Arrow builds from the value they could not take (int(), fromisoformat, a decode, a
+# cast, json, a library's lookup such as ZoneInfo's): whatever its words, which no list of forms can know, such a
+# message is withheld whole (decision 54, item 8). Arrow's ArrowTypeError is a TypeError that quotes the value too;
+# Python's own TypeError names types. A KeyError or IndexError is shown: in a connector it is the common slip of a
+# field's name, `row["city"]`, more than a lookup of a value
+DATA = (ValueError, ArithmeticError, LookupError)
+
+
+def data(e, exception):
+    """The name of the type of `e` where it is one of DATA but a plain KeyError or IndexError, or Arrow's
+    ArrowTypeError, or of the one the traceback a driver relays ends in (`exception`, its last line); else None. One
+    whose type ADBC cut away, or that names a class of a module not loaded, counts as one, named `an exception`."""
+    raised = type(e)
+    if exception and not isinstance(e, DATA):
+        module, _, name = re.match(r"[\w.]*", exception)[0].rpartition(".")
+        raised = getattr(sys.modules.get(module or "builtins"), name, None)
+        if not isinstance(raised, type):
+            return "an exception"
+    return raised.__name__ if issubclass(raised, DATA) and raised not in (KeyError, IndexError) or any(
+        c.__name__ == "ArrowTypeError" for c in raised.__mro__) else None
+
+
+def masked(line, at):
+    """The line with what follows `at` hidden, in the quotes that open it there."""
+    q = line[at] if line[at] in "\"'" else ""
+    return line[:at] + f"{q}***{q}"
 # the SQLSTATE in arrow-odbc's text of a driver's diagnostic record, the ODBC standard's for every driver
 # (`ODBC emitted an error calling 'SQLExecDirect': State: 22P02, Native error: 1, Message: ...`); a driver that sets
 # none leaves five NULs there. Before it the ODBC call that failed: a failure to connect (SQLDriverConnect) comes before
 # any row and is shown, whatever its SQLSTATE (the driver manager's `Can't open lib` is a 01000)
 ODBC_STATE = re.compile(r"(?:\bcalling '(\w+)':\s*)?\bState: ([^,]{5}), Native error: (-?\d+), Message: ")
 OWN = os.path.dirname(os.path.abspath(__file__)) + os.sep  # the program's code, its shipped connectors among it
+
+
+# what a run process that may start no further thread or process says, Python's `can't start new thread` or EAGAIN
+LIMIT = ("a limit of processes or threads stopped the run process; raise it (a container's pids limit, TasksMax of a "
+         "systemd unit, ulimit -u)")
+# the role of the program's sessions in the target, as target.connect read it: the role a GRANT to paste names
+ROLE = None
+# the rights of a worker's role in _rowvioli (docs/operation.md "The target"); those on columns and columns__log are
+# init's of version 4, said below
+RIGHTS = {"sources": "SELECT", "tables": "SELECT, UPDATE", "meta": "SELECT", "status": "SELECT",
+          "runs": "SELECT, INSERT, UPDATE", "freshness": "SELECT"}
+SEQUENCES = "(?:sources_id|tables_id|runs_run)_seq"  # the identities of _rowvioli
+# what one that may open no further file says, EMFILE
+NOFILE = ("a limit of open files stopped the run process; raise it (ulimit -n, LimitNOFILE of a systemd unit, a "
+          "container's nofile ulimit)")
 
 
 def unseen(c):
@@ -76,18 +139,29 @@ def plain(text):
     return "".join("?" if unseen(c) else c for c in text)
 
 
+def pasted(name):
+    """A name in a statement a reason gives to paste: quoted, and where it holds a character that does not show, with
+    Unicode escapes (U&), so that the statement works when pasted and the reason stays one line. The prose of a reason
+    names it as it is, with ? for such a character (plain)."""
+    quoted = '"' + name.replace('"', '""') + '"'
+    return quoted if not any(map(unseen, name)) else "U&" + "".join(
+        (f"\\{ord(c):04X}" if ord(c) < 0x10000 else f"\\+{ord(c):06X}") if unseen(c) else c
+        for c in quoted.replace("\\", "\\\\"))
+
+
 def reason_line(values, e, step, source=None, name=None, keyless=False):
     """The reason as it is stored, shown and logged: the first line of the driver's message without its wrapper,
     joined with the next when it ends in a colon, without a value of a row (VALUE), scrubbed after the wrapper is
     cut, so that a password that occurs in the wrapper (`x`, `query`) does not keep it, and with a control or format
     character as `?`. A message that holds a traceback gives the text before it, or the exception's own line (the
-    traceback's last) when nothing is before it; ADBC cuts long messages, and the line is cut at 1,000 characters, so
-    the end may be missing, and a quote the cut leaves open hides what follows it. A line saying so, with the
-    exception's type, when there is no message. A database's message that may hold a row's value is withheld
-    (withheld); `source` is the source table, `name` the source's; `keyless`: the table has no key."""
+    last traceback's, after its frames) when nothing is before it; ADBC cuts long messages, and the line is cut at
+    1,000 characters, so the end may be missing, and a value the cut or the line's end falls in (a value with a line
+    break), or a quote it leaves open, hides what follows it. A line saying so, with the exception's type, when there
+    is no message. A database's message that may hold a row's value is withheld (withheld); `source` is the source
+    table, `name` the source's; `keyless`: the table has no key."""
     if reason := withheld(e, step, source, name):
         return plain(scrub(values, reason))
-    text = str(e)
+    text = f"{type(e).__name__}: {e}" if isinstance(e, LookupError) and str(e) else str(e)  # alone `'city'`
     # first only a value with a line break or another control character, which the cut and the ? would break up
     text = scrub([v for v in values if v and any(map(unseen, v))], text).strip()
     raised = e.__traceback__
@@ -96,32 +170,60 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     # the program's own reason is one line: a name in it may hold a control character. A plain Exception raised
     # elsewhere, by a connector of one's own, is cut as a driver's message is, since its next lines may quote a row
     own = type(e) is Exception and raised and os.path.abspath(raised.tb_frame.f_code.co_filename).startswith(OWN)
-    if own:
-        # a name its way out quotes with one is written with Unicode escapes, so that the statement works when pasted
-        text = re.sub(r'"(?:[^"]|"")*"', lambda m: "U&" + "".join(
-            (f"\\{ord(c):04X}" if ord(c) < 0x10000 else f"\\+{ord(c):06X}") if unseen(c) else c
-            for c in m[0].replace("\\", "\\\\")) if any(map(unseen, m[0])) else m[0], text)
+    if own:  # a name in its way out is pasted() already
         text = plain(text)
     before, _, traceback = text.partition("Traceback (most recent call last)")
     before = re.sub(r"\s*Detail: Python exception:\s*$", "", before)
-    first, *rest = (WRAPPER.sub("", before).strip() or traceback.strip().split("\n")[-1]).split("\n")
-    line = f"{first} {rest[0].strip()}" if first.endswith(":") and rest else first
+    # without text before it, the exception's own: its lines after the frames of the last traceback, which are indented
+    last = traceback.rpartition("Traceback (most recent call last)")[2].partition("\n")[2]
+    exception = re.search(r"^\S[\s\S]*", last, re.M)
+    first, *rest = (WRAPPER.sub("", before).strip() or exception and exception[0].strip()
+                    or traceback.strip().split("\n")[-1]).split("\n")
+    if not own and (kind := data(e, exception and exception[0])):
+        return plain(scrub(values, f"{kind} while {step}" + (
+            f" ({source})" if source and step == "reading the source" else "") + ": Python or Arrow write its message "
+            "from a value they could not take, which may be a row's, so it is left out here; look in the source for a "
+            "value its column's type cannot take, or, in a connector of one's own, raise the connector's own "
+            "exception where no value is at fault (docs/connector-guide.md, \"A row's values in your errors\")"))
+    joined = first.endswith(":") and rest
+    line = f"{first} {rest[0].strip()}" if joined else first
+    after = "\n".join(rest[1:] if joined else rest)  # a value with a line break runs on there
     # scrubbed before the cut, which would leave a part of a secret readable; cut before VALUE, which takes time
     # quadratic in a line without its pattern: an API's error body is one line, which needs no more in a reason. The
     # program's own reason is whole: its way out may be a statement to paste
     line = scrub(values, line)
-    if not own and len(line) > 1000:
-        line = line[:1000]
-        if line.count('"') % 2:  # the cut took the closing quote of a value: from its opening quote it is the value
-            line = line[:line.rindex('"')] + '"***"'
-    line = VALUE.sub('"***"', line).strip()
+    if cut := not own and (len(line) > 1000 or after.strip()):
+        # the part kept ends inside a value of a known form that opens in it and whose last words follow only after it:
+        # hidden from where it opens, since a quote of its own (doubled, \", one of a pair) breaks a count of them, and
+        # the words of the form after it kept (`… is out of range for type integer`)
+        whole, kept = f"{line}\n{after}", min(len(line), 1000)
+        line = line[:kept]
+        if opened := [(o.start(), end) for opens, ends in OPENS if (o := opens.search(line))
+                      and (end := max((e.start() for e in ends.finditer(whole)), default=-1)) >= kept]:
+            at, end = min(opened)
+            line = masked(line, at) + whole[end:].partition("\n")[0][whole[end] in "\"'":].rstrip("\r")
+    line = line if own else VALUE.sub('"***"', line)
+    # else, the values the line closes hidden, inside a text in quotes it does not close, or after an odd count of ",
+    # whose last opens a value
+    if cut and (opened := [o for o in (unclosed(line, '"'), unclosed(line, "'"),
+                                       line.rindex('"') if line.count('"') % 2 else None) if o is not None]):
+        line = masked(line, min(opened))
+    line = line.strip()
     where = "source" if step == "reading the source" else "target"
     line = re.sub(r"canceling statement due to statement timeout$", rf"\g<0>: the statement_timeout of the role in the "
                   rf"{where} ended it; to let a run take longer, ALTER ROLE <its role> IN DATABASE <its database> SET "
                   "statement_timeout = 0", line)
-    # a failed connection to a source, through ADBC or ODBC: a variable changed since apply is not in it (ticket 17)
+    line = re.sub(r"No space left on device$", rf"\g<0>: the {where}'s disk is full: free space there or enlarge it, "
+                  "and the next run tries again", line)
+    # Python's and the system's words when a run process may start no further thread or process
+    line = re.sub(r"can't start new thread$", rf"\g<0>: {LIMIT}", line)
+    line = re.sub(r"Too many open files(: '[^\n]*')?$", rf"\g<0>: {NOFILE}", line)
+    # a failed connection to a source, through ADBC or ODBC: a variable changed since apply is not in it (ticket 17); a
+    # network that is down or a name that does not resolve apply does not cure
     if step == "reading the source" and (re.search(r"\bFailed to connect\b|\bcalling 'SQLDriverConnect'", str(e))
-                                         or str(getattr(e, "sqlstate", None) or "").startswith("28")):
+                                         or str(getattr(e, "sqlstate", None) or "").startswith("28")) \
+            and not re.search(r"could not translate host name|Connection refused|actively refused|timeout expired"
+                              r"|timed out|Network is unreachable|No route to host", line):
         line += ("; the connection is the one the last apply stored: after changing a variable it reads, run apply "
                  "again")
     if step == "publishing":  # a row of the mirror is updated in place, deleted only where the source deleted it
@@ -143,26 +245,53 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
                       "another within a run, as well as one the source holds twice; drop it, or put it in again so that "
                       "Postgres checks it at the end of the statement: ALTER TABLE <the mirror> ADD EXCLUDE (<its "
                       "elements>) DEFERRABLE", line)
-    if step != "reading the source":  # a source may have a table of that name
-        line = re.sub(r"must be owner of table \S+$", r"\g<0>: the worker's role must own it, or be a member of the "
-                      r"role that owns it, to change its columns with the mirror's (ALTER TABLE <it> OWNER TO <the "
-                      r"worker's role>)", line)
-        # a target schema: without USAGE even the look for the mirror is refused (_rowvioli's rights are init's)
-        line = re.sub(r"permission denied for schema (?!_rowvioli$)(\S+)$", r"\g<0>: the worker's role needs USAGE "
-                      r"and CREATE on it (GRANT USAGE, CREATE ON SCHEMA \1 TO <the worker's role>)", line)
+    # a source may have a table of that name; a command other than `run` and `work` (`running apply`) has a role of its
+    # own, whose rights docs/operation.md lists apart
+    if step != "reading the source" and not step.startswith("running "):
+        to = pasted(ROLE) if ROLE else "<the worker's role>"
+        line = re.sub(r"must be owner of table \S+$", lambda m: f"{m[0]}: the worker's role must own it, or be a "
+                      f"member of the role that owns it, to change its columns with the mirror's (ALTER TABLE <it> "
+                      f"OWNER TO {to})", line)
+        # a target schema: without USAGE even the look for the mirror is refused
+        line = re.sub(r"permission denied for schema (?!_rowvioli$)(\S+)$", lambda m: f"{m[0]}: the worker's role "
+                      f"needs USAGE and CREATE on it (GRANT USAGE, CREATE ON SCHEMA {pasted(m[1])} TO {to})", line)
+        line = re.sub(rf"permission denied for (schema _rowvioli|table ({'|'.join(RIGHTS)})|sequence {SEQUENCES})$",
+                      lambda m: f"{m[0]}: the worker's role lacks a right in _rowvioli, as docs/operation.md \"The "
+                      "target\" lists them: GRANT " + (f"{RIGHTS[m[2]]} ON _rowvioli.{m[2]}" if m[2] else
+                      "USAGE ON SCHEMA _rowvioli" if m[1].startswith("schema") else
+                      "USAGE ON ALL SEQUENCES IN SCHEMA _rowvioli") + f" TO {to}", line)
         line = re.sub(r"permission denied for table (columns(?:__log)?)$", r"\g<0>: the worker's role lacks a right on "
                       r"_rowvioli.\1, which rowvioli init printed with the upgrade to version 4 "
                       '(docs/operation.md "The target")', line)
     return plain(scrub(values, line) or f"the driver gave no message while {step} ({type(e).__name__})")
 
 
-def missing_value(e, connection, name):
-    """The reason for a value the connector reads and the connection of source `name` lacks (`url`), or None: a
-    KeyError of a key the connection has, a connector's own `row["city"]` say, is an ordinary error."""
-    if type(e) is KeyError and len(e.args) == 1 and isinstance(e.args[0], str) and e.args[0] not in connection:
-        return (f"the connection of source {name} has no {e.args[0]}: it belongs in the source's connection block, "
-                "which apply stores")
-    return None
+class Lacking(KeyError):
+    """A key a connector looked up and a Connection or Options lacks: the program's own, so that a KeyError of anything
+    else, a connector's own `{...}[value]` say, is an ordinary error and never taken for the connection's."""
+
+
+class Connection(dict):
+    """The connection handed to a connector. A copy, dict(connection), is a plain dict again."""
+    def __missing__(self, key):
+        raise Lacking(key)
+
+
+class Options(dict):
+    """The options of a table handed to a connector."""
+    def __missing__(self, key):
+        raise Lacking(key, "option")
+
+
+def missing_value(e, name, table=None):
+    """The reason for a value the connector reads and the connection of source `name` lacks (`url`), or the options of
+    its `table`, or None for any other error."""
+    if not (isinstance(e, Lacking) and isinstance(e.args[0], str)):
+        return None
+    if e.args[1:]:
+        return f"{table}: the table has no option {e.args[0]}, which the connector reads: it belongs in its definition"
+    return (f"the connection of source {name} has no {e.args[0]}: it belongs in the source's connection block, which "
+            "apply stores")
 
 
 # a frame of a function in the context Postgres gives an error, in every language that names its frames:
@@ -203,9 +332,10 @@ SHOWN = {"08000", "08001", "08003", "08004", "08006", "08P01", "08S01",  # a con
 SHOWN_NATIVE = {("42000", "229"), ("42000", "230"), ("42000", "-272")}
 
 
-# an object a statement names that does not exist: a table, a column, a type or a function; ODBC's for a table and a
-# column. Its message may name a row's value (`relation "Anna" does not exist` of ::regclass), so the program says it
-MISSING = {"42P01", "42703", "42704", "42883", "42S02", "42S22"}
+# an object a statement names that does not exist: a table, a column, a type, a function or a schema (a quoted one
+# misspelt); ODBC's for a table and a column. Its message may name a row's value (`relation "Anna" does not exist` of
+# ::regclass), so the program says it
+MISSING = {"42P01", "42703", "42704", "42883", "3F000", "42S02", "42S22"}
 
 
 def withheld(e, step, source, name=None):
@@ -247,6 +377,15 @@ def withheld(e, step, source, name=None):
     language = (f"; the {where}'s server writes its messages in a language other than English, which rowvioli cannot "
                 "read: ALTER ROLE " + ("<the worker's role>" if where == "target" else "<its role>") + " SET "
                 "lc_messages = 'C', by a superuser, brings the precise reasons back") if foreign else ""
+    # a right the worker's role lacks, which the English words tell reason_line; outside a consumer's function only
+    if foreign and state == "42501" and where == "target" and not step.startswith("running ") and not details.get(
+            "PG_DIAG_CONTEXT"):
+        to = pasted(ROLE) if ROLE else "<the worker's role>"
+        return ("a statement was refused a right in the target (SQLSTATE 42501): the worker's role lacks one in "
+                "_rowvioli, as docs/operation.md \"The target\" lists them (GRANT <the right> ON _rowvioli.<the "
+                f"table> TO {to}), or USAGE and CREATE on the mirror's schema (GRANT USAGE, CREATE ON SCHEMA <it> TO {to})"
+                f", or a right on the mirror or its change log, which the worker's role is to own (ALTER TABLE <it> "
+                f"OWNER TO {to}){language}")
     if state == "57014":  # in English only the words tell the statement_timeout from a cancel
         return (f"a statement in the {where} was canceled (SQLSTATE 57014): the statement_timeout of the role in the "
                 f"{where} ended it, or a cancel (pg_cancel_backend); to let a run take longer, ALTER ROLE <its role> IN "
@@ -256,17 +395,25 @@ def withheld(e, step, source, name=None):
                 f"a column, or one a view of it reads; rowvioli list {name} shows the tables, and a table renamed or "
                 "moved in the source keeps its mirror and history when the definition names it anew and keeps its "
                 "target_table")
+    # the run's session has the path of target.connect: a consumer's function that names no schema finds nothing
+    path = ("; if the function names a table, a function or a type without its schema: the run's session has "
+            "search_path = pg_catalog, pg_temp, so name the schema there, or give the function a path of its own "
+            "(ALTER FUNCTION <it> SET search_path = <its schemas>)"
+            ) if function and where == "target" and state in ("42P01", "42883", "42704") else ""
     return (f"{who} raised an error{f' (SQLSTATE {state})' if state and state.isalnum() else ''} in the {where}"
             f"{f', reading {source}' if source and where == 'source' else ''}; its message may hold a row's values, "
             f"so it is left out here: the {where}'s server log{' or a trace' if where == 'source' else ''} has it"
-            f"{language}")
+            f"{path}{language}")
 
 
 def scrub(values, text):
-    """`text` with each of `values` replaced by `***`: as written, stripped, and as repr writes it in quotes."""
+    """`text` with each of `values` replaced by `***`: as written, stripped, and as repr writes it in quotes. One of
+    up to three letters or digits only where it is a word of its own, so that it leaves the words it is part of; a
+    percent escape before it (`%3A` of an encoded URL) is none."""
     values = [w for v in values if v for w in (v, v.strip(), repr(v)[1:-1], repr(v.strip())[1:-1])]
     for value in sorted(filter(None, values), key=len, reverse=True):  # a whole URL before its parts
-        text = text.replace(value, "***")
+        text = re.sub(rf"(?:(?<!\w)|(?<=%[0-9A-Fa-f]{{2}})){value}(?!\w)", "***", text) \
+            if re.fullmatch(r"\w{1,3}", value) else text.replace(value, "***")
     return text
 
 

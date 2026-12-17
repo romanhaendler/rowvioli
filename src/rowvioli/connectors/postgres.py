@@ -33,13 +33,22 @@ ITEM = {"int16": "smallint", "int32": "integer", "int64": "bigint", "float": "re
         "timestamp[us, tz=UTC]": "timestamptz", "month_day_nano_interval": "interval", "binary": "bytea",
         "string": "text", "extension<arrow.uuid>": "uuid", "extension<arrow.json>": "jsonb"}
 # per column: whether it is an array (int2vector and oidvector are read as lists too, but are none), the name of its
-# type or its element's where pg_catalog has it (nothing a person created), and its type with its modifier
-CATALOGUE = """SELECT a.attname::text, e.oid IS NOT NULL,
-                      CASE WHEN b.typnamespace = 'pg_catalog'::regnamespace THEN b.typname::text END,
-                      format_type(a.atttypid, a.atttypmod)
-                 FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_type e ON e.typarray = t.oid
-                 JOIN pg_type b ON b.oid = coalesce(e.oid, t.oid)
-                WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped"""
+# type or its element's where pg_catalog has it (nothing a person created), and that type with its modifier. A domain
+# is its base type, with the domain's modifier, an array of one or a domain over an array too (ticket arrays/03). An
+# array of a domain over an array stops at the inner array, whose texts are its items
+CATALOGUE = """WITH RECURSIVE c(name, is_array, type, typmod, num) AS (
+                   SELECT attname::text, false, atttypid, atttypmod, attnum FROM pg_attribute
+                    WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
+                   UNION ALL
+                   SELECT name, is_array OR d.typtype <> 'd', coalesce(nullif(d.typbasetype, 0), e.oid),
+                          CASE WHEN typmod = -1 THEN d.typtypmod ELSE typmod END, num
+                     FROM c JOIN pg_type d ON d.oid = c.type LEFT JOIN pg_type e ON e.typarray = d.oid
+                    WHERE d.typtype = 'd' OR e.oid IS NOT NULL AND NOT is_array)
+               SELECT name, is_array, CASE WHEN b.typnamespace = 'pg_catalog'::regnamespace THEN b.typname::text END,
+                      format_type(b.oid, typmod)
+                 FROM c JOIN pg_type b ON b.oid = c.type
+                WHERE b.typtype <> 'd' AND (is_array OR NOT EXISTS (SELECT FROM pg_type e WHERE e.typarray = b.oid))
+                ORDER BY num"""
 
 
 def _pin(cur):
@@ -47,12 +56,26 @@ def _pin(cur):
         cur.execute(sql)
 
 
-def _connect(url):
-    # libpq reads a password with a space in a keyword/value string as two words and quotes the second in its refusal
+def refused(url):
+    """The sentence that refuses a `url` that is no URL, without connecting, or None. libpq reads a password with a
+    space in a keyword/value string as two words and quotes the second in its refusal."""
     if not url.startswith(("postgresql://", "postgres://")):
-        raise Exception("the url of a postgres source must be a URL, postgresql://user:password@host:port/database, "
-                        "not a keyword/value string (host=... dbname=...)")
+        return ("the url of a postgres source must be a URL, postgresql://user:password@host:port/database, not a "
+                "keyword/value string (host=... dbname=...)")
+
+
+def _connect(url):
+    if sentence := refused(url):
+        raise Exception(sentence)
     return unquoted(url)
+
+
+def _name(table):
+    """The table as a statement names it: each dotted part quoted, where a part in double quotes, as `list` writes one
+    that holds a dot, may hold dots ("" for a quote in it)."""
+    parts = [p[1:-1].replace('""', '"') if re.fullmatch(r'"(?:[^"]|"")*"', p) else p
+             for p in re.findall(r'(?:^|\.)("(?:[^"]|"")*"(?=\.|$)|[^.]*)', table)]
+    return ".".join(quote(p) for p in parts)
 
 
 def read(connection, table, options):
@@ -60,11 +83,28 @@ def read(connection, table, options):
     conn = _connect(connection["url"])
     cur = conn.cursor()
     _pin(cur)
-    name = ".".join(quote(p) for p in table.split("."))
-    # the schema without running the query; each column is read as the type that arrives faithfully
-    fields = cur.adbc_execute_schema("SELECT * FROM " + name)
-    cur.execute(CATALOGUE, [name])
+    name = _name(table)
+    try:
+        cur.execute(CATALOGUE, [name])
+    except Exception as e:
+        # an unquoted name whose dot may be one of the name: three parts read as database.schema.table, of another
+        # database (0A000), two as a schema that does not exist (3F000)
+        state, schema, rest = getattr(e, "sqlstate", None), *table.partition(".")[::2]
+        if '"' in table or (state, table.count(".") > 1) not in (("0A000", True), ("3F000", False)):
+            raise
+        # the source's name is not known here: a typo of the schema is the likelier cause, and comes first
+        raise Exception(f'{table} names another database; a name that holds a dot is written in double quotes, as '
+                        f'rowvioli list writes it: {schema}."{rest}"' if state == "0A000" else
+                        f"{table}: the schema {schema} does not exist in the source; rowvioli list with the source's "
+                        "name shows its tables, and a table whose name holds a dot in double quotes, as the "
+                        "definition takes it") from None
     catalogue = {n: rest for n, *rest in cur.fetchall()}
+    # the schema without running the query; each column is read as the type that arrives faithfully. An array of a
+    # type the driver cannot name is read as text all the same (_read_as): asked as itself, it gave the name of a domain
+    # over the type unescaped into JSON, and one with a double quote or a backslash failed the schema
+    fields = cur.adbc_execute_schema("SELECT " + ", ".join(f"{quote(n)}::text AS {quote(n)}" if array and type in NAMED
+                                                           else quote(n) for n, (array, type, _) in catalogue.items())
+                                     + " FROM " + name)
     read_as = [_read_as(f, *catalogue[f.name]) for f in fields]
     cur.execute(f"SELECT {', '.join(column for column, _ in read_as)} FROM {name}")
     # the driver manager's own reader: an error while rows arrive keeps Postgres's SQLSTATE and fields, which decide
@@ -103,7 +143,9 @@ def tables(connection):
     with _connect(connection["url"]) as conn, conn.cursor() as cur:
         _pin(cur)
         cur.execute(r"""
-            SELECT n.nspname || '.' || c.relname,
+            SELECT (SELECT string_agg(CASE WHEN p ~ '^"|\.' THEN '"' || replace(p, '"', '""') || '"' ELSE p END, '.'
+                                      ORDER BY i)  -- a part with a dot in quotes, as read() takes it
+                      FROM unnest(ARRAY[n.nspname::text, c.relname::text]) WITH ORDINALITY u(p, i)),
                    (SELECT array_agg(a.attname::text ORDER BY k.ord)
                       FROM pg_index i, unnest(i.indkey) WITH ORDINALITY k(attnum, ord), pg_attribute a
                      WHERE i.indrelid = c.oid AND i.indisprimary AND a.attrelid = c.oid AND a.attnum = k.attnum)
@@ -119,23 +161,25 @@ def _read_as(field, array, name, written):
     and docs/connectors.md "Types"). An array is read as its text, which keeps its dimensions and lower bounds, as the
     type the driver's list made of it. `numeric` is read as text, with its precision and scale where the target takes
     them (a negative scale or one above the precision needs Postgres 15); `money`, which the driver delivers as cents,
-    as `numeric`; `oid`, which it reads as a signed 32-bit integer, as `bigint`. A type the driver cannot name arrives
-    as its wire bytes (Arrow's opaque over binary), so it is read as text, typed where it is one of NAMED. Every other
-    type is read as it is (measured in tests/test_run.py)."""
-    column, driver = quote(field.name), (field.metadata or {}).get(b"POSTGRESQL:type", b"").lstrip(b"_")
+    as `numeric`; `oid` and `regproc`, which it reads as a signed 32-bit integer, as `bigint`. A type the driver cannot
+    name arrives as its wire bytes (Arrow's opaque over binary), so it is read as text, typed where it is one of NAMED.
+    Every other type is read as it is (measured in tests/test_run.py). A domain as its base type, whose name the
+    catalogue gives."""
+    column = quote(field.name)
     item = field.type.value_type if pa.types.is_list(field.type) else field.type
     brackets = "[]" if array else ""
-    if driver in (b"numeric", b"money"):  # a domain over numeric too, which the driver names by its base type
+    if array and written.endswith("[]"):  # no type holds an array of arrays: the driver failed, the target takes texts
+        return f"{column}::text AS {column}", "text[]"
+    if name in ("numeric", "money"):
         m = re.match(r"numeric(\((\d+),(\d+)\))", written)  # a negative scale Postgres 14 cannot have
         typmod = m[1] if m and int(m[3]) <= int(m[2]) else ""
-        money = f"::numeric{brackets}" if driver == b"money" else ""
+        money = f"::numeric{brackets}" if name == "money" else ""
         return f"{column}{money}::text AS {column}", f"numeric{typmod}{brackets}"
-    if driver == b"oid" and not array:
+    if name in ("oid", "regproc") and not array:
         return f"{column}::bigint AS {column}", None
-    if array and name == "regproc":  # the driver reads its oids, its text is names: the driver's list, as before 0.10.0
-        return column, None
-    if array and (type := "bigint" if driver == b"oid" else NAMED.get(name) or ITEM.get(str(item))):
-        return f"{column}::text AS {column}", type + "[]"
+    if array and (type := "bigint" if name in ("oid", "regproc") else NAMED.get(name) or ITEM.get(str(item))):
+        # a regproc's text is names: the text of its oids, which the driver read as before 0.10.0
+        return f"{column}{'::oid[]' if name == 'regproc' else ''}::text AS {column}", type + "[]"
     # a composite, which the driver reads as a struct it cannot write, goes as its text too
     if (name in NAMED or isinstance(item, pa.OpaqueType) and pa.types.is_binary(item.storage_type)
             or pa.types.is_struct(item)):

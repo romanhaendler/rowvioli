@@ -148,6 +148,29 @@ def test_a_primary_key_changed_by_hand_is_put_back_under_max_delete_share_counte
     assert "67 % of the rows would be deleted" in failed(erp)
 
 
+@pytest.mark.parametrize("log", [True, False])
+def test_rows_a_person_added_twice_to_a_mirror_without_its_primary_key_stop_with_the_copies_to_delete(erp, log):
+    if not log:
+        apply(erp, definition(erp, LOG_FALSE))
+    ok(erp)  # a foreign writer appended the mirror's rows again: Postgres's "could not create unique index", every run
+    erp.target("alter table raw_erp.customers drop constraint customers_pkey; "
+               "insert into raw_erp.customers select * from raw_erp.customers where customer_no <> 3")
+    erp.source("update customers set city = 'Köln' where customer_no = 1")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    way = ('DELETE FROM "raw_erp"."customers" m USING "raw_erp"."customers" o WHERE (m."customer_no") = '
+           '(o."customer_no") AND m.ctid > o.ctid')
+    assert failed(erp) == ('the mirror raw_erp.customers holds rows of one value of its key ("customer_no") more than '
+                           "once, which rowvioli did not write, added while its primary key was changed by hand: "
+                           f"delete the copies, and the next run puts the primary key back: {way}")
+    erp.target(way)
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert primary_key(erp) == ["customer_no"]
+    assert rows(erp.target, MIRROR) == rows(erp.source, "select * from customers")
+    if log:
+        log_replays(erp)
+
+
 def test_a_primary_key_changed_by_hand_under_a_new_target_name_is_put_back_whatever_the_old_name_recorded(erp):
     ok(erp)  # ticket 15, B3: the old target name, which stays, recorded the key that the hand now set
     apply(erp, definition(erp, '"public.customers" = { key = ["name"], target_table = "clients" }\n'))
@@ -650,3 +673,26 @@ def test_J1_J2_log_keep_after_a_change_of_key_prunes_each_stretch_by_its_own_key
     assert [at(erp, m) for m in moments] == within
     assert [k["key"] for k in comment(erp)] == [["customer_no"], ["code"]]  # left alone, also for an empty stretch
     log_replays(erp)
+
+
+def test_the_copies_to_delete_are_named_by_a_statement_that_works_whatever_the_names(erp):
+    # quotes, a backslash, a dollar and a non-BMP character in schema and table, which apply takes; in the key a
+    # zero width space too, which it takes there and which shows in the statement as an escape
+    key, schema, table = 'k"\\\u200b', "s\"c'h $", "t;\\\U0001F600"
+    erp.source(f'create table odd ("{key.replace(chr(34), 2 * chr(34))}" int primary key, v text)')
+    erp.source("insert into odd values (1, 'a'), (2, 'b')")
+    said = [json.dumps(n, ensure_ascii=False) for n in (key, schema, table)]  # TOML's basic strings are JSON's
+    apply(erp, definition(erp, f'"public.odd" = {{ key = [{said[0]}], target_schema = {said[1]}, '
+                               f"target_table = {said[2]} }}\n"))
+    ok(erp)
+    mirror = ".".join('"' + n.replace('"', '""') + '"' for n in (schema, table))
+    [(primary,)] = erp.target("select conname::text from pg_constraint where conrelid = %s::regclass and contype = 'p'",
+                              [mirror])
+    erp.target(f"alter table {mirror} drop constraint \"{primary}\"; insert into {mirror} select * from {mirror}")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    way = failed(erp).rpartition(": ")[2]
+    assert "U&" in way and "\\200B" in way, way
+    erp.target(way)
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert sorted(erp.target(f"select * from {mirror}")) == [(1, "a"), (2, "b")]

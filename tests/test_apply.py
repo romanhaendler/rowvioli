@@ -359,6 +359,9 @@ def test_check_passes_load_times_a_time_zone_without_them_and_a_source_whose_tab
     ('"dbo.Notes"     = {}', '"dbo.Notes" = { target_schema = "" }', "empty"),
     ('"dbo.Notes"     = {}', '"dbo.Notes" = { target_schema = "_rowvioli" }', "_rowvioli"),
     ("parallel = 4", 'parallel = 4\ntarget_schema = "_rowvioli"', "_rowvioli"),
+    *[("parallel = 4", f'parallel = 4\ntarget_schema = "{schema}"', f"target_schema {schema} is a schema of Postgres "
+       "itself: the schemas pg_* and information_schema are its own") for schema in
+      ("pg_catalog", "information_schema", "pg_toast", "pg_temp", "pg_mine")],  # its own: Postgres refuses pg_*
     ("parallel = 4", 'parallel = 4\ntarget_table = "x"', "erp: target_table belongs to a table"),
     ('"dbo.Notes"     = {}', f'"dbo.Notes" = {{ target_schema = "{"s" * 64}" }}', "longer than 63 bytes"),
     ("parallel = 4", f'parallel = 4\ntarget_schema = "{"s" * 64}"', "longer than 63 bytes"),
@@ -483,7 +486,8 @@ def test_a_file_that_is_not_utf8_fails_apply_with_a_message(rv):
     rv.definition({"erp.toml": ERP})
     (rv.dir / "sources" / "erp.toml").write_bytes(ERP.replace('"dbo.Notes"', '"dbo.K\xfcnde"').encode("latin-1"))
     r = rv.run("apply", "--check", "sources", env=NO_TARGET)
-    assert r.returncode == 1 and r.stderr.startswith("erp.toml: ") and "Traceback" not in r.stderr, r.stderr
+    assert r.returncode == 1, r.stderr
+    assert r.stderr.strip() == "erp.toml: cannot be read: it is not UTF-8; save it as UTF-8", r.stderr
 
 
 @pytest.mark.parametrize("named", ["team", "team/crm.toml", "team/x.toml", "team/.#y.toml"])

@@ -127,6 +127,28 @@ def test_a_driver_installed_without_its_metadata_loads_and_its_version_is_none(e
     assert erp.target("select driver_version from _rowvioli.runs") == [(None,)]
 
 
+def test_a_run_process_that_may_start_no_thread_says_the_limit(erp):
+    (erp.dir / "site").mkdir()  # the run process's watch of its worker, the first thread it starts, is refused
+    (erp.dir / "site" / "sitecustomize.py").write_text(
+        "import threading\nstart = threading.Thread.start\n\n\ndef refused(self):\n"
+        "    if getattr(self._target, '__name__', '') == 'orphaned':\n"
+        "        raise RuntimeError(\"can't start new thread\")\n    return start(self)\n\n\n"
+        "threading.Thread.start = refused\n")
+    r = erp.run("run", env={"PYTHONPATH": str(erp.dir / "site")})
+    assert r.returncode == 1 and "can't start new thread: a limit of processes or threads" in r.stdout, r.stdout
+
+
+def test_a_newer_program_s_init_between_the_run_process_s_connect_and_its_claim_is_named(erp):
+    (erp.dir / "site").mkdir()  # in the run process only (`-m rowvioli.load`): an init of a newer program after connect
+    (erp.dir / "site" / "sitecustomize.py").write_text(
+        "import sys\nif sys.argv[0] == '-m':\n    from rowvioli import target\n    connect = target.connect\n\n"
+        "    def newer(**options):\n        conn = connect(**options)\n"
+        "        target.sql(conn, 'UPDATE _rowvioli.meta SET schema_version = schema_version + 1')\n"
+        "        return conn\n\n    target.connect = newer\n")
+    r = erp.run("run", env={"PYTHONPATH": str(erp.dir / "site")})
+    assert r.returncode == 1 and "a newer rowvioli brought it there: install it here too" in r.stdout, r.stdout
+
+
 def test_a_postgres_source_cuts_a_name_longer_than_63_bytes_itself_and_a_key_naming_the_long_name_fails(erp):
     long = "c" * 70  # cases A20: the source keeps 63 bytes of it, so a run never sees the long name (tests/test_file.py)
     erp.source(f'create table wide (k int primary key, "{long}" int)')
@@ -153,6 +175,43 @@ def test_an_enum_and_a_domain_arrive_as_text_and_as_their_base_type(erp):  # cas
     erp.source("update moods set m = 'c'")
     ok(erp, "erp", "public.moods")
     assert erp.target("select m from raw_erp.moods") == [("c",)]
+
+
+@pytest.mark.parametrize("key", ['{ key = ["id"] }', "{}"])
+def test_a_domain_arrives_as_its_base_type_with_its_modifier_single_and_as_an_array(erp, key):
+    # ticket arrays/03: an array of a domain over numeric arrived as text[], two dimensions flattened, in a run that
+    # ended ok, one over inet as one text value; a single one over numeric without its modifier, over inet as text; a
+    # domain over an array flattened. An array of a domain over an array holds arrays' texts, which no type holds as
+    # arrays: it arrives as text[] of them (the driver failed on it)
+    erp.source("create domain amount as numeric(10,2); create domain price as amount check (value > 0); "
+               "create domain address as inet; create domain whole as int; create domain grid as int[]")
+    domains = {"n": ("amount", "numeric(10,2)"), "p": ("price", "numeric(10,2)"), "ip": ("address", "inet"),
+               "w": ("whole", "integer")}
+    erp.source("create table doms (id int, " + ", ".join(f"{c} {d}, {c}s {d}[]" for c, (d, _) in domains.items())
+               + ", g grid, gs grid[])")
+    erp.source("insert into doms values (1, 1.5, '{{1.5,2},{3,4}}', 2, '[0:1]={1,2}', '10.0.0.1/8', "
+               "'{{10.0.0.1},{::1}}', 7, '{{1,2},{3,4}}', '{{5,6},{7,8}}', '{\"{1,2}\",\"{{3,4},{5,6}}\"}'), "
+               "(2, null, '{}', null, '{null}', null, '{}', null, '{}', null, '{NULL}')")
+    apply(erp, definition(erp, f'"public.doms" = {key}\n'))
+    ok(erp)
+    assert column_types(erp, "raw_erp.doms") == [("id", "integer")] + [
+        (c + s, b + "[]" * bool(s)) for c, (_, b) in domains.items() for s in ("", "s")] + [
+        ("g", "integer[]"), ("gs", "text[]")]
+    cols = ", ".join(f"{c}::text, {c}s::text" for c in domains) + ", g::text, gs::text"
+    assert rows(erp.target, f"select id, {cols} from raw_erp.doms") == rows(erp.source, f"select id, {cols} from doms")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.doms"] == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
+
+
+def test_an_array_of_a_domain_whose_name_holds_a_double_quote_or_a_backslash_arrives_with_its_type(erp):
+    # the driver wrote the domain's name unescaped into JSON, and its schema failed with UNCLOSED_STRING
+    erp.source('create domain "add""r" as inet; create domain "add\\r" as macaddr; '
+               'create table doms (id int primary key, a "add""r"[], b "add\\r"[], c int)')
+    erp.source("insert into doms values (1, '{10.0.0.1}', '{08:00:2b:01:02:03}', 7)")
+    apply(erp, definition(erp, '"public.doms" = { key = ["id"] }\n'))
+    ok(erp)
+    assert column_types(erp, "raw_erp.doms") == [("id", "integer"), ("a", "inet[]"), ("b", "macaddr[]"),
+                                                 ("c", "integer")]
+    assert erp.target("select a::text, b::text, c from raw_erp.doms") == [("{10.0.0.1}", "{08:00:2b:01:02:03}", 7)]
 
 
 NOTES = '"public.notes" = {}\n'
@@ -248,17 +307,17 @@ def test_types_the_driver_cannot_name_whose_equality_is_identity_arrive_with_the
 
 
 def test_types_without_an_equality_that_is_identity_or_that_the_target_may_lack_stay_text(erp):
-    # xml has no equality, box compares areas, citext ignores case; an enum, a domain and a composite are a person's
-    # (the driver reads a composite as a struct, which it cannot write: the run failed with its words)
+    # xml has no equality, box compares areas, citext ignores case; an enum, a domain over one and a composite are a
+    # person's (the driver reads a composite as a struct, which it cannot write: the run failed with its words)
     citext = bool(erp.source("select 1 from pg_available_extensions where name = 'citext'"))
-    erp.source("create type mood as enum ('sad', 'ok'); create domain address as inet; "
+    erp.source("create type mood as enum ('sad', 'ok'); create domain feeling as mood; "
                "create type pair as (a int, b text)" +
                ("; create extension citext" if citext else ""))
-    stay = {"x": "xml", "bx": "box", "e": "mood", "a": "address", "xs": "xml[]", "bxs": "box[]", "p": "pair",
+    stay = {"x": "xml", "bx": "box", "e": "mood", "a": "feeling", "xs": "xml[]", "bxs": "box[]", "p": "pair",
             "ps": "pair[]",
             **({"ci": "citext"} if citext else {})}
     erp.source(f"create table odd (id int primary key, {', '.join(f'{c} {t}' for c, t in stay.items())})")
-    values = {"x": "<a>b</a>", "bx": "(1,1),(0,0)", "e": "sad", "a": "10.0.0.1", "xs": "{<a/>}", "bxs": "{(1,1),(0,0)}",
+    values = {"x": "<a>b</a>", "bx": "(1,1),(0,0)", "e": "sad", "a": "ok", "xs": "{<a/>}", "bxs": "{(1,1),(0,0)}",
               "ci": "Anna", "p": '(1,"x, y")', "ps": '{"(2,z)"}'}
     erp.source(f"insert into odd values (1, {', '.join(['%s'] * len(stay))}), (2{', null' * len(stay)})",
                [values[c] for c in stay])
@@ -292,13 +351,16 @@ def test_an_oid_above_2_31_arrives_as_bigint_single_and_in_an_array(erp):
     assert rows(erp.target, "select * from raw_erp.objects") == [(1, 4000000000, [4000000000, 1]), (2, None, None)]
 
 
-def test_a_regproc_array_arrives_as_the_drivers_list_of_oids_as_before(erp):
-    erp.source("create table procs (id int primary key, ps regproc[])")
-    erp.source("insert into procs values (1, '{now,pg_backend_pid}'), (2, null)")  # names, read by the driver as oids
+def test_a_regproc_single_and_in_an_array_arrives_as_the_bigint_of_its_oid_also_above_2_31(erp):
+    erp.source("create table procs (id int primary key, p regproc, ps regproc[])")  # names, read as their oids
+    erp.source("insert into procs values (1, 'now', '{now,pg_backend_pid}'), (2, null, null), "
+               "(3, 4000000000::oid::regproc, array[4000000000::oid::regproc])")
     apply(erp, definition(erp, '"public.procs" = { key = ["id"] }\n'))
-    ok(erp)
-    assert column_types(erp, "raw_erp.procs") == [("id", "integer"), ("ps", "integer[]")]
-    assert rows(erp.target, "select * from raw_erp.procs") == rows(erp.source, "select id, ps::oid[]::int[] from procs")
+    ok(erp)  # the driver read them as signed 32-bit integers: -294967296
+    assert column_types(erp, "raw_erp.procs") == [("id", "integer"), ("p", "bigint"), ("ps", "bigint[]")]
+    assert rows(erp.target, "select * from raw_erp.procs") == rows(
+        erp.source, "select id, p::oid::bigint, ps::oid[]::bigint[] from procs")
+    assert erp.target("select p, ps from raw_erp.procs where id = 3") == [(4000000000, [4000000000])]
 
 
 # arrays of the types the driver reads as lists, with two values each, and the type the mirror has: the one the list
@@ -556,6 +618,13 @@ def test_run_and_work_refuse_fewer_than_one_slot(rv, command):
     # with no slot nothing can start, so `run` would wait forever for what is due
     r = rv.run(command, "--slots", "0", timeout=10)
     assert r.returncode == 2 and "--slots must be at least 1" in r.stderr
+    assert "--slots SLOTS  how many tables it loads at a time (default 4)" in rv.run(command, "--help").stdout
+
+
+def test_the_help_names_the_variables_of_the_target_and_the_key_file(rv):
+    text = " ".join(rv.run("--help").stdout.split())
+    assert "ROWVIOLI_TARGET_URL: the target, a postgresql:// URL" in text, text
+    assert "ROWVIOLI_KEY_FILE: the private key of run, work and list, without it worker.key here" in text, text
 
 
 @pytest.mark.parametrize("name", [("erp", "public.nosuch"), ("nosuch", "public.customers"), ("erp", "public.notes"),

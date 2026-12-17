@@ -110,6 +110,15 @@ token = "Marke-0815-geheim"
         assert leaks(erp, value, *out) == [], value
 
 
+def test_a_value_with_a_line_break_that_a_connector_quotes_in_its_message_leaks_nowhere(erp):
+    # the first line of the message ended inside the value, which showed up to the break
+    out = [lab(erp, r'said = "invalid input syntax for type integer: \"Anna\nExample-4711\""'), erp.run("run", "lab")]
+    assert out[-1].returncode == 1
+    assert erp.target("select reason from _rowvioli.runs") == [('invalid input syntax for type integer: "***"',)]
+    for value in ("Anna", "Example-4711"):
+        assert leaks(erp, value, *out) == [], value
+
+
 def test_a_connector_printing_to_stderr_and_stdout_leaks_nothing_and_disturbs_no_run(erp):
     out = [lab(erp, "print = true"), erp.run("run", "lab")]
     assert out[-1].returncode == 0, out[-1].stdout

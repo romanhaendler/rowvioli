@@ -8,7 +8,7 @@ import psycopg
 import pytest
 
 from conftest import until
-from test_checks import MIRROR, failed
+from test_checks import MIRROR, UNPUBLISHED, failed
 from test_columns import LAST, heard, listen
 from test_history import LOADED_AT, again
 from test_run import apply, definition, erp, ok, rows  # noqa: F401 (erp is a fixture)
@@ -143,6 +143,19 @@ def test_a_column_a_person_dropped_is_closed_by_the_latest_version_of_a_key_the_
                       "_rowvioli.runs) order by customer_no") == [("U", 2)]
 
 
+def test_a_column_a_person_dropped_without_a_value_to_close_sends_the_change_log_no_statement(erp):
+    erp.source("update customers set city = null")
+    ok(erp)  # a consumer's statement trigger fires for a change alone (docs/target.md)
+    erp.target("create table calls (op text); create function note() returns trigger language plpgsql as "
+               "$$ begin insert into public.calls values (tg_op); return null; end $$; "
+               "create trigger note after insert on raw_erp.customers__log for each statement execute function note()")
+    erp.source("alter table customers drop column city")
+    erp.target("alter table raw_erp.customers drop column city")
+    again(erp)
+    assert erp.target(LAST) == [("U", "city", False, "hand", None)]
+    assert erp.target("select * from calls") == []
+
+
 @pytest.mark.parametrize("table", ['{ key = ["customer_no"], log = false }', "{}", "begins"])
 def test_A5_without_a_change_log_a_gone_column_stops_the_run_and_says_how_to_drop_it(erp, table):
     if table == "begins":  # the first run onto a table it did not create, whose change log begins (ticket 17, M5)
@@ -154,9 +167,25 @@ def test_A5_without_a_change_log_a_gone_column_stops_the_run_and_says_how_to_dro
     before = rows(erp.target, MIRROR)
     erp.source("alter table customers drop column city")
     erp.target("update _rowvioli.tables set requested_at = now()")
+    # a table rowvioli has not published is never told to drop a column (a target_table naming a consumer's table)
     assert failed(erp) == ("column city is missing in the source, and no change log keeps its values, "
-                           'so a person drops it: ALTER TABLE "raw_erp"."customers" DROP COLUMN "city"')
+                           'so a person drops it: ALTER TABLE "raw_erp"."customers" DROP COLUMN "city"'
+                           if table != "begins" else UNPUBLISHED.format("column city is not in the source"))
     assert rows(erp.target, MIRROR) == before
+
+
+def test_without_a_change_log_the_drop_a_stop_names_says_what_goes_with_the_column(erp):
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"], log = false }\n'))
+    ok(erp)  # followed literally, the drop took a consumer's unique index and grants on it without a word
+    erp.target("create unique index city_once on raw_erp.customers (city); grant select (city) on raw_erp.customers "
+               "to public")
+    erp.source("alter table customers drop column city, alter name type int using null")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == (
+        "column city is missing in the source, column name has changed its type from text to integer, and no change "
+        "log keeps their values, so a person drops them and the next run adds those whose type changed anew: ALTER "
+        'TABLE "raw_erp"."customers" DROP COLUMN "city", DROP COLUMN "name"; dropping column city drops index '
+        "raw_erp.city_once, the grant of SELECT to public too")
 
 
 @pytest.mark.parametrize("gone", [False, True])  # with a column that goes, whose rows the update in place keeps
@@ -324,25 +353,72 @@ def test_H3_several_changes_in_one_run_are_published_together_with_one_record_ea
     log_replays(erp)
 
 
-def test_A7_A9_indexes_checks_and_column_grants_that_go_with_a_column_are_in_the_note(erp):
+def test_A7_A9_indexes_statistics_comments_and_column_grants_that_go_with_a_column_are_in_the_note(erp):
     ok(erp)
     role = "consumer_" + erp.target("select current_database()")[0][0]
     erp.target(f"create role {role}")
     try:
         erp.target("create index by_name_city on raw_erp.customers (name, city)")
-        erp.target("alter table raw_erp.customers add constraint city_named check (city <> '')")
+        erp.target("create statistics raw_erp.names_cities on name, city from raw_erp.customers")
+        erp.target("comment on column raw_erp.customers.city is 'where'")
         erp.target(f"grant select (city) on raw_erp.customers to {role}")
         erp.target(f"grant select on raw_erp.customers to {role}")
         erp.source("alter table customers drop column city")
         again(erp)
         assert erp.target(LAST) == [("U", "city", False, "source",
-                                     f"index raw_erp.by_name_city, constraint city_named on table raw_erp.customers, "
-                                     f"the grant of SELECT to {role} went with it")]
+                                     f"index raw_erp.by_name_city, statistics object raw_erp.names_cities, "
+                                     f"the grant of SELECT to {role}, its comment went with it")]
         assert erp.target("select has_table_privilege(%s, 'raw_erp.customers', 'select')", [role]) == [(True,)]
         log_replays(erp)
     finally:
         erp.target(f"drop owned by {role}")
         erp.target(f"drop role {role}")
+
+
+GUARDS = {
+    "unique index": ("create unique index city_names on raw_erp.customers (city, name)", "index raw_erp.city_names"),
+    "unique constraint": ("alter table raw_erp.customers add constraint city_once unique (city)",
+                          "constraint city_once on table raw_erp.customers"),
+    "check": ("alter table raw_erp.customers add constraint city_named check (city <> '')",
+              "constraint city_named on table raw_erp.customers"),
+    "exclusion": ("alter table raw_erp.customers add constraint one_city exclude using btree (city with =)",
+                  "constraint one_city on table raw_erp.customers"),
+    "foreign key": ("create table raw_erp.cities (city text primary key); insert into raw_erp.cities values "
+                    "('Bonn'), ('Essen'); alter table raw_erp.customers add constraint known foreign key (city) "
+                    "references raw_erp.cities", "constraint known on table raw_erp.customers")}
+
+
+@pytest.mark.parametrize("change", ["goes", "comes back as another type"])
+def test_a_column_under_a_consumers_guarantee_stops_before_it_leaves_the_mirror_naming_each_once(erp, change):
+    ok(erp)  # Postgres drops each with the column without a word: the guarantee would be gone without a stop
+    for statement, _ in GUARDS.values():
+        for part in statement.split("; "):
+            erp.target(part)
+    erp.target("alter table raw_erp.customers add constraint city_and_name check (city <> name)")  # named once too
+    erp.source("alter table customers drop column city" if change == "goes" else
+               "alter table customers alter column city type int using length(city)")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    before = rows(erp.target, MIRROR)
+    why = "is gone from the source" if change == "goes" else "has another type in the source"
+    named = ", ".join(sorted([object for _, object in GUARDS.values()]
+                             + ["constraint city_and_name on table raw_erp.customers"]))
+    assert failed(erp) == (f"column city {why} and would leave the mirror raw_erp.customers, but Postgres would drop "
+                           f"{named} with it without a word: change or drop that, and the next run goes on")
+    assert rows(erp.target, MIRROR) == before
+    erp.target("drop index raw_erp.city_names; alter table raw_erp.customers drop constraint city_once, "
+               "drop constraint city_named, drop constraint one_city, drop constraint known, "
+               "drop constraint city_and_name")
+    again(erp)
+    log_replays(erp)
+
+
+def test_a_primary_key_and_a_guarantee_on_another_column_do_not_stop_a_column_that_goes(erp):
+    ok(erp)
+    erp.target("alter table raw_erp.customers add constraint named check (name <> '')")
+    erp.source("alter table customers drop column city")
+    again(erp)
+    assert erp.target("select conname from pg_constraint where conrelid = 'raw_erp.customers'::regclass "
+                      "order by 1") == [("customers_pkey",), ("named",)]
 
 
 def test_A8_a_function_that_reads_a_gone_column_breaks_at_its_next_call_and_the_record_says_since_when(erp):
@@ -828,3 +904,16 @@ def test_a_run_that_adds_a_column_lets_go_of_the_mirror_while_an_apply_holds_its
         assert reads_meanwhile(erp)
     assert loading.wait(timeout=30) == 0, loading.stdout.read()
     assert columns(erp) == ["customer_no", "name", "city"]
+
+
+def test_a_unique_constraint_a_consumers_foreign_key_references_is_named_once_with_the_key_in_one_stop(erp):
+    ok(erp)  # the foreign key depends on the column and on the constraint's index: one object, one name
+    erp.target("alter table raw_erp.customers add constraint city_once unique (city)")
+    erp.target("create table raw_erp.orders (id int, city text constraint known references raw_erp.customers (city))")
+    erp.source("alter table customers drop column city")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == (
+        "column city is gone from the source and would leave the mirror raw_erp.customers, but Postgres would drop "
+        "constraint city_once on table raw_erp.customers with it without a word; constraint known on table "
+        "raw_erp.orders depends on column city of table raw_erp.customers: change or drop that, and the next run "
+        "goes on")

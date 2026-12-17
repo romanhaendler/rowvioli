@@ -1,6 +1,6 @@
 # What the final review of 0.10.0 left
 
-Status: needs-triage
+Status: resolved (in 0.10.1, but for the two points named at the end)
 
 - A reason's cut at 1,000 characters hides a value whose closing quote it took by counting quotes: a value with
   quotes of its own inside the part kept can break the count (`reason.reason_line`).
@@ -32,3 +32,8 @@ From the shakedown of 2026-12-17 (hosts H2, U1, H4, persona P20):
 - A worker that cannot start a run process claims nothing, so the status view says `no worker is free to take it`.
 - `apply` takes a postgres `url` written as keywords and values; the connector refuses it at the first run and at `list`.
 - A definition file that is not UTF-8 gives Python's sentence, not "save it as UTF-8".
+
+Taken in 0.10.1: every point above but two. Left, with the reason: a blocked cast in place scans mirror and
+change log in every run until the object in the way is gone (the reason's text depends on the scan, and the object
+is a person's to remove); the three exceptions of the statement rule stay as docs/target.md names them. Not tested
+still: Windows. The shakedown of 0.10.1 is `.scratch/shakedown/seventeenth-run.md`.

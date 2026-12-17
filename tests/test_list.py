@@ -94,6 +94,25 @@ def test_list_without_a_definition_here_reads_the_source_from_the_target(ready):
     assert paste_apply_run(ready, file, r.stdout, env) == {"raw_erp.customers": 0, "raw_erp.notes": 0}
 
 
+def test_list_from_the_target_by_a_worker_role_without_its_right_gives_the_workers_grant(ready):
+    file = source(ready, "erp", "postgres", f'url = "{ready.source_url}"')
+    assert file and ready.run("apply", "sources").returncode == 0
+    db = ready.target("select current_database()")[0][0]
+    role = f"lister_{db}"
+    try:
+        ready.target(f"create role {role} login password 'l'; grant usage on schema _rowvioli to {role}; "
+                     f"grant select on _rowvioli.meta to {role}")
+        (worker := ready.dir / "worker").mkdir()
+        r = ready.run("list", "erp", cwd=worker, env={"ROWVIOLI_TARGET_URL": ready.target_url.replace(
+            "postgres:harness-pw-7@", f"{role}:l@")})
+        # it runs as a worker would (docs/operation.md "The target"), so the worker's grant is its way out
+        assert r.returncode == 1 and r.stderr.strip().endswith(
+            f'permission denied for table sources: the worker\'s role lacks a right in _rowvioli, as docs/operation.md '
+            f'"The target" lists them: GRANT SELECT ON _rowvioli.sources TO "{role}"'), r.stderr
+    finally:
+        ready.target(f"drop owned by {role}; drop role {role}")
+
+
 def test_list_without_sources_here_and_without_the_target_names_both_ways(ready):
     r = ready.run("list", "erp", env={"ROWVIOLI_TARGET_URL": ""})
     assert r.returncode == 1 and r.stderr.count("\n") == 1 and "Traceback" not in r.stderr
@@ -197,16 +216,50 @@ URL_ONLY = ("the url of a postgres source must be a URL, postgresql://user:passw
             "keyword/value string (host=... dbname=...)")
 
 
-def test_a_postgres_source_written_as_keywords_and_values_fails_list_and_run_with_no_part_of_it(ready):
+def test_a_postgres_source_written_as_keywords_and_values_fails_list_and_apply_with_no_part_of_it(ready):
     """libpq reads a password with a space in such a string as two words and quotes the second in its refusal."""
     ready.source("create table t (id int primary key)")
     url = urlsplit(ready.source_url)
     file = source(ready, "erp", "postgres", f'url = "host={url.hostname} port={url.port} user={url.username} '
                                             f'password=$PW dbname={url.path[1:]}"')
-    env = {"PW": "se cret"}
-    r = ready.run("list", "erp", env=env)
-    assert r.returncode == 1 and r.stderr == URL_ONLY + "\n", r.stderr
     file.write_text(file.read_text() + '"public.t" = {}\n')
+    for command in (["list", "erp"], ["apply", "sources"]):  # apply took it, and every run refused it
+        r = ready.run(*command, env={"PW": "se cret"})
+        assert r.returncode == 1 and r.stderr == "erp.toml: erp: connection.url: " + URL_ONLY + "\n", r.stderr
+
+
+def test_list_for_postgres_writes_a_name_with_a_dot_in_double_quotes_and_it_loads(ready):
+    # a shakedown's: hv.v1.2, as list showed it, failed every run with "SQLSTATE 0A000 in the source"
+    ready.source('create schema hv; create table hv."v1.2" (id int primary key); insert into hv."v1.2" values (1)')
+    env = {"ERP_URL": ready.source_url}
+    file = source(ready, "erp", "postgres", 'url = "$ERP_URL"')
+    r = ready.run("list", "erp", env=env)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == '"hv.\\"v1.2\\"" = { key = ["id"] }\n'
+    assert paste_apply_run(ready, file, r.stdout, env) == {"raw_erp.v1.2": 1}
+    file.write_text(file.read_text().replace('\\"', ""))
     assert ready.run("apply", "sources", env=env).returncode == 0
     r = ready.run("run")
-    assert r.returncode == 1 and json.loads(r.stdout)["tables"]["raw_erp.t"]["reason"] == URL_ONLY, r.stdout
+    assert json.loads(r.stdout)["tables"]["raw_erp.2"]["reason"] == (
+        'hv.v1.2 names another database; a name that holds a dot is written in double quotes, as rowvioli list '
+        'writes it: hv."v1.2"')
+    # database.schema.table of the source's own database reads as ever
+    db = ready.source("select current_database()")[0][0]
+    file.write_text(file.read_text().replace('"hv.v1.2"', f'"{db}.hv.\\"v1.2\\""'))
+    assert ready.run("apply", "sources", env=env).returncode == 0, file.read_text()
+    assert json.loads(ready.run("run").stdout)["tables"]["raw_erp.v1.2"]["status"] == "ok"
+
+
+def test_a_postgres_table_with_a_dot_in_the_default_schema_written_unquoted_is_told_how_to_write_it(ready):
+    # a shakedown's: my.dot said "SQLSTATE 3F000 in the source" and nothing else
+    ready.source('create table public."my.dot" (id int primary key); insert into public."my.dot" values (1)')
+    env = {"ERP_URL": ready.source_url}
+    file = source(ready, "erp", "postgres", 'url = "$ERP_URL"')
+    file.write_text(file.read_text() + '"my.dot" = {}\n')
+    assert ready.run("apply", "sources", env=env).returncode == 0
+    assert json.loads(ready.run("run").stdout)["tables"]["raw_erp.dot"]["reason"] == (
+        "my.dot: the schema my does not exist in the source; rowvioli list with the source's name shows its tables, "
+        "and a table whose name holds a dot in double quotes, as the definition takes it")
+    file.write_text(file.read_text().replace('"my.dot" = {}', '"\\"my.dot\\"" = {}'))  # the second way
+    assert ready.run("apply", "sources", env=env).returncode == 0
+    assert json.loads(ready.run("run").stdout)["tables"]["raw_erp.my.dot"]["status"] == "ok"

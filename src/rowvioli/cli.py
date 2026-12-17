@@ -15,12 +15,14 @@ from . import apply, contract, definition, reason, seal, target, work
 
 
 def main():
-    p = argparse.ArgumentParser(prog="rowvioli")
+    p = argparse.ArgumentParser(prog="rowvioli", epilog="ROWVIOLI_TARGET_URL: the target, a postgresql:// URL. "
+                                "ROWVIOLI_KEY_FILE: the private key of run, work and list, without it worker.key here.")
     p.add_argument("--version", action="version", version=importlib.metadata.version("rowvioli"))
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="create the schema _rowvioli in the target")
-    sub.add_parser("key", help="create a key pair").add_argument(
-        "action", choices=["new"], help="new: write worker.key (private, keep it secret) and worker.pub here")
+    new = "write worker.key (private, keep it secret) and worker.pub here"
+    sub.add_parser("key", help="create a key pair").add_subparsers(dest="action", required=True).add_parser(
+        "new", help=new, description=new)  # its own help: `key new --help` printed that of `key`
     lp = sub.add_parser("list", help="print the tables of a source")
     lp.add_argument("source")
     lp.add_argument("--definition", help="directory of the definition (default: sources here; without it, the target)")
@@ -32,7 +34,8 @@ def main():
     rp = sub.add_parser("run", help="load what is due, once")
     rp.add_argument("source", nargs="?")
     rp.add_argument("table", nargs="?")
-    rp.add_argument("--slots", type=int, default=4)
+    slots = "how many tables it loads at a time (default 4)"
+    rp.add_argument("--slots", type=int, default=4, help=slots)
     sp = sub.add_parser("status", help="print the state of the enabled tables")
     sp.add_argument("source", nargs="?")
     sp.add_argument("table", nargs="?")
@@ -40,7 +43,8 @@ def main():
                     "without loading (the grace time applies to the last only); exit 1 if any")
     sp.add_argument("--grace", help="with --check: how long a table may be due without loading, a whole number with "
                                     "s, m, h or d (default 5m)")
-    sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4)
+    sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4,
+                                                                         help=slots)
     a = p.parse_args()
     if a.command == "status" and a.grace is not None:
         if not a.check:
@@ -57,7 +61,15 @@ def main():
         if a.command == "init" and e.sqlstate == "57014":  # Ctrl+C: the driver cancelled, the step is rolled back
             stop("init was interrupted; nothing was changed")
         stop("connection to the target lost" if reason.lost(e) else
-             reason.reason_line(reason.target_secrets(), e, "asking the target"))
+             # a worker's grants are the way out of a worker's step alone, and of `list`, which reads the target as a
+             # worker does: another command's role has its own
+             reason.reason_line(reason.target_secrets(), e, "asking the target" if a.command in ("run", "work", "list")
+                                else f"running {a.command}"))
+    except work.Silent as e:  # the bound of `run` and `work` (work.ask)
+        stop(f"the target gave {e.args[0]}")
+    except KeyboardInterrupt:  # Ctrl+C in a command that has no handler of its own, as `run` and `work` answer it
+        work.out("stopped by Ctrl+C\n")
+        raise SystemExit(130) from None
     except SystemExit as e:
         if not isinstance(e.code, str):
             raise
@@ -93,6 +105,10 @@ def command(a):
             seal.private_keys(key)
         except ValueError as e:
             raise SystemExit(str(e))
+        if os.name != "nt" and (mode := os.stat(key).st_mode & 0o777) & 0o044:  # Windows has no such bits
+            work.out(shown(f"the key file {key} may be read by its group or others (mode {mode:o}): chmod 600 "
+                           f"{key}, or for a mounted secret, which chmod cannot change, give the mount that mode "
+                           "(Kubernetes: defaultMode: 0400)") + "\n")
         os.environ["ROWVIOLI_KEY_FILE"] = key
     if a.command == "init":
         target.connect(init=True)
@@ -106,11 +122,12 @@ def command(a):
         definition.read(a.directory)
         print("the definition is valid")
     elif a.command == "apply":
-        apply.apply(a.directory, a.key or str(Path(a.directory).resolve().parent / "worker.pub"), a.init)
+        # a target that accepts and never answers (a paused host) is given up as `run` gives it up
+        work.ask(apply.apply, a.directory, a.key or str(Path(a.directory).resolve().parent / "worker.pub"), a.init)
     elif a.command == "list":
         print_tables(None if from_target else a.definition or "sources", a.source)
     elif a.command == "status":
-        sys.exit(print_status(a.source or "", a.table or "", (a.grace or "5m") if a.check else None))
+        sys.exit(work.ask(print_status, a.source or "", a.table or "", (a.grace or "5m") if a.check else None))
     elif a.command in ("run", "work"):
         if a.command == "work":
             work.loop(a.slots)
@@ -137,6 +154,15 @@ def print_status(source, table, grace=None):
     only the tables that are failed, late, or due for longer than the grace time without loading (the grace time
     applies to the third only) are printed; the exit code is 1 if any."""
     conn = target.connect(versioned=False)
+    try:  # status reads a target of another version, and says so; a role that may only read the view cannot tell
+        [(version,)] = target.sql(conn, "SELECT schema_version FROM _rowvioli.meta")
+    except adbc.Error as e:
+        if e.sqlstate != "42501":
+            raise
+        version = target.SCHEMA_VERSION
+    if version != target.SCHEMA_VERSION:
+        work.out(shown(target.VERSION.format(version, target.SCHEMA_VERSION) + ": what status shows may lack what "
+                       f"version {max(version, target.SCHEMA_VERSION)} added") + "\n")
     lines = [["source", "table", "target", "max_age", "age", "late", "due", "kept", "status", "reason"]]
     params = [source, table, grace and grace[:-1] + " " + definition.UNITS[grace[-1]] or ""]
     try:
@@ -183,8 +209,8 @@ def shown(text):
 def print_tables(directory, name):
     """The tables of a source from its connector's `tables`, as lines for the source's tables block."""
     if directory is None:  # no definition here: the connection `apply` stored in the target, opened with the worker key
-        row = target.sql(target.connect(), "SELECT type, connection, key_id FROM _rowvioli.sources "
-                         "WHERE name = $1", [name])
+        row = work.ask(target.sql, work.ask(target.connect), "SELECT type, connection, key_id FROM _rowvioli.sources "
+                       "WHERE name = $1", [name])
         if not row:
             raise SystemExit(f"the target has no source {name}; `rowvioli apply` puts it there "
                              "(a source may be applied with an empty tables block first)")
@@ -203,10 +229,10 @@ def print_tables(directory, name):
     if not hasattr(connector, "tables"):
         raise SystemExit(f"connector {s['type']} of source {name} cannot list tables")
     try:
-        tables = connector.tables(s["connection"])
+        tables = connector.tables(reason.Connection(s["connection"]))
     except Exception as e:  # a driver may quote the connection in its message
         values = reason.connection_values(s["connection"], reason.READABLE.get(s["type"], ()))
-        if text := reason.missing_value(e, s["connection"], name):
+        if text := reason.missing_value(e, name):
             raise SystemExit(reason.plain(reason.scrub(values, text)))
         line = reason.reason_line(values, e, "reading the source")
         # its hint on a stored connection fits a list from the target, not one from a definition read just now

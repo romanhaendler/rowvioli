@@ -4,6 +4,7 @@ import time
 
 import psycopg
 import pytest
+from rowvioli.definition import RESERVED
 
 from test_run import apply, definition, erp, ok, rows, run  # noqa: F401 (erp is a fixture)
 
@@ -21,6 +22,10 @@ def failed(rv, *args):
 
 
 MIRROR = "select * from raw_erp.customers"
+# what a reason adds for an object a consumer's function on the target does not find
+SEARCH_PATH = ("; if the function names a table, a function or a type without its schema: the run's session has "
+               "search_path = pg_catalog, pg_temp, so name the schema there, or give the function a path of its own "
+               "(ALTER FUNCTION <it> SET search_path = <its schemas>)")
 # what a reason says of an object the source does not have (ticket 17, L2, G2)
 MISSING = ("an object the statement reading {table} names does not exist (SQLSTATE {state}): the table itself, a "
            "column, or one a view of it reads; rowvioli list erp shows the tables, and a table renamed or moved in "
@@ -39,8 +44,8 @@ MISSING = ("an object the statement reading {table} names does not exist (SQLSTA
     ("alter table customers alter customer_no type text", "column customer_no has changed its type from integer to "
      "text, a type of another family in the key, so a row before cannot be told from one after: give the table "
      "another target_table"),  # cases C8
-    ("alter table customers add column _op text", "column _op is a name of the change log"),
-    ("alter table customers add column _run int", "column _run is a name of the change log"),
+    *((f"alter table customers add column {name} text", f"column {name} is a name of the change log")
+      for name in RESERVED),  # every one the change log and the history view carry
 ])
 def test_a_check_fails_the_run_and_leaves_the_mirror_unchanged(erp, change, expected):
     ok(erp)
@@ -114,6 +119,17 @@ def test_a_change_log_this_run_would_not_write_is_told_before_a_column_gone_from
     ok(erp)
 
 
+def test_a_stop_is_said_whole_however_long_its_way_out_is(erp):
+    # the program's own reason is not cut at 1,000 characters as a driver's is: its way out is a statement to paste
+    erp.source(f"create table wide (id int primary key, {', '.join(f'c{i} int' for i in range(60))})")
+    apply(erp, definition(erp, '"public.wide" = { key = ["id"], log = false }\n'))
+    ok(erp)
+    erp.source(f"alter table wide {', '.join(f'drop column c{i}' for i in range(60))}")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    reason = failed(erp)
+    assert len(reason) > 1000 and reason.endswith('DROP COLUMN "c59"'), reason
+
+
 @pytest.mark.parametrize("mirror", [False, True])
 @pytest.mark.parametrize("team, what", [
     ("create table raw_erp.customers__log (x int)", "change log"),
@@ -134,6 +150,41 @@ def test_a_table_or_view_of_the_team_named_like_the_change_log_or_history_view_i
     assert failed(erp) == (f"{name} is not rowvioli's {what} ({kind}), so the run leaves it alone: rename it, or "
                            "give the table another target_table")
     assert erp.target(f"select * from {name}") == before
+
+
+UNPUBLISHED = ("raw_erp.customers exists and rowvioli has not published it, which takes such a table over only where its "
+               "columns, their types and its primary key are those of the source and no table inherits from it, and "
+               "changes none of them; here {}: make them the source's, or give the table another target_table")
+
+
+@pytest.mark.parametrize("source, table, options, differ", [
+    ("", "customer_no int primary key, name text, city text, balance numeric, customer text", "",
+     "column balance is not in the source, column customer is not in the source"),
+    ("", "customer_no int primary key, name text", "", "column city of the source, text, is not in it"),
+    ("", "customer_no int primary key, name int, city text", "", "column name is integer there and text in the source"),
+    ("alter table customers add column ip inet", "customer_no int primary key, name text, city text, ip text", "",
+     "column ip is text there and inet in the source"),
+    ("alter table customers add column n bigint; update customers set n = 5000000000",
+     "customer_no int primary key, name text, city text, n integer", "",
+     "column n is integer there, which a value of the source's bigint does not fit"),
+    ("", "customer_no int, name text, city text", "", "its primary key is none, the table's key (customer_no)"),
+    ("", "customer_no int, name text, city text default 'x', primary key (customer_no, city)", "",
+     "its primary key is (customer_no, city), the table's key (customer_no)"),
+    ("", "customer_no int primary key, name text, town text", ', renamed = { city = "town" }',
+     "column town is not in the source, column city of the source, text, is not in it")])
+def test_a_table_rowvioli_has_not_published_whose_columns_differ_stops_and_is_not_changed(
+        erp, source, table, options, differ):  # a target_table that names a consumer's table by mistake
+    for statement in filter(None, source.split("; ")):
+        erp.source(statement)
+    apply(erp, definition(erp, f'"public.customers" = {{ key = ["customer_no"]{options} }}\n'))
+    erp.target(f"create schema raw_erp; create table raw_erp.customers ({table}); "
+               "insert into raw_erp.customers (customer_no) values (1), (7)")
+    shape = "select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'raw_erp.customers'" \
+            "::regclass and attnum > 0 order by attnum"
+    before = erp.target(shape), rows(erp.target, MIRROR), erp.target("select conname from pg_constraint")
+    assert failed(erp) == UNPUBLISHED.format(differ)
+    assert (erp.target(shape), rows(erp.target, MIRROR), erp.target("select conname from pg_constraint")) == before
+    assert erp.target("select to_regclass('raw_erp.customers__log')") == [(None,)]
 
 
 @pytest.mark.parametrize("table, name, widen", [
@@ -488,7 +539,22 @@ def test_a_message_a_consumers_trigger_raises_on_the_target_is_withheld_and_the_
     erp.source("update customers set name = 'Anna2' where customer_no = 1")
     erp.target("update _rowvioli.tables set requested_at = now()")
     assert withheld(erp) == (f"function public.guard() raised an error (SQLSTATE {sqlstate}) in the target; its message may "
-                             "hold a row's values, so it is left out here: the target's server log has it")
+                             "hold a row's values, so it is left out here: the target's server log has it"
+                             + (SEARCH_PATH if sqlstate == "42P01" else ""))
+
+
+def test_a_consumers_trigger_function_that_names_a_table_without_its_schema_gets_a_reason_that_says_why(erp):
+    ok(erp)
+    erp.target("create table public.audit (at timestamptz)")
+    erp.target("create function public.note() returns trigger language plpgsql as $$ begin "
+               "insert into audit values (now()); return null; end $$")
+    erp.target("create trigger note after update on raw_erp.customers for each statement "
+               "execute function public.note()")
+    erp.source("update customers set name = 'Anna2' where customer_no = 1")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert withheld(erp) == ("function public.note() raised an error (SQLSTATE 42P01) in the target; its message may "
+                             "hold a row's values, so it is left out here: the target's server log has it"
+                             + SEARCH_PATH)
 
 
 def test_a_message_from_a_consumers_function_in_c_that_names_no_frame_is_withheld_while_publishing(erp):
@@ -726,3 +792,281 @@ def test_a_message_a_function_in_pl_perl_or_pl_python_in_a_source_view_raises_is
     apply(erp, definition(erp, '"public.checked" = { key = ["customer_no"] }\n'))
     assert withheld(erp) == ('function "check_name" raised an error in the source; its message may hold a row\'s '
                              "values, so it is left out here: the source's server log or a trace has it")
+
+
+KEPT = ("the trigger keep on the mirror raw_erp.{table} kept {kept}, so the mirror would differ from the source; "
+        "nothing was published: drop it or disable it, and the next run goes on: ALTER TABLE \"raw_erp\".\"{table}\" "
+        "DISABLE TRIGGER \"keep\"")
+NULL = "create function nothing() returns trigger language plpgsql as $$ begin return null; end $$;\n"
+
+
+@pytest.mark.parametrize("table, mirror, change, kept", [
+    ("customers", NULL + "create trigger keep before delete on raw_erp.customers for each row execute function "
+     "nothing()", "delete from customers where customer_no = 2", "1 of 1 rows from being deleted"),
+    ("customers", NULL + "create trigger keep before update on raw_erp.customers for each row execute function "
+     "nothing()", "update customers set city = 'Köln' where customer_no < 3", "2 of 2 rows from being updated"),
+    ("customers", NULL + "create trigger keep before insert on raw_erp.customers for each row execute function "
+     "nothing()", "insert into customers values (4, 'Dora', 'Ulm')", "1 of 1 rows from being inserted"),
+    ("notes", NULL + "create trigger keep before delete on raw_erp.notes for each row execute function nothing()",
+     "delete from notes where txt = 'b'", "1 of 1 rows from being deleted"),
+    ("notes", NULL + "create trigger keep before insert on raw_erp.notes for each row execute function nothing()",
+     "insert into notes values ('c', 3)", "1 of 1 rows from being inserted"),
+    ("notes", NULL + "create trigger keep before delete on raw_erp.notes for each row execute function nothing()",
+     "delete from notes where txt = 'a'; insert into notes values ('c', 3), ('d', 4)",  # replaced as a whole
+     "3 of 3 rows from being deleted")])
+def test_a_trigger_that_keeps_a_row_of_the_mirror_from_changing_stops_the_run_and_nothing_is_published(
+        erp, table, mirror, change, kept):
+    # a shakedown's: the run said ok -1 and the change log got its D, while the row stayed in the mirror
+    key = ' key = ["customer_no"] ' if table == "customers" else ""
+    apply(erp, definition(erp, f'"public.{table}" = {{{key}}}\n'))
+    ok(erp)
+    for statement in mirror.split(";\n"):
+        erp.target(statement)
+    for statement in change.split("; "):
+        erp.source(statement)
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    state = [f"select * from raw_erp.{table}", "select count(*) from _rowvioli.columns__log"] + \
+        ([f"select * from raw_erp.{table}__log"] if table == "customers" else [])
+    before = [rows(erp.target, q) for q in state]
+    assert failed(erp) == KEPT.format(table=table, kept=kept)
+    assert [rows(erp.target, q) for q in state] == before
+    erp.target(f"drop trigger keep on raw_erp.{table}")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")
+
+
+def test_a_trigger_that_keeps_the_insert_of_a_row_deleted_while_the_run_compared_is_named_for_the_update(erp):
+    # a review's: the row of a U a person deleted comes back by an insert, whose trigger the stop did not look up
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"] }\n'))
+    ok(erp)
+    # a person's delete between the compare and the update, as a trigger after the run's delete makes it
+    for statement in (NULL + "create function gone() returns trigger language plpgsql as $$ begin if "
+                      "pg_trigger_depth() = 1 then delete from raw_erp.customers where customer_no = 2; end if; "
+                      "return null; end $$;\n"
+                      "create trigger gone after delete on raw_erp.customers execute function gone();\n"
+                      "create trigger keep before insert on raw_erp.customers for each row execute function "
+                      "nothing()").split(";\n"):
+        erp.target(statement)
+    erp.source("update customers set city = 'Köln' where customer_no in (1, 2); delete from customers where "
+               "customer_no = 3")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == KEPT.format(table="customers", kept="1 of 2 rows from being updated")
+
+
+def test_an_insert_trigger_beside_the_update_trigger_that_kept_the_rows_is_not_named(erp):
+    # a review's: the innocent insert trigger was named, with its DISABLE, beside the guilty one
+    ok(erp)
+    for statement in (NULL + "create function same() returns trigger language plpgsql as $$ begin return new; end $$;\n"
+                      "create trigger a_ins before insert on raw_erp.customers for each row execute function same();\n"
+                      "create trigger keep before update on raw_erp.customers for each row execute function "
+                      "nothing()").split(";\n"):
+        erp.target(statement)
+    erp.source("update customers set city = 'Köln' where customer_no in (1, 2)")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == KEPT.format(table="customers", kept="2 of 2 rows from being updated")
+
+
+RULE = ("raw_erp.{table} has the rule keep, which does something instead of what a run writes into it, so the mirror "
+        "would differ from the source: drop it, and the next run goes on: DROP RULE \"keep\" ON "
+        "\"raw_erp\".\"{table}\"")
+
+
+@pytest.mark.parametrize("table, rule", [
+    ("customers", "on delete to raw_erp.customers do instead nothing"),
+    ("customers", "on update to raw_erp.customers where old.city = 'Ulm' do instead nothing"),
+    ("customers", "on insert to raw_erp.customers do instead insert into public.aud values (new.customer_no)"),
+    ("customers", "on delete to raw_erp.customers do instead delete from public.aud where n = old.customer_no"),
+    ("notes", "on insert to raw_erp.notes do instead nothing"),
+    ("notes", "on delete to raw_erp.notes do instead delete from public.aud where n = old.n")])
+def test_an_instead_rule_on_the_mirror_stops_every_run_before_it_reads_and_names_the_rule(erp, table, rule):
+    # a review's: a rule DO INSTEAD of the same command reports its own count, and the run said ok
+    key = ' key = ["customer_no"] ' if table == "customers" else ""
+    apply(erp, definition(erp, f'"public.{table}" = {{{key}}}\n'))
+    ok(erp)
+    erp.target("create table public.aud (n int)")
+    erp.target(f"create rule keep as {rule}")
+    erp.source(f"delete from {table} where {'customer_no' if table == 'customers' else 'n'} = 2")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    before = rows(erp.target, f"select * from raw_erp.{table}")
+    assert failed(erp) == RULE.format(table=table)
+    assert rows(erp.target, f"select * from raw_erp.{table}") == before
+    erp.target(f"drop rule keep on raw_erp.{table}")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")
+
+
+@pytest.mark.parametrize("table", ['{ key = ["id"] }', '{ key = ["id"], log = false }', "{}"])
+def test_a_consumers_triggers_and_also_rules_on_the_mirror_stop_no_run(erp, table):
+    # a review's: a trigger that changes a value, and a column that went, stopped every run as rows kept from changing
+    erp.source("create table things (id int, name text, n int, ip text, extra text); insert into things "
+               "select i, 'n' || i, i, '10.0.0.' || i, 'x' from generate_series(1, 9) i")  # 8 and 9 never change
+    apply(erp, definition(erp, f'"public.things" = {table}\n'))
+    ok(erp)
+    for statement in [
+            "create table public.audit (op text, at timestamptz default now())",
+            "create table public.ruled (op text)",
+            "create function shout() returns trigger language plpgsql as $$ begin new.name := upper(new.name); "
+            "return new; end $$",
+            "create function note() returns trigger language plpgsql as $$ begin insert into public.audit (op) "
+            "values (tg_op); return null; end $$",
+            "create trigger shout before insert or update on raw_erp.things for each row execute function shout()",
+            "create trigger note after insert or update or delete on raw_erp.things for each row execute function "
+            "note()",
+            "create rule also_i as on insert to raw_erp.things do also insert into public.ruled values ('I')",
+            "create rule also_u as on update to raw_erp.things do also insert into public.ruled values ('U')",
+            "create rule also_d as on delete to raw_erp.things do also insert into public.ruled values ('D')"]:
+        erp.target(statement)
+    changes = ["insert into things values (10, 'n10', 10, '10.0.0.10', 'x'); update things set n = 20 where id = 2; "
+               "delete from things where id = 3",
+               "update things set extra = 'y' where id = 4; update things set name = 'm5' where id = 5",
+               "alter table things alter n type bigint; update things set n = 5000000000 where id = 1",
+               "alter table things alter ip type inet using ip::inet; delete from things where id = 6"]
+    if "key" in table and "log" not in table:  # a column that goes from a mirror with a change log (story 5)
+        changes.append("alter table things drop column extra; update things set name = 'k4' where id = 4")
+    for change in changes:
+        for statement in change.split("; "):
+            erp.source(statement)
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        ok(erp)
+    assert erp.target("select count(*) from public.audit")[0][0] > 0
+
+
+def test_a_trigger_that_gives_an_updated_row_its_old_values_back_is_not_stopped_and_the_row_differs_every_run(erp):
+    # what the docs say of it: every run finds the row changed and updates it again
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"] }\n'))
+    ok(erp)
+    erp.target("create function old() returns trigger language plpgsql as $$ begin return old; end $$; "
+               "create trigger keep before update on raw_erp.customers for each row execute function old()")
+    erp.source("update customers set city = 'Köln' where customer_no = 1")
+    for _ in range(2):
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        assert run(erp, "erp")[1]["tables"]["raw_erp.customers"] == {"status": "ok", "inserted": 0, "updated": 1,
+                                                                     "deleted": 0}
+    assert erp.target("select count(*) from raw_erp.customers__log where customer_no = 1 and _op = 'U'") == [(2,)]
+
+
+LOG_RULE = ("raw_erp.customers__log has the rule keep, which does something instead of what a run writes into it, so "
+            "the change log would lose the rows of every run: drop it, and the next run goes on: DROP RULE \"keep\" "
+            "ON \"raw_erp\".\"customers__log\"")
+
+
+@pytest.mark.parametrize("made, said", [
+    ("create rule keep as on insert to raw_erp.customers__log do instead nothing", LOG_RULE),
+    ("create table public.aud (n int);\ncreate rule keep as on insert to raw_erp.customers__log do instead insert into "
+     "public.aud values (1)", LOG_RULE),
+    (NULL + "create trigger keep before insert on raw_erp.customers__log for each row execute function nothing()",
+     "the trigger keep on the change log raw_erp.customers__log kept 3 of 3 rows from being inserted, so the change "
+     "log would lose them; nothing was published: drop it or disable it, and the next run goes on: ALTER TABLE "
+     "\"raw_erp\".\"customers__log\" DISABLE TRIGGER \"keep\""),
+    # a rule or trigger on the change log's delete only keeps old rows that log_keep would forget: no stop
+    ("create rule keep as on delete to raw_erp.customers__log do instead nothing", None),
+    # a rule that does not fire, and a rule of the history view, which is a view's _RETURN and a run's no business
+    ("create rule keep as on update to raw_erp.customers do instead nothing;\n"
+     "alter table raw_erp.customers disable rule keep", None),
+    ("create rule keep as on update to raw_erp.customers do instead nothing;\n"
+     "alter table raw_erp.customers enable replica rule keep", None),
+    ("create rule keep as on insert to raw_erp.customers__history do instead nothing", None)])
+def test_a_rule_or_trigger_that_keeps_the_runs_rows_from_the_change_log_stops_the_run(erp, made, said):
+    # a review's: the run said ok, the mirror was right, and the run's rows were not in the change log
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"] }\n'))
+    ok(erp)
+    for statement in made.split(";\n"):
+        erp.target(statement)
+    erp.source("update customers set city = 'Köln' where customer_no = 1; "
+               "delete from customers where customer_no = 2; insert into customers values (4, 'Dora', 'Ulm')")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    log = rows(erp.target, "select * from raw_erp.customers__log")
+    if said is None:
+        ok(erp)
+        assert erp.target("select count(*) from raw_erp.customers__log where _run = (select max(run) from "
+                          "_rowvioli.runs)") == [(3,)]
+        return
+    assert failed(erp) == said
+    assert rows(erp.target, "select * from raw_erp.customers__log") == log
+    erp.target("drop rule if exists keep on raw_erp.customers__log; drop trigger if exists keep on "
+               "raw_erp.customers__log")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    from test_columns_go_and_come import log_replays  # here: that module imports this one
+    log_replays(erp)
+
+
+def test_a_rule_whose_name_holds_a_line_break_is_dropped_by_a_statement_that_pastes(erp):
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"] }\n'))
+    ok(erp)
+    erp.target('create rule "r\nx" as on update to raw_erp.customers do instead nothing')
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp).endswith('DROP RULE U&"r\\000Ax" ON "raw_erp"."customers"')
+
+
+@pytest.mark.parametrize("trigger", [
+    "begin update raw_erp.things set name = upper(name) where id = new.id; exception when others then null; end;",
+    "begin update raw_erp.things set name = name where id = new.id; exception when others then null; end;"])
+def test_a_consumers_trigger_that_writes_the_mirror_in_a_subtransaction_stops_no_run(erp, trigger):
+    # a review's: a row the run wrote, written again in the trigger's EXCEPTION block, was taken for one kept
+    erp.source("create table things (id int primary key, name text, extra text); insert into things "
+               "select i, 'n' || i, 'e' from generate_series(1, 6) i")
+    apply(erp, definition(erp, '"public.things" = { key = ["id"] }\n'))
+    ok(erp)
+    erp.target(f"create function again() returns trigger language plpgsql as $$ begin {trigger} return null; end $$")
+    erp.target("create trigger again after update on raw_erp.things for each row when (pg_trigger_depth() < 1) "
+               "execute function again()")
+    erp.source("update things set extra = 'z' where id = 3; update things set name = 'x' where id = 2")
+    erp.source("alter table things drop column extra")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+
+
+@pytest.mark.parametrize("table, on, way", [
+    ("customers", "customers", "force"), ("notes", "notes", "force"), ("customers", "customers__log", "force"),
+    ("customers", "customers", "owner"), ("customers", "customers", "bypassrls"), ("customers", "customers", "other"),
+    ("customers", "customers__log", "other"), ("customers", "customers", "other forced")])
+def test_row_level_security_that_hides_rows_from_the_worker_stops_the_run_before_it_reads(erp, table, on, way):
+    # a shakedown's: a table without a key grew at every run by what the run could not see, one with a key failed with
+    # a duplicate key and advice that could not help; a review's: DISABLE, offered where another role owns the table,
+    # switched off its policies for every role, and OWNER TO took the owner's rights
+    from test_history import WORKER
+    db = erp.target("select current_database()")[0][0]
+    worker = f"rls_{db}"
+    key = ' key = ["customer_no"] ' if table == "customers" else ""
+    apply(erp, definition(erp, f'"public.{table}" = {{{key}}}\n'))
+    erp.target(f"create role {worker} login password 'w'; create schema raw_erp authorization {worker}")
+    try:
+        for statement in WORKER.format(worker, db).split(";\n"):
+            erp.target(statement)
+        env = {"ROWVIOLI_TARGET_URL": erp.target_url.replace("postgres:harness-pw-7@", f"{worker}:w@")}
+        assert erp.run("run", env=env).returncode == 0
+        erp.target(f"alter table raw_erp.{on} enable row level security; create policy p on raw_erp.{on} using (false) "
+                   "with check (true)")
+        if "other" in way:  # a consumer's table the worker may write, its policies the consumer's
+            erp.target(f"alter table raw_erp.{on} owner to current_user; grant all on raw_erp.{on} to {worker}")
+        if way in ("force", "other forced", "bypassrls"):
+            erp.target(f"alter table raw_erp.{on} force row level security")
+        if way == "bypassrls":
+            erp.target(f"alter role {worker} bypassrls")
+        erp.source(f"insert into {table} values " + ("(4, 'Dora', 'Ulm')" if key else "('c', 3)"))
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        before = rows(erp.target, f"select * from raw_erp.{table}")
+        r = erp.run("run", env=env)
+        if way in ("owner", "bypassrls"):  # the owner without FORCE, one with BYPASSRLS: row security is not active
+            assert r.returncode == 0, r.stdout
+            assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")
+            return
+        assert r.returncode == 1
+        [(said,)] = erp.target("select reason from _rowvioli.runs order by run desc limit 1")
+        assert said == (
+            f"row level security is active on raw_erp.{on} for the worker's role {worker}, which sees only the rows "
+            "its policies let through, so a run would write again what it does not see; the program cannot tell a "
+            "policy that lets every row through: drop it, or let the role through, and the next run goes on: "
+            + ("" if "other" in way else f'ALTER TABLE "raw_erp"."{on}" NO FORCE ROW LEVEL SECURITY, or ')
+            + f'ALTER ROLE "{worker}" BYPASSRLS, by a superuser')
+        assert rows(erp.target, f"select * from raw_erp.{table}") == before
+        # the first way out, pasted (erp.target is a superuser's): the policy stays for others
+        erp.target(said.split("goes on: ")[1].split(", ")[0])
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        assert erp.run("run", env=env).returncode == 0
+        assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")
+    finally:
+        erp.target(f"drop schema raw_erp cascade; drop owned by {worker}; drop role {worker}")

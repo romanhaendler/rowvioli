@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 import pytest
+from rowvioli.target import SCHEMA_VERSION
 
 
 @pytest.fixture
@@ -36,7 +37,8 @@ def test_one_row_per_table_with_max_age_due_and_status(rv, add):
     add("erp", "never")
     got = {r[1]: r for r in rows(rv)}
     assert " now " in " ".join(got["late"]) and " ok due for " in " ".join(got["late"])  # ok, yet due: nobody took it
-    assert "no worker is free to take it" in " ".join(got["late"])
+    assert ("no worker took it: none is running (start rowvioli work), every slot is busy, or a worker's output says "
+            "why") in " ".join(got["late"])
     assert "in" in got["fresh"] and got["fresh"][-1] == "ok"  # how the age splits depends on rounding
     assert got["never"][2:] == ["raw_erp.never", "1h", "now", "new"]  # the target name; no age
 
@@ -86,8 +88,9 @@ def test_a_loading_table_without_progress_shows_no_reason(rv, add):
 def test_progress_shows_to_a_role_with_pg_read_all_stats_and_is_empty_without(rv, add):
     add("erp", "t")
     [(source_id, id)] = rv.target("select source_id, id from _rowvioli.status")
-    # roles belong to the cluster, which other tests share: names of their own
-    for role, extra in (("plain_reader", ""), ("stats_reader", " in role pg_read_all_stats")):
+    # roles belong to the cluster, which other tests and runs share: names of their own
+    plain, stats = (f"{name}_{rv.target_url.rsplit('/', 1)[1]}" for name in ("plain_reader", "stats_reader"))
+    for role, extra in ((plain, ""), (stats, " in role pg_read_all_stats")):
         rv.target(f"create role {role} login password 'v'{extra}")
         rv.target(f"grant usage on schema _rowvioli to {role}")
         rv.target(f"grant select on _rowvioli.status to {role}")
@@ -103,21 +106,36 @@ def test_progress_shows_to_a_role_with_pg_read_all_stats_and_is_empty_without(rv
         with run.cursor().copy("copy _stage from stdin") as copy:
             for i in range(200_000):  # enough that psycopg has sent most of it
                 copy.write_row([i])
-            assert written("plain_reader") == ("loading", None)
-            assert written("stats_reader")[0] == "loading" and written("stats_reader")[1] > 0
+            assert written(plain) == ("loading", None)
+            assert written(stats)[0] == "loading" and written(stats)[1] > 0
 
 
 def test_a_role_that_may_only_read_the_status_view_can_run_status(rv, add):
     add("erp", "t")
-    rv.target("create role viewer login password 'v'")
-    rv.target("grant usage on schema _rowvioli to viewer")
-    rv.target("grant select on _rowvioli.status to viewer")
-    url = rv.target_url.replace("postgres:harness-pw-7@", "viewer:v@")
+    role = f"viewer_{rv.target_url.rsplit('/', 1)[1]}"  # roles belong to the cluster: its own name
+    rv.target(f"create role {role} login password 'v'")
+    rv.target(f"grant usage on schema _rowvioli to {role}")
+    rv.target(f"grant select on _rowvioli.status to {role}")
+    url = rv.target_url.replace("postgres:harness-pw-7@", f"{role}:v@")
     r = rv.run("status", env={"ROWVIOLI_TARGET_URL": url})
     assert r.returncode == 0 and "erp" in r.stdout, r.stderr
     rv.target("drop schema _rowvioli cascade")
     r = rv.run("status", env={"ROWVIOLI_TARGET_URL": url})
     assert r.returncode != 0 and "rowvioli init" in r.stderr and "Traceback" not in r.stderr
+
+
+@pytest.mark.parametrize("version", [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1])
+def test_status_against_another_schema_version_says_so_on_stderr_and_prints_and_exits_as_always(rv, add, version):
+    add("erp", "late", loaded_at="2026-01-01 00:00Z", read_at="2026-01-01 00:00Z", attempted_at="2026-01-01 00:00Z",
+        attempts=0)
+    same = [rv.run("status", *args) for args in ([], ["--check"])]
+    rv.target("update _rowvioli.meta set schema_version = %s", [version])
+    for args, before in zip(([], ["--check"]), same):
+        r = rv.run("status", *args)
+        assert (r.returncode, r.stdout) == (before.returncode, before.stdout) and before.stderr == ""
+        assert r.stderr == (f"the target has schema version {version}, this program works with version "
+                            f"{SCHEMA_VERSION}: what status shows may lack what version {max(version, SCHEMA_VERSION)} "
+                            "added\n"), r.stderr
 
 
 def test_kept_is_one_decimal_and_empty_for_a_table_never_published(rv, add):
@@ -140,6 +158,20 @@ def test_kept_of_a_table_that_was_late_never_reads_100(rv, add):
               "generate_series(now() - interval '31 days', now(), interval '1 hour 1 second') m")
     line = rv.run("status").stdout.splitlines()[1]
     assert "99.9 %" in line, line
+
+
+def test_a_role_without_usage_on_the_bookkeeping_is_told_the_two_grants_that_let_it_read_the_status(rv, add):
+    add("erp", "t")
+    role = f"nobody_{rv.target_url.rsplit('/', 1)[1]}"
+    rv.target(f"create role {role} login password 'nobody-pw'")
+    try:
+        r = rv.run("status", env={"ROWVIOLI_TARGET_URL": rv.target_url.replace("postgres:harness-pw-7@",
+                                                                                f"{role}:nobody-pw@")})
+        assert r.returncode == 1 and r.stderr == (
+            "permission denied for schema _rowvioli: a role reads the status with GRANT USAGE ON SCHEMA _rowvioli TO "
+            "<its role>; GRANT SELECT ON _rowvioli.status TO <its role>\n"), r.stderr
+    finally:
+        rv.target(f"drop role {role}")
 
 
 def test_a_role_that_may_only_read_the_status_view_gets_an_empty_kept(rv, add):
@@ -287,3 +319,19 @@ def test_check_prints_a_late_table_with_no_grace_time_and_status_still_exits_0(r
         assert r.returncode == 1 and [l.split()[1] for l in r.stdout.splitlines()[1:]] == ["late"], r.stdout
         assert rv.run("status").returncode == 0
     assert "late" in " ".join(rv.run("status", "--help").stdout.split())
+
+
+def test_ctrl_c_while_status_waits_for_the_target_ends_it_as_run_does_without_a_traceback(rv, add):
+    # a review's: Ctrl+C in the wait of a minute ended in a KeyboardInterrupt traceback from work.ask
+    import signal
+
+    from conftest import until
+    add("erp", "orders")
+    with psycopg.connect(rv.target_url) as held:
+        held.execute("lock table _rowvioli.tables in access exclusive mode")
+        p = rv.start("status")
+        until(lambda: rv.target("select count(*) from pg_stat_activity where datname = current_database() and "
+                                "wait_event_type = 'Lock'")[0][0] == 1)
+        p.send_signal(signal.SIGINT)
+        out, err = p.communicate(timeout=30)
+    assert (p.returncode, out, err) == (130, "", "stopped by Ctrl+C\n")

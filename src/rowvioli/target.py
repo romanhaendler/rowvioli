@@ -6,7 +6,7 @@ from importlib.resources import files
 
 import adbc_driver_postgresql.dbapi as adbc
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 # schema.sql is version 3; the step at index i brings version 3 + i to 3 + i + 1 (decision 54), with what a worker's
 # role needs on the objects it creates: the program grants nothing, so init prints it
 MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _rowvioli.columns TO worker;\n"
@@ -15,7 +15,9 @@ MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _
               ("sql/migrate_4_5.sql", "GRANT SELECT ON _rowvioli.freshness TO worker;"),
               # new columns of tables and the views replaced in place: no new object, no new right
               ("sql/migrate_5_6.sql", ""),
-              ("sql/migrate_6_7.sql", "")]
+              ("sql/migrate_6_7.sql", ""),
+              # the status view replaced in place: no new object, no new right
+              ("sql/migrate_7_8.sql", "")]
 
 # docs/target.md "Failures": a dead client or network is noticed by Postgres within seconds to a minute. The URL's
 # keepalive is libpq's, so the worker notices a dead server; SESSION is the server's, so Postgres notices a dead worker
@@ -46,13 +48,15 @@ CLAIMABLE = files(__package__).joinpath("sql/claimable.sql").read_text()
 
 
 NO_SCHEMA = "the target has no schema _rowvioli: run `rowvioli init` first"
+VERSION = "the target has schema version {}, this program works with version {}"
 NOT_OWNER = "_rowvioli belongs to the role {0}: run rowvioli init as {0} or as a superuser; nothing was changed"
 
 
 def check_address(url, name="ROWVIOLI_TARGET_URL", way=""):
     """Fails before connecting for an address that is no postgres URL, or has a second @, which the driver would
-    read as part of the host. Never prints the address: it may hold a password. `name` says where it is written,
-    `way` another way to write the password (a source's URL, ticket 17)."""
+    read as part of the host, or, without an @, a port that is no number of ASCII digits or a second colon outside
+    brackets, which it would quote with the password before it. Never prints the address: it may hold a password.
+    `name` says where it is written, `way` another way to write the password (a source's URL, ticket 17)."""
     if not url.startswith(("postgresql://", "postgres://")):
         raise SystemExit(f"{name} must start with postgresql:// or postgres://")
     if url.split("://", 1)[-1].split("?", 1)[0].count("@") > 1:
@@ -64,9 +68,13 @@ def check_address(url, name="ROWVIOLI_TARGET_URL", way=""):
     port = host.rsplit(":", 1)[-1]
     # a password holding / or ? ends the authority early: what is left looks like host:word with an @ further on.
     # Several hosts (a comma) and an empty port are the driver's to judge.
-    if (":" in host and "@" not in authority and "," not in authority and port and not port.isdigit()
-            and "@" in rest[len(authority):]):
-        raise SystemExit(f"{name}: the password holds a / or ?, which must be percent-encoded (%2F, %3F){way}")
+    if ":" in host and "@" not in authority and "," not in authority and (
+            port and not re.fullmatch("[0-9]+", port) or host.count(":") > 1):
+        if "@" in rest[len(authority):]:
+            raise SystemExit(f"{name}: the password holds a / or ?, which must be percent-encoded (%2F, %3F){way}")
+        # the driver would quote it as the port it cannot read
+        raise SystemExit(f"{name}: its port is not a number, as where user:password has no @host after it: "
+                         f"postgresql://user:password@host:port/database{way}")
 
 
 def unquoted(url, **options):
@@ -88,6 +96,7 @@ def unquoted(url, **options):
 # a wait for one of the program's own advisory locks is not the role's lock_timeout to end: with one on the server
 # all but one run process of `run --slots N` ended before they claimed anything (local: gone with the transaction)
 UNBOUNDED = "set_config('lock_timeout', '0', true)"
+SERVER_VERSION = 0  # the target's server_version_num, which connect() reads with the session's settings
 
 
 def connect(init=False, versioned=True, pooler=True):
@@ -108,10 +117,19 @@ def connect(init=False, versioned=True, pooler=True):
         # the first two columns say whether the next two settings differ (the calls do not touch them)
         row = sql(conn, f"SELECT current_setting('lc_messages') <> 'C', current_setting('session_replication_role') "
                         f"<> 'origin', {calls}, CASE WHEN current_setting('server_version_num')::int >= 170000 "
-                        "THEN set_config('transaction_timeout', '0', false) END")[0]
+                        "THEN set_config('transaction_timeout', '0', false) END, "
+                        "(SELECT rolsuper FROM pg_roles WHERE rolname = current_user), "
+                        "current_setting('server_version_num')::int, current_user")[0]
+        from . import reason  # here: reason imports definition, which imports this module
+        reason.ROLE = row[-1]
+        global SERVER_VERSION
+        SERVER_VERSION = row[-2]
         # a role may not be allowed to set these two: messages in another language only cost the readable errors
         # (which fail closed elsewhere), but a replica role hides a run's writes from a consumer's keys and triggers
-        if row[0]:
+        # asked first: a set the role may not make writes an error into the server log, at every connection. Before
+        # Postgres 15 only a superuser may set it; has_parameter_privilege does not exist there
+        if row[0] and (row[-3] or SERVER_VERSION >= 150000 and sql(
+                conn, "SELECT has_parameter_privilege(current_user, 'lc_messages', 'SET')")[0][0]):
             with contextlib.suppress(adbc.Error):
                 sql(conn, "SELECT set_config('lc_messages', 'C', false)")
         if row[1]:
@@ -143,10 +161,19 @@ def connect(init=False, versioned=True, pooler=True):
         raise SystemExit("a connection pooler in transaction mode is in front of the target; use session mode or "
                          "connect directly")
     if not versioned:
-        if not sql(conn, "SELECT to_regclass('_rowvioli.status') IS NOT NULL")[0][0]:
+        try:
+            exists = sql(conn, "SELECT to_regclass('_rowvioli.status') IS NOT NULL")[0][0]
+        except adbc.Error as e:
+            if e.sqlstate != "42501":
+                raise
+            raise SystemExit("permission denied for schema _rowvioli: a role reads the status with GRANT USAGE ON "
+                             "SCHEMA _rowvioli TO <its role>; GRANT SELECT ON _rowvioli.status TO <its role>") from None
+        if not exists:
             raise SystemExit(NO_SCHEMA)
         return conn
-    if init:  # a second init waits for the first and reads the version it left (init containers on replicas)
+    # a second init waits for the first and reads the version it left (init containers on replicas); a claim waits
+    # for both, until after the step's COMMIT (load.claim)
+    if init:
         sql(conn, f"SELECT {UNBOUNDED}, pg_advisory_lock(hashtext('_rowvioli'))")
     version = None
     try:
@@ -160,14 +187,19 @@ def connect(init=False, versioned=True, pooler=True):
     if init and (version is None or 3 <= version < SCHEMA_VERSION):  # below 3 there is no step: refused below
         steps = [step for step, _ in MIGRATIONS[0 if version is None else version - 3:]]
         steps = ["sql/schema.sql", *steps] if version is None else steps
-        role = ""
+        role, kept = "", ""
         if version is not None:  # the new objects get the owner of the old ones, also when a superuser runs the step
             [(owner, member)] = sql(conn, "SELECT relowner::regrole::text, pg_has_role(relowner, 'MEMBER') "
                                           "FROM pg_class WHERE oid = '_rowvioli.runs'::regclass")
             if not member:
                 raise SystemExit(NOT_OWNER.format(owner))
             role = f"SET LOCAL ROLE {owner};\n"
-        transaction(conn, role + "".join(files(__package__).joinpath(step).read_text() for step in steps))
+            # the options a person gave a view (security_invoker, for a consumer's row-level security), which a view
+            # replaced without them loses: set again after the steps, in their transaction
+            kept = "".join(f"ALTER VIEW {view} SET ({options});\n" for view, options in sql(
+                conn, "SELECT oid::regclass::text, array_to_string(reloptions, ', ') FROM pg_class "
+                      "WHERE relnamespace = '_rowvioli'::regnamespace AND relkind = 'v' AND reloptions IS NOT NULL"))
+        transaction(conn, role + "".join(files(__package__).joinpath(step).read_text() for step in steps) + kept)
         if version is not None:
             grants = "\n".join(grants for _, grants in MIGRATIONS[version - 3:] if grants)
             print(f"the schema _rowvioli is brought from version {version} to {SCHEMA_VERSION}" + (
@@ -179,9 +211,16 @@ def connect(init=False, versioned=True, pooler=True):
     if version is None:
         raise SystemExit(NO_SCHEMA)
     if version != SCHEMA_VERSION:
-        raise SystemExit(f"the target has schema version {version}, this program works with version {SCHEMA_VERSION}"
-                         + (f"; rowvioli init brings it to {SCHEMA_VERSION}" if 3 <= version < SCHEMA_VERSION else ""))
+        raise SystemExit(other_version(version))
     return conn
+
+
+def other_version(version):
+    """What a program says of a target whose schema has another version, and the way out (also load.claim)."""
+    return VERSION.format(version, SCHEMA_VERSION) + (
+        f"; rowvioli init brings it to {SCHEMA_VERSION}" if 3 <= version < SCHEMA_VERSION else
+        "; a newer rowvioli brought it there: install it here too (rowvioli --version shows the one installed "
+        "here)" if version > SCHEMA_VERSION else "")
 
 
 def quote(name):
@@ -189,7 +228,11 @@ def quote(name):
 
 
 def literal(text):
-    return "'" + text.replace("'", "''") + "'"
+    """`text` as a string constant. One with a backslash in the escape form, which reads alike whatever the session's
+    standard_conforming_strings, also where a person pastes a statement a reason gives; the program's own sessions
+    set it on (SESSION)."""
+    return ("E'" + text.replace("\\", "\\\\").replace("'", "''") + "'") if "\\" in text else \
+        "'" + text.replace("'", "''") + "'"
 
 
 def sql(conn, query, params=None):

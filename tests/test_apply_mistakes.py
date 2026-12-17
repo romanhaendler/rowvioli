@@ -1,5 +1,6 @@
 """Mistakes named by `apply`, `init` and `key new` (shakedown ticket 04)."""
 import pytest
+from rowvioli.definition import RESERVED
 
 from test_apply import CRM, ENV, ERP, NO_TARGET, check
 
@@ -32,7 +33,7 @@ def test_a_plural_of_a_setting_is_a_typo(rv, typo):
     ('"dbo.Notes"     = {}', '"dbo.Notes"     = { renamed = { a = "c\\u0007" } }', "renamed c\\x07 holds a control"),
     *(('"dbo.Notes"     = {}', f'"dbo.Notes"     = {{ renamed = {{ {name} = "c" }} }}',
        f"renamed {name}: the program keeps this name for the change log and the history view")
-      for name in ["_op", "_run", "_loaded_at", "_valid_from", "_valid_to"]),
+      for name in RESERVED),
 ])
 def test_renamed_is_a_table_setting_of_new_and_old_column_names(rv, old, new, said):
     r = check(rv, {"erp.toml": ERP.replace(old, new)})
@@ -191,6 +192,53 @@ def test_a_source_url_whose_password_breaks_it_fails_apply_and_shows_no_part_of_
         assert r.stderr.strip() == (f"erp.toml: erp: connection.url{says}, or come from a variable ($NAME), which "
                                     "apply encodes"), r.stderr
         assert password not in r.stderr and "nowhere" not in r.stderr
+
+
+@pytest.mark.parametrize("url", ["postgresql://reader:$ERP_PASSWORD", "postgresql://reader:Secr3tPassX/erp",
+                                 "postgres://reader:$ERP_PASSWORD?sslmode=require",
+                                 # a port after it, which the driver quoted with the password; full-width digits
+                                 "postgresql://reader:Secr3tPassX:5432/erp", "postgresql://reader:１２３Secr3t/erp",
+                                 "postgresql://reader:１２３４５/erp"])
+def test_a_source_url_without_a_host_after_its_password_fails_apply_and_list_and_shows_no_part_of_it(rv, url):
+    # libpq reads user:password as host:port, and its refusal quoted the password as the port
+    rv.definition({"erp.toml": ERP.replace("postgresql://reader:$ERP_PASSWORD@nowhere.invalid:1/erp", url)})
+    for command in (["apply", "sources"], ["list", "erp"]):
+        r = rv.run(*command, env={**NO_TARGET, **ENV})
+        assert r.returncode == 1 and r.stderr.strip() == (
+            "erp.toml: erp: connection.url: its port is not a number, as where user:password has no @host after it: "
+            "postgresql://user:password@host:port/database, or come from a variable ($NAME), which apply encodes"), \
+            r.stderr
+        assert "s3cret" not in r.stderr and "Secr3t" not in r.stderr and "１２３" not in r.stderr
+
+
+def test_apply_by_a_role_without_its_rights_in_rowvioli_says_postgres_words_and_no_grant_of_a_worker(rv):
+    assert rv.run("init").returncode == 0 and rv.run("key", "new").returncode == 0
+    db = rv.target("select current_database()")[0][0]
+    role = f"pipeline_{db}"
+    try:
+        rv.target(f"create role {role} login password 'p'; grant usage on schema _rowvioli to {role}; "
+                  f"grant select on _rowvioli.meta to {role}")
+        rv.definition({"erp.toml": ERP})
+        r = rv.run("apply", "sources", env={**ENV, "ROWVIOLI_TARGET_URL": rv.target_url.replace(
+            "postgres:harness-pw-7@", f"{role}:p@")})
+        # a worker's GRANT would be no way out for apply's role, whose rights docs/operation.md lists apart
+        assert r.returncode == 1 and r.stderr.strip().endswith("permission denied for table tables"), r.stderr
+    finally:
+        rv.target(f"drop owned by {role}; drop role {role}")
+
+
+@pytest.mark.parametrize("url, env", [
+    ("host=nowhere.invalid dbname=erp password=$ERP_PASSWORD", ENV),
+    ("$ERP_URL", {"ERP_URL": "host=nowhere.invalid dbname=erp password=s3cret-pw"})])
+def test_a_source_url_of_keywords_and_values_fails_apply_and_list_with_the_connectors_sentence(rv, url, env):
+    rv.definition({"erp.toml": ERP.replace("postgresql://reader:$ERP_PASSWORD@nowhere.invalid:1/erp", url)})
+    for command in (["apply", "sources"], ["list", "erp"]):  # every run and `list` refused what apply took
+        r = rv.run(*command, env={**NO_TARGET, **env})
+        assert r.returncode == 1 and r.stderr.strip() == (
+            "erp.toml: erp: connection.url: the url of a postgres source must be a URL, "
+            "postgresql://user:password@host:port/database, not a keyword/value string (host=... dbname=...)"), r.stderr
+    # without the variables a reference stays unknown, and passes
+    assert (rv.run("apply", "--check", "sources", env=NO_TARGET).returncode == 0) == url.startswith("$")
 
 
 def test_a_target_address_with_several_hosts_and_a_query_string_is_no_slip(rv):

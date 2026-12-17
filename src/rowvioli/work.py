@@ -1,8 +1,11 @@
 """The worker loop of `run` and `work`: ask what is claimable, start a fresh process per run."""
+import contextlib
+import errno
 import json
 import math
 import os
 import queue
+import re
 import signal
 import socket
 import subprocess
@@ -27,11 +30,20 @@ CLAIMABLE_AND_BUSY = f"""SELECT (SELECT count(*) FROM ({CLAIMABLE}) c),
                                 count(*) FILTER (WHERE status = 'failed' AND due_at > now()),
                                 min(due_at) FILTER (WHERE status = 'failed' AND due_at > now())
                            FROM _rowvioli.status WHERE {SCOPE}"""
+# what in scope is due and was not tried since a `run` began, when it stops starting runs at a crash before a claim
+UNTRIED = f"""SELECT target_table FROM _rowvioli.status WHERE {SCOPE} AND status <> 'loading' AND due_at <= now()
+                  AND coalesce(attempted_at < nullif($3::text, '')::timestamptz, true) ORDER BY target_table"""
 # of the given runs, those whose table is no longer loading: their lock went with their connection (decision 7); one
 # whose row the run closed itself has ended on its own and its answer is on its way, unless a claim closed it as lost
 LOST = """SELECT r.run FROM _rowvioli.runs r JOIN _rowvioli.status s ON s.id = r."table"
            WHERE r.run = ANY(string_to_array($1, ',')::bigint[]) AND s.status <> 'loading'
              AND (r.status = 'running' OR r.reason = 'worker lost')"""
+
+# an init under way holds its lock (target.connect), for which a claim waits (load.claim); the key in pg_locks is the
+# lock's bigint in two halves
+INIT = """SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' AND granted
+                           AND objsubid = 1 AND (classid::bigint << 32 | objid::bigint) = hashtext('_rowvioli')
+                           AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))"""
 
 MASCOT = """\
 .----.     .~~~~~~~.     .~~~~~~~.     .~~~~~~~.     .----.
@@ -75,7 +87,9 @@ def ask(call, *args):
         if len(HEARD) > heard and not answer:
             raise Silent()
         if time.monotonic() > end and not answer:
-            raise Silent(f"no answer for {BOUND} seconds")
+            # a silent host, or a statement that waits for a lock (an init under way): the client cannot tell them
+            raise Silent(f"no answer for {BOUND} seconds: it cannot be reached, or a statement waits for a lock there "
+                         "(pg_stat_activity shows it)")
     result, error = answer[0]
     if error:
         raise error
@@ -122,16 +136,19 @@ def say(text, mark=""):
 def loop(slots, source="", table="", once=False):
     """Every two seconds, or as soon as a run process ends, asks what in scope is claimable and starts a run
     process for each, up to `slots` at a time. With `once` it returns ({target table: answer}, crashed) when
-    nothing in scope is due or loading, a table tried since it began counting as not due: each is tried once. `crashed`: a run process died before it claimed anything; `once` then
-    starts no more, so it cannot start processes forever. Without `once`, SIGTERM (Ctrl+Break on Windows) makes it
-    start nothing new and return once its runs have ended (decision 33). SIGINT (Ctrl+C), with or without `once`,
-    and SIGTERM with `once`, kill the run processes, say so in one line and exit with 130 (143 for SIGTERM); nothing
-    is recorded, the tables close as `worker lost` (decision 7). A question to the target waits at most BOUND seconds,
-    and not past a signal (ask)."""
+    nothing in scope is due or loading, a table tried since it began counting as not due: each is tried once. `crashed`:
+    the cause of a run process that could not start or died before it claimed anything; `once` then starts no more, so
+    it cannot start processes forever, and answers the tables it did not try with that cause. Without `once`, SIGTERM
+    (Ctrl+Break on Windows) makes it start nothing new and return once its runs have ended (decision 33). SIGINT
+    (Ctrl+C), with or without `once`, and SIGTERM with `once`, kill the run processes, say so in one line and exit with
+    130 (143 for SIGTERM); nothing is recorded, the tables close as `worker lost` (decision 7). A question to the target
+    waits at most BOUND seconds, and not past a signal (ask)."""
     global WIDTH
     worker = f"{socket.gethostname()}:{os.getpid()}"
-    answers, runs, crashed = {}, {}, False  # runs: process -> what it said after its claim, None until then
-    said = []  # the cause of a crash before the claim last said: a cause that stays is said once, until a claim
+    answers, runs, crashed = {}, {}, None  # runs: process -> what it said after its claim, None until then
+    # the causes said of starts that failed and of run processes that died before their claim: each said once, until
+    # a round without either in which no run process waits for its claim, after a start since the last
+    spell, proven = set(), False
     ended = []  # runs that ended without an answer the worker takes: their row is read, the worker's reason recorded
     signal.signal(signal.SIGINT, lambda *_: HEARD.append(("Ctrl+C", 130)))
     lines = queue.Queue()  # what the run processes say, from one reader thread each
@@ -141,9 +158,9 @@ def loop(slots, source="", table="", once=False):
         for name in ("SIGTERM", "SIGBREAK"):  # Windows never delivers SIGTERM; Ctrl+Break is its stop signal
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), lambda *_: HEARD.append(None))
-    conn, started, requesting = None, once, bool(source)
+    conn, started, requesting, untried = None, once, bool(source), []
     since = ""  # when a `run` began, as the target's clock says: it tries each table once (decision 20)
-    stopped, down = False, None  # down: when the target became unreachable
+    stopped, down, held = False, None, False  # down: when the target became unreachable; held: an init's lock, said
     while True:
         # signals first: the next question may wait a minute for a silent target
         stopping, interrupted = None in HEARD, [h for h in HEARD if h]  # None: SIGTERM to `work`
@@ -177,9 +194,17 @@ def loop(slots, source="", table="", once=False):
             while ended:
                 answers[ended[0]["claimed"]] = record(conn, ended[0])
                 ended.pop(0)
+            # before the status view, which a step of init may lock too: the claims wait without a word otherwise
+            if held != (None in runs.values() and ask(sql, conn, INIT)[0][0]):
+                held = not held
+                if held:
+                    say("run processes are waiting for an init under way, which holds the schema _rowvioli: they claim "
+                        "once it has finished")
             claimable, busy, width, pausing, first = ask(sql, conn, CLAIMABLE_AND_BUSY, [source, table, since])[0]
             WIDTH = max(WIDTH, width)
             end_lost(conn, runs)
+            # here, so that a signal or a silent target while it is read ends `run` as at any question
+            untried = ask(sql, conn, UNTRIED, [source, table, since]) if once and crashed and not runs else []
             if down:
                 say(f"the target is reachable again after {time.monotonic() - down:.0f}s", "✔")
                 down = None
@@ -187,15 +212,26 @@ def loop(slots, source="", table="", once=False):
             if isinstance(e, Silent) and not e.args:  # a signal, handled above; the connection is left to its asker
                 conn = None
                 continue
-            elif isinstance(e, Silent) and (once or not started):
-                raise SystemExit(f"the target gave {e.args[0]}") from None
             elif once or not started:  # at the start the target's message, as every command gives it
-                try:  # a connection that still answers had another failure, said as the target says it
-                    if conn:
+                cause = f"the target gave {e.args[0]}" if isinstance(e, Silent) else "connection to the target lost"
+                lost = isinstance(e, Silent)
+                if conn and not lost:  # a connection that still answers had another failure, said as the target says it
+                    try:
                         ask(sql, conn, "SELECT 1")
-                except (adbc.Error, Silent):  # the driver says it in Postgres's words, `FATAL:  terminating ...`
-                    raise SystemExit("connection to the target lost") from None
-                raise
+                    except (adbc.Error, Silent):  # the driver says it in Postgres's words, `FATAL:  terminating ...`
+                        lost = True
+                if not lost:
+                    raise
+                if not (once and since):
+                    raise SystemExit(cause) from None
+                # `run` that began answers what it knows without the target: its runs in flight, and those whose row
+                # it could not read, failed with the cause; their run processes end with it, as `worker lost`
+                for claim in [*ended, *filter(None, runs.values())]:
+                    if "answer" not in claim:
+                        answers[claim["claimed"]] = {"status": "failed", "reason": claim.get("reason", cause)}
+                        say_answer(claim, answers[claim["claimed"]])
+                say(cause, "✘")
+                return answers, cause
             else:
                 if conn:
                     down = time.monotonic()
@@ -204,14 +240,17 @@ def loop(slots, source="", table="", once=False):
                         else reason.reason_line(reason.target_secrets(), e, "asking the target")), "⚠")
                 conn, claimable = None, 0
         if (once and not runs and (crashed or not busy)) or (stopping and not runs):
+            for (name,) in untried:
+                answers[name] = {"status": "failed", "reason": crashed}
+                say_answer({"claimed": name, "started": time.monotonic()}, answers[name])
             if conn:
                 conn.close()
             if once and not source and not answers and pausing:
                 say_waiting(pausing, first)
             return answers, crashed
         # a signal heard since the top, between two questions, starts nothing new either
-        crash = None
-        for _ in range(0 if HEARD or (once and crashed) else min(claimable, slots - len(runs))):
+        failed = None
+        for _ in range(starts := 0 if HEARD or (once and crashed) else min(claimable, slots - len(runs))):
             p = None
             try:
                 p = subprocess.Popen([sys.executable, "-m", "rowvioli.load", worker, source, table, since],
@@ -228,17 +267,33 @@ def loop(slots, source="", table="", once=False):
                 if p:  # nobody would read it: it ends before it claims, or as `worker lost`
                     with p:
                         p.kill()
-                crash = f"a run process could not start: {e}"
+                # by its errno: the file the system names (`: '/dev/null'`) or not, one limit is one cause
+                failed = "a run process could not start: " + (f"[Errno {e.errno}] {e.strerror}"
+                                                               if getattr(e, "errno", None) else str(e))
+                # EAGAIN (its words alike on Linux and macOS, its number not), or a thread of its pump
+                if re.search(r"Resource temporarily unavailable$|can't start new thread$", failed):
+                    failed += ": " + reason.LIMIT
+                elif getattr(e, "errno", None) == errno.EMFILE:
+                    failed += ": " + reason.NOFILE
                 break
             runs[p] = None
         # always: while a run process cannot start, those that run still speak, end and reach max_seconds
-        heard = listen(runs, answers, ended, 2, lines, said)
-        if crash := crash or heard:
-            if crash not in said:  # a cause that stays is said once, not with every run process
-                say(crash, "✘")
-            said[:], crashed = [crash], True
-            if not once:  # and the next run process starts after the usual two seconds
-                time.sleep(2)
+        heard = listen(runs, answers, ended, 2, lines)
+        # a cause that stays is said once, not with every run process. A limit that fails only some starts lets claims
+        # through: they do not end its spell. One limit is one cause, in the words of the process's start, of its
+        # thread's, or of a run process a signal ended before its claim while the limit holds (SIGABRT is said so)
+        for text, died in ((failed, False), (heard, True)):
+            cause = text and (reason.LIMIT if text.endswith(reason.LIMIT) or died and reason.LIMIT in spell
+                              and text.startswith("a run process ended by SIG") else text)
+            if cause and cause not in spell:
+                say(text, "✘")
+                spell.add(cause)
+        proven = not (failed or heard) and (proven or bool(starts))
+        if proven and None not in runs.values():
+            spell.clear()
+        crashed = crashed or failed or heard  # the first: `run` starts no more from there
+        if (failed or heard) and not once:  # and the next run process starts after the usual two seconds
+            time.sleep(2)
 
 
 def pump(p, lines):
@@ -267,11 +322,12 @@ def say_answer(claim, answer):
         say_run(claim, "failed", answer["reason"])
 
 
-def listen(runs, answers, ended, seconds, lines, said):
+def listen(runs, answers, ended, seconds, lines):
     """Reads what the run processes say, for `seconds` or until one ends, and asks a run that exceeds its
     `max_seconds` to end; one that has answered gets 5 seconds to end, then it is killed. A run that ended without an
-    answer the worker takes (it was asked, lost its target connection, or died) goes to `ended`, whose row tells.
-    Returns the line to say if one died before it claimed anything, with the cause it said; a claim empties `said`."""
+    answer the worker takes (it was asked, lost its target connection, or died) goes to `ended`, whose row tells; one
+    a signal ended, with the signal as its reason. Returns the line to say if one died before it claimed anything,
+    with the cause it said."""
     end = time.monotonic() + seconds
     while (now := time.monotonic()) < end:
         for p, claim in runs.items():
@@ -288,38 +344,60 @@ def listen(runs, answers, ended, seconds, lines, said):
         except queue.Empty:
             continue
         if line:
-            try:  # from its first brace: a library's print(..., end="") before the run took fd 1 glues its text to it
-                says = json.loads(line[max(line.find("{"), 0):])
-            except ValueError:
-                says = None
+            # a library's print(..., end="") before the run took fd 1 glues its text to it, braces too: from the last
+            # `{"` that reads, since inside the run's JSON a quote after a brace only opens an object
+            says = None
+            for start in reversed([m.start() for m in re.finditer(r'\{"', line)]):
+                with contextlib.suppress(ValueError):
+                    says = json.loads(line[start:])
+                    break
             # a line the worker does not know is skipped: a library's before the run took fd 1, a newer program's
             known = {"long", "status"} if runs[p] else {"error", "claimed"}  # after its claim, before it
             if not isinstance(says, dict) or not says.keys() & known:
                 continue
-            if "error" in says:  # before its claim
-                p.error = says["error"]
-            elif "claimed" in says:  # the clock for max_seconds starts here
-                runs[p] = says | {"deadline": time.monotonic() + says["max_seconds"], "started": time.monotonic()}
-                say_run(runs[p], "started", f"run {says['run']}")
-                said.clear()  # a cause before the claim that comes back is said again
-            elif "long" in says:  # a step of a change that may outlast max_seconds, or its end (decision 54)
-                runs[p]["long"] = says["long"]
-            elif says["status"] != "ok" and ("reason" in runs[p] or says["reason"] == "connection to the target lost"):
-                # asked by the worker, whose reason wins, or unable to record its own: its row tells once it has ended
-                runs[p].setdefault("reason", says["reason"])
-            else:
-                answers[says.pop("table")] = runs[p]["answer"] = says
-                say_answer(runs[p], says)
-            if "status" in says:  # its answer: 5 seconds to end
-                runs[p]["deadline"] = min(runs[p]["deadline"], time.monotonic() + 5)
+            try:  # a known key without a field the worker reads, a later format's, is skipped too: read before kept
+                if "error" in says and not runs[p]:  # before its claim
+                    p.error = says["error"]
+                elif "claimed" in says and not runs[p]:  # the clock for max_seconds starts here
+                    # one it cannot read, a later format's, bounds the run by the default rather than not at all
+                    bound = says.get("max_seconds")
+                    bound = bound if type(bound) in (int, float) else definition.DEFAULTS["max_seconds"]
+                    claim = says | {"max_seconds": bound, "deadline": time.monotonic() + bound,
+                                    "started": time.monotonic()}
+                    say_run(claim, "started", f"run {says['run']}")
+                    runs[p] = claim
+                elif "long" in says:  # a step of a change that may outlast max_seconds, or its end (decision 54)
+                    runs[p]["long"] = says["long"]
+                else:  # its answer: 5 seconds to end
+                    if says["status"] != "ok" and ("reason" in runs[p]
+                                                   or says["reason"] == "connection to the target lost"):
+                        # asked by the worker, whose reason wins, or unable to record its own: its row tells once
+                        # it ended
+                        runs[p].setdefault("reason", says["reason"])
+                    else:
+                        table = says.pop("table")
+                        say_answer(runs[p], says)
+                        answers[table] = runs[p]["answer"] = says
+                    runs[p]["deadline"] = min(runs[p]["deadline"], time.monotonic() + 5)
+            except KeyError:
+                pass
             continue
         p.wait()  # end of its output: the process has ended
         claim = runs.pop(p)
+        # a negative code is the signal that ended it: SIGABRT of Python that cannot start a thread, SIGKILL of the
+        # system out of memory. Only the worker sees it: a claim that finds the run's lock free says `worker lost`
+        how = next((f"by {s.name}" for s in signal.Signals if s == -p.returncode), f"with exit code {p.returncode}")
+        why = ("; the system ends a process so when memory runs out: give the worker more memory, or fewer slots"
+               if -p.returncode == getattr(signal, "SIGKILL", None) else "")  # none on Windows
         if claim and "answer" not in claim:  # asked, lost, or died after its claim (kill -9)
+            if p.returncode < 0:  # the worker's own kill after the grace comes with its reason, which stays
+                claim.setdefault("reason", f"the run process was ended {how}{why}")
             ended.append(claim)
         if claim is None and p.returncode != 0:
-            return f"a run process ended with exit code {p.returncode} before it claimed anything" + (
-                f": {p.error}" if hasattr(p, "error") else "")
+            said = f"a run process ended {how} before it claimed anything" + (
+                f": {p.error}" if hasattr(p, "error") else "") + why
+            return said + (f"; likely {reason.LIMIT}" if p.returncode == -signal.SIGABRT
+                           and not said.endswith(reason.LIMIT) else "")
         return None
     return None
 

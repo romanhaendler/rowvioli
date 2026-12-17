@@ -3,6 +3,7 @@ stream of batches whose schema follows the driver's column descriptions. The dri
 import re
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 try:
     import arrow_odbc
@@ -23,58 +24,92 @@ def read(connection, table, options):
     known_options("odbc", table, options)
     if not PLAIN.fullmatch(table):
         raise Exception(f"{table}: an odbc table name is dotted parts of letters, digits and underscores")
-    # shortcut: 1 MiB per text value, a longer one fails the run; when sources hold more, add an option
+    # shortcut: 1 MiB per text or binary value, a longer one fails the run; when sources hold more, add an option
     reader = arrow_odbc.read_arrow_batches_from_odbc(
-        "SELECT * FROM " + table, connection["string"],
-        max_bytes_per_batch=16 * 2**20, max_text_size=2**20, map_schema=read_as).into_pyarrow_record_batch_reader()
-    dates = {i for i, f in enumerate(reader.schema) if f.metadata == DATE}
-    schema = pa.schema([f.with_type(pa.date32()).remove_metadata() if i in dates else f
+        "SELECT * FROM " + table, connection["string"], max_bytes_per_batch=16 * 2**20, max_text_size=2**20,
+        max_binary_size=2**20, map_schema=read_as).into_pyarrow_record_batch_reader()
+    back = {i: pa.type_for_alias(f.metadata[AS].decode())
+            for i, f in enumerate(reader.schema) if AS in (f.metadata or {})}
+    schema = pa.schema([f.with_type(back[i]).remove_metadata() if i in back else f
                         for i, f in enumerate(reader.schema)])
 
     def rows():
         try:
             yield from reader
         except Exception as e:
-            raise without_value(e, table) from None
+            raise without_value(e, table, [f.name for f in schema if pa.types.is_time(f.type)]) from None
 
     def batches():
         for b in rows():
-            yield pa.record_batch([day(table, c, f.name) if i in dates else c
+            yield pa.record_batch([cast(table, c, back[i], f.name) if i in back else c
                                    for i, (c, f) in enumerate(zip(b.columns, schema))], schema=schema)
     return pa.RecordBatchReader.from_batches(schema, batches())
 
 
-# the mark of a date read as text, which read() casts back
-DATE = {b"rowvioli:date": b"text"}
+# the mark of a column read as another type, with the type read() casts it back to
+AS = b"rowvioli:as"
+# an integer is read a size wider, as the driver writes it: a driver describes an unsigned one as signed (psqlODBC an
+# oid, MariaDB's its unsigned smallint to bigint), or by the declared type (sqliteodbc an int that holds 64 bits, a
+# tinyint 200), which arrow-odbc wrapped
+WIDER = {pa.int8(): pa.int16(), pa.int16(): pa.int32(), pa.int32(): pa.int64(), pa.int64(): pa.decimal128(20, 0)}
 
 
 def read_as(schema):
     """Every float read as a double. arrow-odbc takes a float of a precision up to 24 for a single, and psqlODBC
     describes float8 with 17, its digits, so 1e300 arrived as Infinity; a double holds every single too, and the
-    schema says nothing more that would tell them apart. Every date read as its text, yyyy-mm-dd as ODBC writes it:
+    schema says nothing more that would tell them apart. Every date and time read as its text, as ODBC writes it:
     psqlODBC gives a date's infinity and -infinity as 0000-00-00, which arrived as a date struct of the day of the
-    run (ticket 17)."""
-    return pa.schema([f.with_type(pa.float64()) if pa.types.is_float32(f.type) else
-                      f.with_type(pa.string()).with_metadata(DATE) if pa.types.is_date32(f.type) else f for f in schema])
+    run (ticket 17), and Postgres' 24:00:00 and MariaDB's -01:00:00 arrived as 00:00:00. Every timestamp at least in
+    microseconds, and a fixed binary as one of any length: sqliteodbc describes a datetime with no fraction and gives
+    one, and MariaDB's driver a bit(8) as 8 bytes and gives one, which stopped arrow-odbc."""
+    def field(f):
+        if pa.types.is_float32(f.type):
+            return f.with_type(pa.float64())
+        if pa.types.is_timestamp(f.type) and f.type.unit in ("s", "ms"):
+            return f.with_type(pa.timestamp("us"))
+        if pa.types.is_fixed_size_binary(f.type):
+            return f.with_type(pa.binary())
+        if pa.types.is_time(f.type):  # the finest unit stays, the coarser ones become the target's, microseconds
+            return f.with_type(pa.string()).with_metadata({AS: "time64[ns]" if f.type.unit == "ns" else "time64[us]"})
+        if pa.types.is_date32(f.type) or f.type in WIDER:
+            return f.with_type(WIDER.get(f.type, pa.string())).with_metadata({AS: str(f.type)})
+        return f
+    return pa.schema([field(f) for f in schema])
 
 
-def day(table, column, name):
-    """A date read as text, as a date; one that is none fails naming the column, never the value."""
+def cast(table, column, to, name):
+    """A column read as another type, as its own; one with a value that type cannot hold fails naming the column,
+    never the value."""
     try:
-        return column.cast(pa.date32())
+        if pa.types.is_time(to):  # Arrow casts text to a timestamp, of a time within a day only, not to a time
+            column = pc.binary_join_element_wise("1970-01-01 ", column, "").cast(pa.timestamp("ns"))
+        return column.cast(to)
     except pa.ArrowInvalid:
-        raise Exception(f"{table}: column {name} has a date the driver gives as no date, as psqlODBC gives infinity "
-                        "and -infinity; cast it in a view of the source") from None
+        raise Exception(f"{table}: column {name} " + (
+            "has a date the driver gives as no date, as psqlODBC gives infinity and -infinity; cast it in a view of "
+            "the source" if pa.types.is_date(to) else "has a time the type time cannot hold, as a negative one or "
+            "one of 24 hours and more; cast it in a view of the source" if pa.types.is_time(to) else "has an integer "
+            "beyond the type the driver describes, as an unsigned one it describes as signed; cast it to a wider type "
+            "in a view of the source")) from None
 
 
-def without_value(e, table):
+def without_value(e, table, times=()):
     """Decision 54, item 8: a driver's record says its SQLSTATE, which decides in the reason; arrow-odbc's own text of
     a value it cannot hold in Arrow ends in the value (`Timestamp is not representable in arrow: 9999-12-31 ...`,
-    `Lossy representation of value: ...`), so only what comes before it stays, with the table."""
+    `Lossy representation of value: ...`), so only what comes before it stays, with the table. Its text of a value
+    longer than the buffer, which ends in the length, gets the way out, also for the `times` read as text: arrow-odbc
+    sizes the buffer of one by the precision the driver gives in SQLColAttribute, which no option changes, and
+    MariaDB's driver and sqliteodbc give 0 for a time with a fraction, which then does not fit."""
     if re.search(r"\bState: [^,]{5}, Native error: ", str(e)):
         return e
     first = re.sub(r"^External error: ", "", str(e).split("\n")[0])  # Arrow's word for an error of the stream
-    return Exception(f"{table}: {first.split(': ')[0].strip()}")
+    longer = "too large to be written into the allocated buffer" in first
+    return Exception(f"{table}: {first.split(': ')[0].strip()}" + (
+        "; a value is longer than the driver describes its column or than 1 MiB, leave it out or cut it in a view of "
+        "the source; for psqlODBC, remove ByteaAsLongVarBinary=0 from the connection string where it is set, under "
+        "which it describes a bytea as 255 bytes" if longer else "") + (
+        "; a time with a fraction is one where the driver describes the column without one, as MariaDB's and "
+        f"sqliteodbc do: cast {', '.join(times)} to text there" if longer and times else ""))
 
 
 def tables(connection):

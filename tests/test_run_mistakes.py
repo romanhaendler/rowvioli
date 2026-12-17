@@ -1,7 +1,10 @@
 """Mistakes named at run: key columns, types, pause, names, variables, reasons, pooler, schema (shakedown ticket 05)."""
+import os
+import random
 import subprocess
 
 import psycopg
+import psycopg.sql
 import pytest
 
 from conftest import HOST, _query, _url, until
@@ -9,6 +12,8 @@ from test_checks import MISSING, failed
 from test_rest import api, load, reason  # noqa: F401 (api is a fixture)
 from test_secrets import lab
 from test_run import apply, definition, erp, ok, run  # noqa: F401 (erp is a fixture)
+from rowvioli.definition import RESERVED
+from rowvioli.reason import plain
 
 
 # Arrow's decimal took none of these: NaN and Infinity failed the run, and 1.5e400 arrived as 0 with the run ok
@@ -84,21 +89,30 @@ def test_a_value_the_source_cannot_convert_stays_out_of_the_reason(erp, value, t
     assert value not in r.stdout + r.stderr
 
 
-def test_a_connector_s_text_typed_with_rowvioli_type_arrives_in_that_type(erp):
-    lab(erp, 'rows = ["{1,2}", "{{3}}", "[0:0]={4}"]\nmeta = { "rowvioli:type" = "integer[]" }')
+@pytest.mark.parametrize("type", ["integer[]", "INTEGER[]"])  # the target reads a name in capitals alike
+def test_a_connector_s_text_typed_with_rowvioli_type_arrives_in_that_type(erp, type):
+    lab(erp, f'rows = ["{{1,2}}", "{{{{3}}}}", "[0:0]={{4}}"]\nmeta = {{ "rowvioli:type" = "{type}" }}')
     ok(erp, "lab")
     assert erp.target("select n::text from raw_lab.numbers order by 1") == [("[0:0]={4}",), ("{1,2}",), ("{{3}}",)]
     assert erp.target("select pg_typeof(n)::text from raw_lab.numbers limit 1") == [("integer[]",)]
 
 
-def test_a_text_that_does_not_cast_to_its_rowvioli_type_fails_naming_the_column_and_not_the_value(erp):
-    lab(erp, 'rows = ["1", "4000000000"]\nmeta = { "rowvioli:type" = "integer" }')
+@pytest.mark.parametrize("value, type, state", [("4000000000", "integer", "22003"), ("a & | Secret5", "tsquery", "42601"),
+                                               ("secret6.nowhere", "regclass", "42P01")])
+def test_a_text_that_does_not_cast_to_its_rowvioli_type_fails_naming_the_column_and_not_the_value(erp, value, type,
+                                                                                                state):
+    lab(erp, f'rows = ["1", "{value}"]\nmeta = {{ "rowvioli:type" = "{type}" }}')  # the target casts, not the source
     r = erp.run("run", "lab")
     assert r.returncode == 1
+    # from Postgres 16 asked before the cast, which raises nothing, so the value stays out of the server log too
+    asked = erp.target("select current_setting('server_version_num')::int >= 160000")[0][0]
     assert erp.target("select reason from _rowvioli.runs") == [
-        ("numbers: column n has a value that does not cast to integer, the type the connector gives it (SQLSTATE "
-         "22003); cast it to text in a view of the source",)]
-    assert "4000000000" not in r.stdout + r.stderr
+        (f"numbers: column n has a value that the target does not cast to {type}, the type the connector gives it"
+         f"{'' if asked else f' (SQLSTATE {state})'}; cast it to text in a view of the source",)]
+    assert value not in r.stdout + r.stderr
+    if asked:
+        assert value not in subprocess.run(["docker", "logs", os.environ["ROWVIOLI_TEST_SERVERS"].split(",")[1]],
+                                           capture_output=True, text=True).stderr
 
 
 @pytest.mark.parametrize("meta, said", [
@@ -107,19 +121,36 @@ def test_a_text_that_does_not_cast_to_its_rowvioli_type_fails_naming_the_column_
     # a modifier but numeric's would cut or round a text without an error
     ('"rowvioli:type" = "varchar(5)"', "rowvioli:type"), ('"rowvioli:type" = "bit(3)"', "rowvioli:type"),
     ('"rowvioli:type" = "timestamp(0)"', "rowvioli:type"), ('"rowvioli:type" = "varchar(5)[]"', "rowvioli:type"),
-    ('"rowvioli:infinity" = "true"', "rowvioli:infinity")])
+    ('"rowvioli:infinity" = "true"', "rowvioli:infinity"),
+    # a type without an equality loaded once, and every later run failed comparing it
+    ('"rowvioli:type" = "json"', "equality"), ('"rowvioli:type" = "point[]"', "equality"),
+    ('"rowvioli:type" = "xml"', "equality"),
+    # any other value was taken for false: the mirror held 294247-01-10 for infinity
+    ('"rowvioli:infinity" = "yes"', "value"), ('"rowvioli:infinity" = "TRUE"', "value")])
 def test_contract_metadata_a_column_cannot_take_fails_the_run_naming_connector_and_column(erp, meta, said):
     rows = "[1, 2]" if meta.endswith('= "integer"') or "infinity" in meta else '["1", "2"]'  # integer: no text
     lab(erp, f"rows = {rows}\nmeta = {{ {meta} }}")
-    assert failed(erp, "lab") == (
-        'connector "testing" gives column n a rowvioli:type that the contract does not allow: the name of a type of '
-        'the target, such as "numeric(10,2)" or "inet[]", for a column of text' if said == "rowvioli:type" else
-        'connector "testing" marks column n with rowvioli:infinity, which the contract allows for a timestamp only')
+    given = meta.split(" = ")[1]
+    assert failed(erp, "lab") == {
+        "rowvioli:type": f'connector "testing" gives column n the rowvioli:type {given}, which the contract does not '
+                         'allow: the name of a type of the target, such as "numeric(10,2)" or "inet[]", for a column '
+                         "of text",
+        "equality": f'connector "testing" gives column n the rowvioli:type {given}, a type without an equality, which '
+                    "a run needs to compare the rows: name one that has it, such as jsonb for json, or text",
+        "value": f'connector "testing" marks column n with rowvioli:infinity = {given}, which the contract does not '
+                 'allow: "true", or "false" for none',
+        "rowvioli:infinity": 'connector "testing" marks column n with rowvioli:infinity, which the contract allows '
+                             "for a timestamp only"}[said]
 
 
 def test_a_table_the_source_does_not_have_is_said_in_the_programs_own_words(erp):  # ticket 17, L2, G2
     apply(erp, definition(erp, '"public.customers2" = {}\n'))  # misspelt, which apply cannot know
     assert failed(erp) == MISSING.format(table="public.customers2", state="42P01")
+
+
+def test_a_schema_the_source_does_not_have_is_said_in_the_programs_own_words(erp):  # as in 0.10.0
+    apply(erp, definition(erp, '\'"pubilc".customers\' = {}\n'))  # a quoted schema, misspelt
+    assert failed(erp) == MISSING.format(table='"pubilc".customers', state="3F000")
 
 
 def test_a_failed_rest_path_stays_in_the_reason(api):
@@ -260,13 +291,14 @@ def test_a_command_that_finds_no_second_connection_to_spare_is_not_refused_for_i
 
 def test_a_worker_without_create_on_the_database_loads_into_a_precreated_schema(erp):
     db = erp.target_url.rsplit("/", 1)[1]
-    for statement in ("create schema raw_erp", "create role loader login password 'x'",
-                      "grant all on schema _rowvioli, raw_erp to loader",
-                      "grant all on all tables in schema _rowvioli to loader",
-                      "grant all on all sequences in schema _rowvioli to loader",
+    loader = f"loader_{db}"  # roles belong to the cluster: its own name
+    for statement in ("create schema raw_erp", f"create role {loader} login password 'x'",
+                      f"grant all on schema _rowvioli, raw_erp to {loader}",
+                      f"grant all on all tables in schema _rowvioli to {loader}",
+                      f"grant all on all sequences in schema _rowvioli to {loader}",
                       "revoke create on schema public from public", f"revoke create on database {db} from public"):
         erp.target(statement)
-    url = erp.target_url.replace("postgres:harness-pw-7@", "loader:x@")
+    url = erp.target_url.replace("postgres:harness-pw-7@", f"{loader}:x@")
     r = erp.run("run", env={"ROWVIOLI_TARGET_URL": url})
     assert r.returncode == 0, r.stdout + r.stderr
     assert erp.target("select count(*) from raw_erp.customers") == [(3,)]
@@ -328,6 +360,42 @@ def test_a_renamed_table_is_new_again_without_age_or_old_reason_and_a_failure_wa
     failed(erp)
     assert erp.target("select attempts, due_at > now() + interval '30 seconds', due_at <= now() + interval '61 seconds' "
                       "from _rowvioli.status where source_table = 'public.gone'") == [(1, True, True)]
+
+
+def names(count, seed):
+    """Column names a source may have, at random but the same in every run: quotes, backslashes, line breaks, tabs,
+    and what looks like a Unicode escape, a non-BMP character, one 63 bytes long, the review's own."""
+    pick = random.Random(seed)
+    alphabet = ["a", "b", "Z", "0", "4", "+", '"', "'", "\\", " ", "\n", "\t", ";", "$", "?", "\U0001F600"]
+    found = {"x" * 59 + "\U0001F600", 'a\nb"\\0041\\+000041x', 'a"b', "\\0041"}
+    while len(found) < count:
+        name = "".join(pick.choice(alphabet) for _ in range(pick.randint(1, 12)))
+        if name.strip() and name not in ("id", *RESERVED):
+            found.add(name)
+    return sorted(found)
+
+
+# the review's two, and 200 more in four tables: a name's quotes in the prose shifted the pairing where they were odd
+@pytest.mark.parametrize("gone", [['a\nb"\\0041\\+000041x', "q'$$"], *(names(50, seed) for seed in range(4))])
+def test_the_statement_a_stop_gives_drops_exactly_the_columns_it_names_whatever_their_names(erp, gone):
+    # a security review: a name with a line break, a quote and a backslash together named another column in the
+    # statement, since quotes were paired over the whole reason, where a name in the prose stands without them
+    # a column under the name the reason shows in its prose, ? for a character that does not show: it stays
+    shown = sorted({plain(n) for n in gone} - set(gone))
+    quoted = [psycopg.sql.Identifier(n).as_string(None) for n in [*gone, *shown]]
+    erp.source(f"create table odd (id int primary key, {', '.join(f'{q} int' for q in quoted)})")
+    erp.source("insert into odd (id) values (1)")
+    apply(erp, definition(erp, '"public.odd" = { key = ["id"], log = false }\n'))
+    ok(erp)
+    erp.source("alter table odd " + ", ".join(f"drop column {q}" for q in quoted[:len(gone)]))
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    statement = failed(erp).rpartition(": ")[2]  # as a person pastes it
+    erp.target(statement)
+    assert sorted(c for (c,) in erp.target("select attname::text from pg_attribute where attrelid = "
+                                           "'raw_erp.odd'::regclass and attnum > 0 and not attisdropped")) \
+        == sorted(["id", *shown])
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
 
 
 def test_a_request_survives_the_rename(erp):

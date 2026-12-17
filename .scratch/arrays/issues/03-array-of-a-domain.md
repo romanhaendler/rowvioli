@@ -1,6 +1,6 @@
 # An array of a domain over numeric goes the driver's way
 
-Status: needs-triage
+Status: resolved (in 0.10.1)
 
 The `postgres` connector reads an array through text where the driver's list has an item type it knows, and a
 `numeric[]` by the driver's name. An array of a domain over `numeric` is neither: it is read as the driver's
