@@ -68,5 +68,5 @@ Answer of `run` on stdout:
 | Exit code | Meaning |
 |---|---|
 | 0 | No table failed. |
-| 1 | At least one table failed. The other tables are published. A run process that could not start or ended before it claimed a table stops `run` from starting more: each table it did not try is answered as failed with that cause as its reason. |
+| 1 | At least one table failed. The other tables are published. A run process that could not start or ended before it claimed a table stops `run` from starting more: each table it did not try is answered as failed with the first such cause as its reason. |
 | 130 | Ctrl+C: the run processes are ended, one line on stderr says so, nothing is on stdout. |

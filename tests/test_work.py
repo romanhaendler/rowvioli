@@ -632,6 +632,87 @@ def test_a_run_process_that_cannot_start_is_said_once_as_a_crash(ready, command)
                    for t in ("customers", "orders")), err
 
 
+def failing_starts(rv, who, code):
+    """PYTHONPATH with a sitecustomize.py in which `code` replaces subprocess.Popen in the process of `rowvioli <who>`:
+    the worker's starts of run processes, as under a limit of processes or open files."""
+    (rv.dir / "site").mkdir()
+    (rv.dir / "site" / "sitecustomize.py").write_text(
+        f"import subprocess, sys\nif {who!r} in sys.orig_argv:\n    real, started = subprocess.Popen, []\n"
+        + "".join(f"    {line}\n" for line in code.strip().split("\n")))
+    return {"PYTHONPATH": str(rv.dir / "site")}
+
+
+@pytest.mark.parametrize("signum, code, name", [(signal.SIGINT, 130, "Ctrl+C"), (signal.SIGTERM, 143, "SIGTERM")])
+def test_a_signal_while_run_reads_the_tables_it_never_tried_ends_it_as_at_any_question(ready, signum, code, name):
+    two_tables(ready)
+    env = failing_starts(ready, "run", """
+def popen(*args, **kwargs):
+    raise OSError(11, 'Resource temporarily unavailable')
+subprocess.Popen = popen
+import rowvioli.work as w  # its read of the tables it never tried waits, as a slow target does
+w.UNTRIED = w.UNTRIED.replace('ORDER BY', 'AND (SELECT true FROM pg_sleep(8)) ORDER BY')""")
+    worker = ready.start("run", env=env)
+    until(lambda: ready.target("select 1 from pg_stat_activity where datname = current_database() and query like "
+                               "'%pg_sleep(8)%' and pid <> pg_backend_pid()"))
+    worker.send_signal(signum)
+    assert worker.wait(timeout=10) == code
+    err = worker.stderr.read()
+    assert "Traceback" not in err and err.strip().endswith(f"stopped by {name}, 0 runs ended"), err
+
+
+def test_starts_that_fail_on_one_limit_with_and_without_a_file_name_are_one_cause(ready):
+    two_tables(ready)
+    env = failing_starts(ready, "work", """
+def popen(*args, **kwargs):
+    started.append(1)  # the system names the file of the descriptor it could not open, or none
+    raise OSError(24, 'Too many open files', *(['/dev/null'] if len(started) % 2 else []))
+subprocess.Popen = popen""")
+    worker = ready.start("work", env=env)
+    lines = said(worker)
+    until(lambda: any(" started with " in line for line in lines))
+    time.sleep(9)  # shortcut: a time, not a condition: about three rounds of starts, and the later must say nothing
+    worker.send_signal(signal.SIGTERM)
+    assert worker.wait(timeout=20) == 0
+    crashes = [line for line in lines if "could not start" in line]
+    assert len(crashes) == 1 and "[Errno 24] Too many open files" in crashes[0] and "/dev/null" not in crashes[0], lines
+
+
+def test_a_start_that_fails_and_a_run_process_that_dies_before_its_claim_in_one_round_are_both_said(ready):
+    two_tables(ready)
+    ready.target("alter table _rowvioli.runs add constraint broken check (false) not valid")  # it dies at its claim
+    env = failing_starts(ready, "run", """
+def popen(*args, **kwargs):
+    if started:
+        raise OSError(11, 'Resource temporarily unavailable')
+    started.append(1)
+    return real(*args, **kwargs)
+subprocess.Popen = popen""")
+    r = ready.run("run", "--slots", "4", env=env, timeout=30)
+    assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
+    cause = "a run process could not start: [Errno 11] Resource temporarily unavailable"
+    assert r.stderr.count(f"✘ {cause}") == 1, r.stderr
+    assert r.stderr.count("✘ a run process ended with exit code 1 before it claimed anything: new row") == 1, r.stderr
+    # the first cause, which stopped it starting more
+    assert json.loads(r.stdout)["tables"] == {t: {"status": "failed", "reason": cause}
+                                              for t in ("raw_erp.customers", "raw_erp.orders")}, r.stderr
+
+
+# a later format's claim, as a worker of the older version reads it: its run is still supervised and its answer taken
+@pytest.mark.parametrize("claim", ["{k: v for k, v in o.items() if k != 'max_seconds'}",
+                                   "o | {'max_seconds': str(o['max_seconds'])}"])
+def test_a_claim_whose_max_seconds_the_worker_cannot_read_is_taken_with_the_default(ready, claim):
+    two_tables(ready)
+    ready.source("insert into customers values (1)")
+    env = site(ready, f"import json; d = json.dumps; json.dumps = lambda o, **k: d({claim} if 'claimed' in o else o, "
+                      "**k)")
+    r = ready.run("run", env=env)
+    assert r.returncode == 0 and "Traceback" not in r.stderr, r.stderr
+    assert json.loads(r.stdout)["tables"] == {
+        "raw_erp.customers": {"status": "ok", "inserted": 1, "updated": 0, "deleted": 0},
+        "raw_erp.orders": {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}}, r.stderr
+    assert all(re.search(rf"▶ raw_erp\.{t} +started ", r.stderr) for t in ("customers", "orders")), r.stderr
+
+
 def at_most_two_runs(rv):
     """PYTHONPATH that lets the worker start a run process only while fewer than two of its run processes live, as
     a limit of processes or open files does that fails only some starts."""

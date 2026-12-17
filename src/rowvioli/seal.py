@@ -1,4 +1,5 @@
 """The worker key pair and sealed connections (libsodium sealed box, decisions 15 and 26)."""
+import contextlib
 import hashlib
 import json
 import os
@@ -16,18 +17,19 @@ def new_key():
             raise SystemExit(f"{path} exists, not overwriting it" + (  # reached only without worker.key
                 "; if worker.key is lost, remove worker.pub, run `rowvioli key new` again and then `rowvioli apply`, "
                 "which seals every connection anew" if path == "worker.pub" else ""))
-    key = PrivateKey.generate()
-    path = "worker.key"
+    key, created = PrivateKey.generate(), []
     try:
-        # O_EXCL: a file created meanwhile is not overwritten either
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
-            f.write(key.encode(Base64Encoder) + b"\n")
-        path = "worker.pub"
-        with open(path, "xb") as f:
-            f.write(key.public_key.encode(Base64Encoder) + b"\n")
+        for path, data, mode in (("worker.key", key.encode(Base64Encoder), 0o600),
+                                 ("worker.pub", key.public_key.encode(Base64Encoder), 0o666)):
+            # O_EXCL: a file created meanwhile is not overwritten either
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            created.append(path)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data + b"\n")
     except OSError as e:
-        if path == "worker.pub":  # both or neither: a worker.key left alone would stop the next call
-            os.remove("worker.key")
+        for done in created:  # both whole or neither: a part left behind would stop the next call
+            with contextlib.suppress(OSError):
+                os.remove(done)
         raise SystemExit(f"{os.path.abspath(path)}: {e.strerror}")
 
 

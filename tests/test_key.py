@@ -1,7 +1,11 @@
 import os
+import resource
+import signal
 import stat
+import subprocess
 
 import pytest
+from conftest import ROWVIOLI
 
 
 def test_key_new_writes_a_private_key_with_mode_600_and_a_public_key(rv):
@@ -34,6 +38,16 @@ def test_key_new_that_cannot_write_worker_pub_leaves_no_worker_key_behind(rv):
         r = rv.run("key", "new")
         assert r.returncode == 1 and r.stderr.strip() == f"{rv.dir / 'worker.pub'}: File exists", r.stderr
         assert not (rv.dir / "worker.key").exists()
+
+
+def test_key_new_that_cannot_write_worker_key_whole_leaves_no_part_of_it(rv):
+    def limit():  # files of at most 10 bytes: the write fails, past its creation
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (10, 10))
+    r = subprocess.run([ROWVIOLI, "key", "new"], cwd=rv.dir, env=rv._env(None), capture_output=True, text=True,
+                       timeout=60, preexec_fn=limit)
+    assert r.returncode == 1 and r.stderr.strip() == f"{rv.dir / 'worker.key'}: File too large", r.stderr
+    assert not (rv.dir / "worker.key").exists() and not (rv.dir / "worker.pub").exists()
 
 
 def test_key_new_twice_gives_different_pairs(rv):

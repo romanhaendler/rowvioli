@@ -148,7 +148,7 @@ def loop(slots, source="", table="", once=False):
         for name in ("SIGTERM", "SIGBREAK"):  # Windows never delivers SIGTERM; Ctrl+Break is its stop signal
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), lambda *_: HEARD.append(None))
-    conn, started, requesting = None, once, bool(source)
+    conn, started, requesting, untried = None, once, bool(source), []
     since = ""  # when a `run` began, as the target's clock says: it tries each table once (decision 20)
     stopped, down = False, None  # down: when the target became unreachable
     while True:
@@ -187,6 +187,8 @@ def loop(slots, source="", table="", once=False):
             claimable, busy, width, pausing, first = ask(sql, conn, CLAIMABLE_AND_BUSY, [source, table, since])[0]
             WIDTH = max(WIDTH, width)
             end_lost(conn, runs)
+            # here, so that a signal or a silent target while it is read ends `run` as at any question
+            untried = ask(sql, conn, UNTRIED, [source, table, since]) if once and crashed and not runs else []
             if down:
                 say(f"the target is reachable again after {time.monotonic() - down:.0f}s", "✔")
                 down = None
@@ -211,9 +213,9 @@ def loop(slots, source="", table="", once=False):
                         else reason.reason_line(reason.target_secrets(), e, "asking the target")), "⚠")
                 conn, claimable = None, 0
         if (once and not runs and (crashed or not busy)) or (stopping and not runs):
-            for (untried,) in ask(sql, conn, UNTRIED, [source, table, since]) if once and crashed else []:
-                answers[untried] = {"status": "failed", "reason": crashed}
-                say_answer({"claimed": untried, "started": time.monotonic()}, answers[untried])
+            for (name,) in untried:
+                answers[name] = {"status": "failed", "reason": crashed}
+                say_answer({"claimed": name, "started": time.monotonic()}, answers[name])
             if conn:
                 conn.close()
             if once and not source and not answers and pausing:
@@ -238,23 +240,24 @@ def loop(slots, source="", table="", once=False):
                 if p:  # nobody would read it: it ends before it claims, or as `worker lost`
                     with p:
                         p.kill()
-                failed = f"a run process could not start: {e}"
+                # by its errno: the file the system names (`: '/dev/null'`) or not, one limit is one cause
+                failed = "a run process could not start: " + (f"[Errno {e.errno}] {e.strerror}"
+                                                               if getattr(e, "errno", None) else str(e))
                 break
             runs[p] = None
         # always: while a run process cannot start, those that run still speak, end and reach max_seconds
         heard = listen(runs, answers, ended, 2, lines, said)
-        if starts and not failed:  # a limit that fails only some starts lets claims through: they do not end its spell
-            unstarted = None
-        if crash := failed or heard:
-            if crash not in (unstarted, *said):  # a cause that stays is said once, not with every run process
-                say(crash, "✘")
-            if failed:
-                unstarted = failed
-            else:
-                said[:] = [heard]
-            crashed = crash
-            if not once:  # and the next run process starts after the usual two seconds
-                time.sleep(2)
+        # a cause that stays is said once, not with every run process. A limit that fails only some starts lets claims
+        # through: they do not end its spell, a round in which every start succeeded does
+        if failed and failed != unstarted:
+            say(failed, "✘")
+        if heard and heard not in said:
+            say(heard, "✘")
+            said[:] = [heard]
+        unstarted = failed or (None if starts else unstarted)
+        crashed = crashed or failed or heard  # the first: `run` starts no more from there
+        if (failed or heard) and not once:  # and the next run process starts after the usual two seconds
+            time.sleep(2)
 
 
 def pump(p, lines):
@@ -319,7 +322,11 @@ def listen(runs, answers, ended, seconds, lines, said):
                 if "error" in says:  # before its claim
                     p.error = says["error"]
                 elif "claimed" in says:  # the clock for max_seconds starts here
-                    claim = says | {"deadline": time.monotonic() + says["max_seconds"], "started": time.monotonic()}
+                    # one it cannot read, a later format's, bounds the run by the default rather than not at all
+                    bound = says.get("max_seconds")
+                    bound = bound if type(bound) in (int, float) else definition.DEFAULTS["max_seconds"]
+                    claim = says | {"max_seconds": bound, "deadline": time.monotonic() + bound,
+                                    "started": time.monotonic()}
                     say_run(claim, "started", f"run {says['run']}")
                     runs[p] = claim
                     said.clear()  # a cause before the claim that comes back is said again
