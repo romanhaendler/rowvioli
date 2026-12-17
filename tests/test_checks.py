@@ -4,6 +4,7 @@ import time
 
 import psycopg
 import pytest
+from rowvioli.definition import RESERVED
 
 from test_run import apply, definition, erp, ok, rows, run  # noqa: F401 (erp is a fixture)
 
@@ -43,8 +44,8 @@ MISSING = ("an object the statement reading {table} names does not exist (SQLSTA
     ("alter table customers alter customer_no type text", "column customer_no has changed its type from integer to "
      "text, a type of another family in the key, so a row before cannot be told from one after: give the table "
      "another target_table"),  # cases C8
-    ("alter table customers add column _op text", "column _op is a name of the change log"),
-    ("alter table customers add column _run int", "column _run is a name of the change log"),
+    *((f"alter table customers add column {name} text", f"column {name} is a name of the change log")
+      for name in RESERVED),  # every one the change log and the history view carry
 ])
 def test_a_check_fails_the_run_and_leaves_the_mirror_unchanged(erp, change, expected):
     ok(erp)
@@ -116,6 +117,17 @@ def test_a_change_log_this_run_would_not_write_is_told_before_a_column_gone_from
         erp.target(way)
     erp.target("update _rowvioli.tables set requested_at = now()")
     ok(erp)
+
+
+def test_a_stop_is_said_whole_however_long_its_way_out_is(erp):
+    # the program's own reason is not cut at 1,000 characters as a driver's is: its way out is a statement to paste
+    erp.source(f"create table wide (id int primary key, {', '.join(f'c{i} int' for i in range(60))})")
+    apply(erp, definition(erp, '"public.wide" = { key = ["id"], log = false }\n'))
+    ok(erp)
+    erp.source(f"alter table wide {', '.join(f'drop column c{i}' for i in range(60))}")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    reason = failed(erp)
+    assert len(reason) > 1000 and reason.endswith('DROP COLUMN "c59"'), reason
 
 
 @pytest.mark.parametrize("mirror", [False, True])

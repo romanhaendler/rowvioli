@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pty
+import queue
 import re
 import select
 import signal
@@ -17,7 +18,8 @@ import uuid
 
 import psycopg
 import pytest
-from rowvioli import work
+from rowvioli import definition, work
+from rowvioli.target import SCHEMA_VERSION
 from conftest import HOST, IMAGE, ROWVIOLI, _query, _wait, one_run, until
 from test_run import apply, let_go, ok, run
 
@@ -592,10 +594,13 @@ def two_tables(rv):
 
 def test_a_run_process_that_does_not_exit_after_its_answer_is_killed_and_frees_its_slot(ready):
     two_tables(ready)
-    # a library that leaves a thread behind keeps the process alive after its answer
-    env = site(ready, "import threading, time; threading.Thread(target=time.sleep, args=(3600,)).start()")
+    # a library whose handler at exit hangs keeps the process alive after its answer; it notes being asked to end
+    asked = ready.dir / "asked"
+    env = site(ready, "import atexit, pathlib, signal, time; atexit.register(lambda: (signal.signal(signal.SIGINT, "
+                      f"lambda *_: pathlib.Path({str(asked)!r}).touch()), time.sleep(3600)))")
     r = ready.run("run", "--slots", "1", env=env, timeout=40)
     assert r.returncode == 0, r.stderr
+    assert not asked.exists()  # killed after its 5 seconds, not asked as a run past its max_seconds
     assert json.loads(r.stdout)["tables"] == {t: {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
                                               for t in ("raw_erp.customers", "raw_erp.orders")}
     assert r.stderr.count(" ok ") == 2 and "failed" not in r.stderr, r.stderr  # each answer once
@@ -637,25 +642,24 @@ def test_a_run_whose_answer_the_worker_does_not_know_gets_the_answer_of_its_row(
     assert re.search(rf"✘ raw_erp\.orders +failed +\d+\.\ds  {re.escape(reason)}", r.stderr), r.stderr
 
 
-@pytest.mark.parametrize("command", ["run", "work"])
-def test_a_run_process_that_cannot_start_is_said_once_as_a_crash(ready, command):
+def test_a_run_process_that_cannot_start_is_said_once_as_a_crash(ready):
+    # under `work` the same cause is said once too: test_starts_that_fail_on_one_limit_with_and_without_a_file_name...
     two_tables(ready)
-    if command == "run":  # it starts no more and exits 1
-        r = ready.run("run", "--slots", "4", open_files=10, timeout=20)
-        assert r.returncode == 1
-        err = r.stderr
-    else:  # it goes on
-        with pytest.raises(subprocess.TimeoutExpired) as e:
-            ready.run("work", "--slots", "4", open_files=10, timeout=8)
-        err = e.value.stderr.decode()  # bytes, what it had said by then
-    assert "Traceback" not in err, err
-    assert err.count("✘ a run process could not start: [Errno 24] Too many open files") == 1, err
-    if command == "run":  # the tables it never tried fail with the cause, in its lines and its answer
-        cause = "a run process could not start: [Errno 24] Too many open files"
-        assert json.loads(r.stdout)["tables"] == {t: {"status": "failed", "reason": cause}
-                                                  for t in ("raw_erp.customers", "raw_erp.orders")}, err
-        assert all(re.search(rf"✘ raw_erp\.{t} +failed +0\.0s  {re.escape(cause)}", err)
-                   for t in ("customers", "orders")), err
+    r = ready.run("run", "--slots", "4", open_files=10, timeout=20)  # it starts no more and exits 1
+    assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
+    cause = "a run process could not start: [Errno 24] Too many open files"
+    assert r.stderr.count(f"✘ {cause}") == 1, r.stderr
+    # the tables it never tried fail with the cause, in its lines and its answer
+    assert json.loads(r.stdout)["tables"] == {t: {"status": "failed", "reason": cause}
+                                              for t in ("raw_erp.customers", "raw_erp.orders")}, r.stderr
+    assert all(re.search(rf"✘ raw_erp\.{t} +failed +0\.0s  {re.escape(cause)}", r.stderr)
+               for t in ("customers", "orders")), r.stderr
+
+
+NO_START = """
+def popen(*args, **kwargs):
+    raise OSError(11, 'Resource temporarily unavailable')
+subprocess.Popen = popen"""
 
 
 def failing_starts(rv, who, code):
@@ -793,8 +797,81 @@ def test_work_reads_its_runs_while_a_run_process_cannot_start_and_starts_one_aga
     until(lambda: any("✘ a run process could not start: [Errno 11]" in line for line in lines))
     failing.unlink()
     until(lambda: ready.target("select count(*) from _rowvioli.status where status = 'ok'") == [(2,)])
+    failing.touch()  # after a round in which every start succeeded, the cause that comes back is said again
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    until(lambda: sum("✘ a run process could not start: [Errno 11]" in line for line in lines) == 2, timeout=20)
     worker.send_signal(signal.SIGTERM)
     assert worker.wait(timeout=20) == 0
+
+
+def test_a_start_that_fails_again_after_rounds_without_a_start_is_not_said_again(ready):
+    ready.source("create table customers (id int primary key)")
+    apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
+    ok(ready)  # due again only when requested
+    env = failing_starts(ready, "work", NO_START)
+    worker = ready.start("work", env=env)
+    lines = said(worker)
+    until(lambda: any(" started with " in line for line in lines))
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    until(lambda: any("could not start" in line for line in lines))
+    ready.target("update _rowvioli.tables set requested_at = null")  # nothing due: rounds that start nothing
+    time.sleep(5)  # shortcut: a time, not a condition: a round or two without a start, which end no spell
+    ready.target("update _rowvioli.tables set requested_at = now()")
+    time.sleep(5)  # shortcut: a time, not a condition: rounds in which the start fails again
+    worker.send_signal(signal.SIGTERM)
+    assert worker.wait(timeout=20) == 0
+    assert sum("could not start" in line for line in lines) == 1, lines
+
+
+def slow_tables(rv, names, settings=""):
+    """Tables of a source view each, whose one row takes 3 seconds to read."""
+    for name in names:
+        slow(rv, name, 1, 3)
+    apply(rv, source(rv, "erp", "", "\n".join(f'"public.{n}" = {{ key = ["id"]{settings} }}' for n in names)))
+
+
+def second_start_fails(rv):
+    return failing_starts(rv, "run", """
+def popen(*args, **kwargs):
+    started.append(1)
+    if len(started) == 2:
+        raise OSError(11, 'Resource temporarily unavailable')
+    return real(*args, **kwargs)
+subprocess.Popen = popen""")
+
+
+def test_run_starts_no_run_process_after_one_could_not_start_while_another_runs(ready):
+    slow_tables(ready, ["a", "b", "c"])
+    r = ready.run("run", "--slots", "2", env=second_start_fails(ready), timeout=30)
+    # the first loads, the two it did not start fail with the cause, though a slot was free while the first ran
+    statuses = sorted(answer["status"] for answer in json.loads(r.stdout)["tables"].values())
+    assert statuses == ["failed", "failed", "ok"], r.stderr
+
+
+def test_run_does_not_fail_a_table_it_loaded_that_is_due_again_when_a_start_failed(ready):
+    slow_tables(ready, ["a", "b"], ', max_age = "1s"')  # due again by the end of its run
+    r = ready.run("run", "--slots", "2", env=second_start_fails(ready), timeout=30)
+    statuses = sorted(answer["status"] for answer in json.loads(r.stdout)["tables"].values())
+    assert statuses == ["failed", "ok"], r.stderr
+
+
+def test_run_does_not_fail_a_table_another_worker_is_loading_when_a_start_failed(ready):
+    two_tables(ready)
+    with psycopg.connect(ready.target_url, autocommit=True) as other:  # its lock, as a run of another worker holds it
+        other.execute("select pg_advisory_lock(source_id, id) from _rowvioli.status "
+                      "where target_table = 'raw_erp.orders'")
+        r = ready.run("run", env=failing_starts(ready, "run", NO_START), timeout=30)
+    assert list(json.loads(r.stdout)["tables"]) == ["raw_erp.customers"], r.stderr
+
+
+def test_a_claim_whose_max_seconds_the_worker_cannot_read_is_bounded_by_the_default(monkeypatch):
+    monkeypatch.setattr(work, "say_run", lambda *_: None)
+    p, lines, runs = object(), queue.Queue(), {}
+    runs[p] = None
+    lines.put((p, json.dumps({"claimed": "raw_erp.t", "run": 1, "max_seconds": "60"})))
+    work.listen(runs, {}, [], 0.1, lines, [])
+    bound = definition.DEFAULTS["max_seconds"]
+    assert runs[p]["max_seconds"] == bound and 0 < runs[p]["deadline"] - time.monotonic() <= bound, runs[p]
 
 
 def test_a_run_process_whose_target_the_program_refuses_says_why_before_its_claim(ready):  # ticket 15, I1
@@ -804,10 +881,12 @@ def test_a_run_process_whose_target_the_program_refuses_says_why_before_its_clai
     worker = ready.start("work")
     until(lambda: ready.target("select 1 from pg_stat_activity where datname = current_database() and query like "
                                "'%The claimable tables%' and pid <> pg_backend_pid()"))  # it asks what is claimable
-    ready.target("update _rowvioli.meta set schema_version = 9; update _rowvioli.tables set requested_at = now()")
+    ready.target(f"update _rowvioli.meta set schema_version = {SCHEMA_VERSION + 1}; "
+                 "update _rowvioli.tables set requested_at = now()")
     time.sleep(4)  # shortcut: a time, not a condition: the run process says it on the worker's stderr alone
     worker.send_signal(signal.SIGTERM)
-    assert ("before it claimed anything: the target has schema version 9, this program works with version 8"
+    assert (f"before it claimed anything: the target has schema version {SCHEMA_VERSION + 1}, this program works with "
+            f"version {SCHEMA_VERSION}"
             in worker.communicate(timeout=20)[1])
 
 
@@ -821,13 +900,14 @@ def test_a_run_process_whose_target_an_init_of_a_later_version_upgrades_after_it
     with psycopg.connect(ready.target_url, autocommit=True) as init:  # as `init` does it: its lock, then its step
         init.execute("select pg_advisory_lock(hashtext('_rowvioli'))")
         init.execute("begin")
-        init.execute("update _rowvioli.meta set schema_version = 9")
-        run = ready.start("run")  # its check reads version 8: the step is not committed
+        init.execute(f"update _rowvioli.meta set schema_version = {SCHEMA_VERSION + 1}")
+        run = ready.start("run")  # its check reads the version of before: the step is not committed
         until(lambda: run.poll() is not None or ready.target(waiting), timeout=30)
         init.execute("commit")
         init.execute("select pg_advisory_unlock(hashtext('_rowvioli'))")
     err = run.communicate(timeout=30)[1]
-    assert "before it claimed anything: the target has schema version 9, this program works with version 8" in err, err
+    assert (f"before it claimed anything: the target has schema version {SCHEMA_VERSION + 1}, this program works with "
+            f"version {SCHEMA_VERSION}") in err, err
     assert ready.target("select count(*) from _rowvioli.runs") == [(0,)]
 
 

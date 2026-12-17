@@ -295,11 +295,12 @@ def test_one_right_on_the_history_view_is_all_an_auditor_needs(erp):
     erp.source("alter table customers drop column city")
     again(erp)
     [(run,)] = erp.target("select max(run) from _rowvioli.runs")
-    erp.target("create role auditor login password 'a'")
+    auditor = f"auditor_{erp.target_url.rsplit('/', 1)[1]}"  # roles belong to the cluster: its own name
+    erp.target(f"create role {auditor} login password 'a'")
     try:
-        erp.target("grant usage on schema _rowvioli to auditor")
-        erp.target("grant select on _rowvioli.columns__history to auditor")
-        url = erp.target_url.replace("postgres:x", "auditor:a")
+        erp.target(f"grant usage on schema _rowvioli to {auditor}")
+        erp.target(f"grant select on _rowvioli.columns__history to {auditor}")
+        url = erp.target_url.replace("postgres:harness-pw-7@", f"{auditor}:a@")
         with psycopg.connect(url) as c:
             assert c.execute("select count(*) from _rowvioli.columns__history").fetchone()[0] == 4
             # what changed, and why, and the listener's recipe of docs/target.md
@@ -319,8 +320,8 @@ def test_one_right_on_the_history_view_is_all_an_auditor_needs(erp):
                   FROM _rowvioli.columns__history WHERE _run = %s OR _valid_to_run = %s""", [run, run]).fetchall(),
                           key=repr) == sorted([("customers", r[3], *r[1:3], *r[4:9], *r[10:]) for r in changed], key=repr)
     finally:
-        erp.target("drop owned by auditor")
-        erp.target("drop role auditor")
+        erp.target(f"drop owned by {auditor}")
+        erp.target(f"drop role {auditor}")
 
 
 # the listener's recipe of docs/target.md: what a run began and what it ended

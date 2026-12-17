@@ -127,6 +127,28 @@ def test_a_driver_installed_without_its_metadata_loads_and_its_version_is_none(e
     assert erp.target("select driver_version from _rowvioli.runs") == [(None,)]
 
 
+def test_a_run_process_that_may_start_no_thread_says_the_limit(erp):
+    (erp.dir / "site").mkdir()  # the run process's watch of its worker, the first thread it starts, is refused
+    (erp.dir / "site" / "sitecustomize.py").write_text(
+        "import threading\nstart = threading.Thread.start\n\n\ndef refused(self):\n"
+        "    if getattr(self._target, '__name__', '') == 'orphaned':\n"
+        "        raise RuntimeError(\"can't start new thread\")\n    return start(self)\n\n\n"
+        "threading.Thread.start = refused\n")
+    r = erp.run("run", env={"PYTHONPATH": str(erp.dir / "site")})
+    assert r.returncode == 1 and "can't start new thread: a limit of processes or threads" in r.stdout, r.stdout
+
+
+def test_a_newer_program_s_init_between_the_run_process_s_connect_and_its_claim_is_named(erp):
+    (erp.dir / "site").mkdir()  # in the run process only (`-m rowvioli.load`): an init of a newer program after connect
+    (erp.dir / "site" / "sitecustomize.py").write_text(
+        "import sys\nif sys.argv[0] == '-m':\n    from rowvioli import target\n    connect = target.connect\n\n"
+        "    def newer(**options):\n        conn = connect(**options)\n"
+        "        target.sql(conn, 'UPDATE _rowvioli.meta SET schema_version = schema_version + 1')\n"
+        "        return conn\n\n    target.connect = newer\n")
+    r = erp.run("run", env={"PYTHONPATH": str(erp.dir / "site")})
+    assert r.returncode == 1 and "a newer rowvioli brought it there: install it here too" in r.stdout, r.stdout
+
+
 def test_a_postgres_source_cuts_a_name_longer_than_63_bytes_itself_and_a_key_naming_the_long_name_fails(erp):
     long = "c" * 70  # cases A20: the source keeps 63 bytes of it, so a run never sees the long name (tests/test_file.py)
     erp.source(f'create table wide (k int primary key, "{long}" int)')

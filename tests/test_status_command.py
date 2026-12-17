@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 import pytest
+from rowvioli.target import SCHEMA_VERSION
 
 
 @pytest.fixture
@@ -87,8 +88,9 @@ def test_a_loading_table_without_progress_shows_no_reason(rv, add):
 def test_progress_shows_to_a_role_with_pg_read_all_stats_and_is_empty_without(rv, add):
     add("erp", "t")
     [(source_id, id)] = rv.target("select source_id, id from _rowvioli.status")
-    # roles belong to the cluster, which other tests share: names of their own
-    for role, extra in (("plain_reader", ""), ("stats_reader", " in role pg_read_all_stats")):
+    # roles belong to the cluster, which other tests and runs share: names of their own
+    plain, stats = (f"{name}_{rv.target_url.rsplit('/', 1)[1]}" for name in ("plain_reader", "stats_reader"))
+    for role, extra in ((plain, ""), (stats, " in role pg_read_all_stats")):
         rv.target(f"create role {role} login password 'v'{extra}")
         rv.target(f"grant usage on schema _rowvioli to {role}")
         rv.target(f"grant select on _rowvioli.status to {role}")
@@ -104,16 +106,17 @@ def test_progress_shows_to_a_role_with_pg_read_all_stats_and_is_empty_without(rv
         with run.cursor().copy("copy _stage from stdin") as copy:
             for i in range(200_000):  # enough that psycopg has sent most of it
                 copy.write_row([i])
-            assert written("plain_reader") == ("loading", None)
-            assert written("stats_reader")[0] == "loading" and written("stats_reader")[1] > 0
+            assert written(plain) == ("loading", None)
+            assert written(stats)[0] == "loading" and written(stats)[1] > 0
 
 
 def test_a_role_that_may_only_read_the_status_view_can_run_status(rv, add):
     add("erp", "t")
-    rv.target("create role viewer login password 'v'")
-    rv.target("grant usage on schema _rowvioli to viewer")
-    rv.target("grant select on _rowvioli.status to viewer")
-    url = rv.target_url.replace("postgres:harness-pw-7@", "viewer:v@")
+    role = f"viewer_{rv.target_url.rsplit('/', 1)[1]}"  # roles belong to the cluster: its own name
+    rv.target(f"create role {role} login password 'v'")
+    rv.target(f"grant usage on schema _rowvioli to {role}")
+    rv.target(f"grant select on _rowvioli.status to {role}")
+    url = rv.target_url.replace("postgres:harness-pw-7@", f"{role}:v@")
     r = rv.run("status", env={"ROWVIOLI_TARGET_URL": url})
     assert r.returncode == 0 and "erp" in r.stdout, r.stderr
     rv.target("drop schema _rowvioli cascade")
@@ -121,7 +124,7 @@ def test_a_role_that_may_only_read_the_status_view_can_run_status(rv, add):
     assert r.returncode != 0 and "rowvioli init" in r.stderr and "Traceback" not in r.stderr
 
 
-@pytest.mark.parametrize("version", [7, 9])
+@pytest.mark.parametrize("version", [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1])
 def test_status_against_another_schema_version_says_so_on_stderr_and_prints_and_exits_as_always(rv, add, version):
     add("erp", "late", loaded_at="2026-01-01 00:00Z", read_at="2026-01-01 00:00Z", attempted_at="2026-01-01 00:00Z",
         attempts=0)
@@ -130,8 +133,9 @@ def test_status_against_another_schema_version_says_so_on_stderr_and_prints_and_
     for args, before in zip(([], ["--check"]), same):
         r = rv.run("status", *args)
         assert (r.returncode, r.stdout) == (before.returncode, before.stdout) and before.stderr == ""
-        assert r.stderr == (f"the target has schema version {version}, this program works with version 8: what status "
-                            f"shows may lack what version {max(version, 8)} added\n"), r.stderr
+        assert r.stderr == (f"the target has schema version {version}, this program works with version "
+                            f"{SCHEMA_VERSION}: what status shows may lack what version {max(version, SCHEMA_VERSION)} "
+                            "added\n"), r.stderr
 
 
 def test_kept_is_one_decimal_and_empty_for_a_table_never_published(rv, add):

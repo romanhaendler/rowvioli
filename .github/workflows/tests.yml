@@ -22,9 +22,9 @@ jobs:
       UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # tests/test_upgrade.py builds the released 0.4.1 from its tag, and tests/test_types.py the 0.9.3 whose text
-      # columns take the source's type, which a checkout of one commit lacks; without them the tests would skip
-      - run: git fetch --depth=1 --no-tags origin tag v0.4.1 tag v0.9.3
+      # tests/test_upgrade.py builds the released 0.4.1, 0.5.2, 0.7.0 and 0.9.3 from their tags, which a checkout of
+      # one commit lacks; ROWVIOLI_TEST_RELEASES below makes a test that misses one fail rather than skip
+      - run: git fetch --depth=1 --no-tags origin tag v0.4.1 tag v0.5.2 tag v0.7.0 tag v0.9.3
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - run: uv sync --locked
       # --upgrade makes uv replace the locked versions; lowest-direct takes the lowest each direct dependency allows
@@ -39,6 +39,8 @@ jobs:
       # the harness starts its own Postgres containers with the runner's Docker
       # --no-sync: uv run would put the locked versions back
       - run: uv run ${{ matrix.lowest && '--no-sync' || '' }} pytest
+        env:
+          ROWVIOLI_TEST_RELEASES: required
 
   quickstart:
     runs-on: ubuntu-24.04

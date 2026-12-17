@@ -14,6 +14,7 @@ from test_columns_go_and_come import log_replays
 from test_init import SHAPE
 from test_run import let_go, rows
 from test_work import said
+from rowvioli.target import SCHEMA_VERSION
 
 REPO = Path(__file__).resolve().parent.parent
 HOW = "needs the tag v0.4.1 in the repository: git fetch --tags"
@@ -23,7 +24,8 @@ def release(tmp_path_factory, tag):
     where = tmp_path_factory.mktemp(tag)
     archive = subprocess.run(["git", "-C", str(REPO), "archive", tag, "src"], capture_output=True)
     if archive.returncode:
-        pytest.skip(HOW.replace("v0.4.1", tag))
+        (pytest.fail if __import__("os").environ.get("ROWVIOLI_TEST_RELEASES") == "required"  # set by CI
+         else pytest.skip)(HOW.replace("v0.4.1", tag))
     subprocess.run(["tar", "-x", "-C", str(where)], input=archive.stdout, check=True)
     return where / "src"
 
@@ -145,7 +147,8 @@ def test_a_target_of_the_released_0_4_1_with_every_stuck_state_is_upgraded_by_in
 
     # the new program refuses the old target, and the old program the new one
     r = rv.run("run")
-    assert r.returncode == 1 and "this program works with version 8; rowvioli init brings it to 8" in r.stderr
+    assert r.returncode == 1 and f"this program works with version {SCHEMA_VERSION}; rowvioli init brings it to " \
+        f"{SCHEMA_VERSION}" in r.stderr
     catalogue = [rv.target(q) for q in CATALOGUE]
     role = f"reader_{rv.target_url.rsplit('/', 1)[1]}"
     rv.target(f"create role {role} login password 'r'")
@@ -160,7 +163,7 @@ def test_a_target_of_the_released_0_4_1_with_every_stuck_state_is_upgraded_by_in
     assert rv.run("init", env={"ROWVIOLI_TARGET_URL": rv.source_url}).returncode == 0
     assert [rv.source(q) for q in CATALOGUE] == [rv.target(q) for q in CATALOGUE]
     r = old(rv, released, "run")
-    assert r.returncode == 1 and "8" in r.stderr and "3" in r.stderr, r.stderr
+    assert r.returncode == 1 and str(SCHEMA_VERSION) in r.stderr and "3" in r.stderr, r.stderr
 
     rv.target("update _rowvioli.tables set requested_at = now()")
     assert subprocess.run([ROWVIOLI, "run"], cwd=rv.dir, env=rv._env(None), capture_output=True,
@@ -385,7 +388,7 @@ def test_a_comment_on_op_naming_columns_the_change_log_has_several_rows_of_at_on
     assert rv.target("select count(*) from raw_erp.b__log where _run = (select max(run) from _rowvioli.runs)") == [(0,)]
 
 
-def test_a_target_of_the_released_0_5_2_is_brought_to_version_8_by_init_and_a_second_init_changes_nothing(
+def test_a_target_of_the_released_0_5_2_is_brought_to_the_current_version_by_init_and_a_second_init_changes_nothing(
         rv, released_0_5_2):
     for args in (["init"], ["key", "new"]):
         assert old(rv, released_0_5_2, *args).returncode == 0
@@ -399,7 +402,7 @@ def test_a_target_of_the_released_0_5_2_is_brought_to_version_8_by_init_and_a_se
     shown = lambda out: re.findall(r"public\.customers\s+raw_erp\.customers", out)  # noqa: E731 (the due time moves)
     r = rv.run("init")
     assert r.returncode == 0 and "GRANT SELECT ON _rowvioli.freshness TO worker;" in r.stdout, r.stdout + r.stderr
-    assert rv.target("select schema_version from _rowvioli.meta") == [(8,)]
+    assert rv.target("select schema_version from _rowvioli.meta") == [(SCHEMA_VERSION,)]
     assert shown(rv.run("status").stdout) == shown(status.stdout) != []
     # the freshness view measures from the run of 0.5.2 on
     assert rv.target("select target_table, since = finished_at from _rowvioli.freshness, _rowvioli.runs "
@@ -452,7 +455,7 @@ def test_a_target_of_the_released_0_7_0_gets_each_tables_read_and_usual_run_from
     assert rv.run("run").returncode == 0, reasons(rv)
 
 
-def test_a_worker_of_0_9_3_left_running_beside_0_10_0_refuses_the_target_init_brought_to_8_and_keeps_the_types(
+def test_a_worker_of_0_9_3_left_running_beside_0_10_0_refuses_the_target_init_brought_up_and_keeps_the_types(
         rv, released_0_9_3):
     """The shakedown of 0.10.0: a worker of 0.9.3 left running delivered an inet column as text again, so with a change
     log the column went and came at each of its runs, and the next run of 0.10.0 made it inet again, each time with a
@@ -468,12 +471,12 @@ def test_a_worker_of_0_9_3_left_running_beside_0_10_0_refuses_the_target_init_br
     lines = said(worker)
     until(lambda: rv.target("select status from _rowvioli.status") == [("ok",)])
     r = rv.run("run")
-    assert r.returncode == 1 and "schema version 6, this program works with version 8; rowvioli init brings it to 8" \
-        in r.stderr, r.stderr
+    assert r.returncode == 1 and f"schema version 6, this program works with version {SCHEMA_VERSION}; rowvioli " \
+        f"init brings it to {SCHEMA_VERSION}" in r.stderr, r.stderr
     assert "raw_erp.hosts" in rv.run("status").stdout  # status reads a target of either version
     r = rv.run("init")  # while the worker of 0.9.3 runs: the step waits for none of its runs
-    assert r.stdout == "the schema _rowvioli is brought from version 6 to 8\nthe schema _rowvioli is ready in the " \
-                       "target\n", r.stdout + r.stderr
+    assert r.stdout == f"the schema _rowvioli is brought from version 6 to {SCHEMA_VERSION}\nthe schema _rowvioli " \
+                       "is ready in the target\n", r.stdout + r.stderr
     # the same schema as a target the new program begins: init it in the source's database
     assert rv.run("init", env={"ROWVIOLI_TARGET_URL": rv.source_url}).returncode == 0
     assert [rv.source(q) for q in CATALOGUE] == [rv.target(q) for q in CATALOGUE]
@@ -487,7 +490,7 @@ def test_a_worker_of_0_9_3_left_running_beside_0_10_0_refuses_the_target_init_br
                                      "select run, status from _rowvioli.runs order by 1")]
     assert ("raw_erp.hosts", "ip", "inet") in before[0] and len(before[0]) == 7, before[0]
     rv.target("update _rowvioli.tables set requested_at = now()")
-    refused = "the target has schema version 8, this program works with version 6"
+    refused = f"the target has schema version {SCHEMA_VERSION}, this program works with version 6"
     # its next run process: before 7 it made ip text again (`ip__<run>` retired in the change log)
     until(lambda: any("before it claimed anything: " + refused in line for line in lines)
           or rv.target(shape) != before[0], timeout=20)

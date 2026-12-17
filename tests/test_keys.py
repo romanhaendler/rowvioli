@@ -673,3 +673,26 @@ def test_J1_J2_log_keep_after_a_change_of_key_prunes_each_stretch_by_its_own_key
     assert [at(erp, m) for m in moments] == within
     assert [k["key"] for k in comment(erp)] == [["customer_no"], ["code"]]  # left alone, also for an empty stretch
     log_replays(erp)
+
+
+def test_the_copies_to_delete_are_named_by_a_statement_that_works_whatever_the_names(erp):
+    # quotes, a backslash, a dollar and a non-BMP character in schema and table, which apply takes; in the key a
+    # zero width space too, which it takes there and which shows in the statement as an escape
+    key, schema, table = 'k"\\\u200b', "s\"c'h $", "t;\\\U0001F600"
+    erp.source(f'create table odd ("{key.replace(chr(34), 2 * chr(34))}" int primary key, v text)')
+    erp.source("insert into odd values (1, 'a'), (2, 'b')")
+    said = [json.dumps(n, ensure_ascii=False) for n in (key, schema, table)]  # TOML's basic strings are JSON's
+    apply(erp, definition(erp, f'"public.odd" = {{ key = [{said[0]}], target_schema = {said[1]}, '
+                               f"target_table = {said[2]} }}\n"))
+    ok(erp)
+    mirror = ".".join('"' + n.replace('"', '""') + '"' for n in (schema, table))
+    [(primary,)] = erp.target("select conname::text from pg_constraint where conrelid = %s::regclass and contype = 'p'",
+                              [mirror])
+    erp.target(f"alter table {mirror} drop constraint \"{primary}\"; insert into {mirror} select * from {mirror}")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    way = failed(erp).rpartition(": ")[2]
+    assert "U&" in way and "\\200B" in way, way
+    erp.target(way)
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert sorted(erp.target(f"select * from {mirror}")) == [(1, "a"), (2, "b")]

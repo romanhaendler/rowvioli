@@ -196,11 +196,16 @@ def connect(init=False, versioned=True, pooler=True):
     if version is None:
         raise SystemExit(NO_SCHEMA)
     if version != SCHEMA_VERSION:
-        raise SystemExit(VERSION.format(version, SCHEMA_VERSION) + (
-            f"; rowvioli init brings it to {SCHEMA_VERSION}" if 3 <= version < SCHEMA_VERSION else
-            "; a newer rowvioli brought it there: install it here too (rowvioli --version shows the one installed "
-            "here)" if version > SCHEMA_VERSION else ""))
+        raise SystemExit(other_version(version))
     return conn
+
+
+def other_version(version):
+    """What a program says of a target whose schema has another version, and the way out (also load.claim)."""
+    return VERSION.format(version, SCHEMA_VERSION) + (
+        f"; rowvioli init brings it to {SCHEMA_VERSION}" if 3 <= version < SCHEMA_VERSION else
+        "; a newer rowvioli brought it there: install it here too (rowvioli --version shows the one installed "
+        "here)" if version > SCHEMA_VERSION else "")
 
 
 def quote(name):

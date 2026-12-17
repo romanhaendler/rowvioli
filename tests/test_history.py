@@ -194,7 +194,7 @@ def test_a_grant_passed_on_with_the_grant_option_comes_back_from_its_grantor_whe
 OWNED = ('the history view "raw_erp"."customers__history" is owned by {other}, which the run cannot keep as its owner '
          "when it creates the view again for a change of columns: the worker's role must be a member of {other}, and "
          '{other} needs CREATE on schema raw_erp and UPDATE on the change log "raw_erp"."customers__log"; or give it '
-         'back, ALTER VIEW "raw_erp"."customers__history" OWNER TO {worker}')
+         'back, ALTER VIEW "raw_erp"."customers__history" OWNER TO "{worker}"')
 
 
 @pytest.mark.parametrize("taken, says", [
@@ -251,7 +251,7 @@ def test_a_mirror_made_by_another_role_names_its_owner_in_the_first_stop(erp, ch
         erp.target("update _rowvioli.tables set requested_at = now()")
         env = {"ROWVIOLI_TARGET_URL": erp.target_url.replace("postgres:harness-pw-7@", f"{worker}:w@")}
         assert erp.run("run", env=env).returncode == 1
-        statements = "; ".join(f'ALTER {kind} "raw_erp"."{name}" OWNER TO {worker}' for kind, name in [
+        statements = "; ".join(f'ALTER {kind} "raw_erp"."{name}" OWNER TO "{worker}"' for kind, name in [
             ("TABLE", "customers"), ("TABLE", "customers__log"), ("VIEW", "customers__history")])
         assert erp.target("select reason from _rowvioli.runs order by run desc limit 1") == [(OTHERS.format(
             names="raw_erp.customers, raw_erp.customers__log and raw_erp.customers__history", owners="postgres",
@@ -281,7 +281,7 @@ def test_a_lock_the_run_is_refused_fails_at_once_with_its_own_reason_not_after_1
         assert time.monotonic() - started < 8
         assert erp.target("select reason from _rowvioli.runs order by run desc limit 1") == [(OTHERS.format(
             names="raw_erp.customers__log", owners=other, worker=worker, way='ALTER TABLE "raw_erp"."customers__log" '
-            f"OWNER TO {worker}"),)]
+            f'OWNER TO "{worker}"'),)]
     finally:
         erp.target("drop view if exists raw_erp.customers__history")
         for role in (other, worker):

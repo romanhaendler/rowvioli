@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from . import contract, seal, target
-from .reason import READABLE, connection_values, lost, missing_value, plain, reason_line, target_secrets
+from .reason import READABLE, connection_values, lost, missing_value, pasted, plain, reason_line, target_secrets
 from .definition import CONTROL, RESERVED
 from .target import CLAIMABLE, UNBOUNDED, literal, quote, sql
 
@@ -53,7 +53,7 @@ def claim(conn, worker, source, table, since=""):
         sql(conn, f"SELECT {UNBOUNDED}, pg_advisory_xact_lock_shared(hashtext('_rowvioli')), "
                   "pg_advisory_xact_lock(0, 0)")
         if (schema := sql(conn, "SELECT schema_version FROM _rowvioli.meta")[0][0]) != target.SCHEMA_VERSION:
-            raise SystemExit(target.VERSION.format(schema, target.SCHEMA_VERSION))
+            raise SystemExit(target.other_version(schema))
         picked = sql(conn, f"SELECT id, source_id FROM ({CLAIMABLE}) c ORDER BY overdue DESC NULLS FIRST LIMIT 1",
                      [source, table, since])
         if not picked:
@@ -132,6 +132,12 @@ def load(conn, t):
         # column rewrites the mirror and moves them
         counts = diff(conn, t, staged, mirror, plan) if mirror and (t["key"] or not plan["key"] and not plan["widen"]) \
             else None
+    if t.get("taken") and not (t["key"] and t["log"]) and (counts["deleted"] or counts["updated"]) \
+            and t["max_delete_share"] < 1:  # decision 54, item 11
+        raise Exception(f"{t['name']} exists and rowvioli has not published it, and without a change log its first run "
+                        f"would lose rows it changes: {counts['deleted']} of its rows the source lacks and "
+                        f"{counts['updated']} differ from the source's; max_delete_share = 1.0 on the table lets one "
+                        "run through, or give the table another target_table")
     if mirror:  # a broken source must not empty the mirror in a perfectly consistent way (decision 18)
         # the mirror's rows, from a diff where one ran: under another key its D rows are all of them
         before = rows_read - counts["inserted"] + counts["deleted"] if counts else \
@@ -216,6 +222,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                             "only where its columns, their types and its primary key are those of the source, and "
                             f"changes none of them; here {', '.join(differ)}: make them the source's, or give the "
                             "table another target_table")
+        t["taken"] = True  # its rows change only where a change log keeps them (decision 54, item 11)
     if mirror:  # before the first statement on its rows
         owned(conn, t, False)
     if key:  # the change log's own columns are never what a way out below renames
@@ -236,7 +243,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
             raise Exception(f"{stated}, but {had[old]} and {types[new]} are types of two families, so their values "
                             f"are not the same: take {new} out of renamed")
         if new in logged:
-            raise Exception(f"{stated}, but the change log has a column {new} already: " + way(quote(new)))
+            raise Exception(f"{stated}, but the change log has a column {new} already: " + way(pasted(new)))
     # the key after the renames: Postgres renames a column inside the primary key by itself (decision 54)
     renamed_to = {old: new for new, old in renamed.items()}
     primary_key = [renamed_to.get(k, k) for (k,) in sql(conn, PRIMARY_KEY, [t["mirror"]])] if mirror else []
@@ -247,7 +254,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
         why = ("this run would not write to it (log = false or no key)" if not (key and t["log"])
                else "its mirror is missing")
         # without it, a column the source no longer has in its family stops with its drop: said here, so one round leads out
-        drops = "; ".join(f"ALTER TABLE {t['mirror']} DROP COLUMN {quote(n)}" for n, type in mirror
+        drops = "; ".join(f"ALTER TABLE {t['mirror']} DROP COLUMN {pasted(n)}" for n, type in mirror
                           if n not in renamed.values() and (n not in types or family(types[n]) != family(type)))
         raise Exception(f"the change log {t['name']}__log exists and {why}: drop it with its history view "
                         f"(DROP TABLE {t['log_table']} CASCADE)"
@@ -265,7 +272,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
     # where every value of mirror and change log casts to it unchanged: the text a type wrote, such as 0.9.3's for an
     # inet; and 0.9.3's integer[] for an oid[] (decision 54, item 9). Not a file's or REST's, whose types the
     # definition gives or the data guess
-    if cast := [(n, types[n]) for n, type in mirror if not t["catalog"] and n in types and n not in renamed.values()
+    if cast := [(n, types[n]) for n, type in mirror if not t["catalog"] and n in types
                 and family(types[n]) != family(type) and (logged.get(n) if log_columns else type) == type
                 and ((type == "text" or type == "text[]" and types[n].endswith("[]")) and IN_PLACE.fullmatch(
                     types[n].removesuffix("[]")) or (type, types[n]) == ("integer[]", "bigint[]"))]:
@@ -292,14 +299,14 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                                           if name in types else "")
                             + "drop it from the mirror, after copying its values into a table of your own if they are "
                               "to be kept: CREATE TABLE <a table of yours> AS SELECT "
-                              f"{', '.join(quote(c) for c in [*t['key'], name])} FROM {t['mirror']}; "
-                              f"ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}")
+                              f"{', '.join(pasted(c) for c in [*t['key'], name])} FROM {t['mirror']}; "
+                              f"ALTER TABLE {t['mirror']} DROP COLUMN {pasted(name)}")
         # the mirror's type changed by hand (cases G4), whatever the source delivers (ticket 17, M4)
         if name in logged and family(logged[name]) != family(type):
             raise Exception(f"column {name} of the mirror has the type {type}, of another family than the "
                             f"{logged[name]} it has in the change log, and a run does not change it back; drop it from "
                             f"the mirror and the next run brings it again: "
-                            f"ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}")
+                            f"ALTER TABLE {t['mirror']} DROP COLUMN {pasted(name)}")
         if name not in types:
             if not log_columns:
                 missing.append(name)
@@ -319,7 +326,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                     raise Exception(f"{changed}; a source without a catalog guesses its types, so pin it under "
                                     "columns in the table's definition; where its pin was taken out, a person drops it "
                                     f"and the next run adds it anew: ALTER TABLE {t['mirror']} DROP COLUMN "
-                                    f"{quote(name)}")
+                                    f"{pasted(name)}")
                 plan["unpinned"].append(name)
             if not log_columns:
                 drops.append((name, type))
@@ -333,7 +340,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                             f"column {n} has changed its type from {type} to {types[n]}" for n, type in drops])
                         + f", and no change log keeps {'its' if one else 'their'} values, so a person drops {them}"
                         f"{anew}: ALTER TABLE {t['mirror']} "
-                        + ", ".join(f"DROP COLUMN {quote(n)}" for n in [*missing, *(n for n, _ in drops)])
+                        + ", ".join(f"DROP COLUMN {pasted(n)}" for n in [*missing, *(n for n, _ in drops)])
                         # followed literally, the drop takes a consumer's indexes, constraints and grants on it too
                         + "".join(f"; dropping column {n} drops {note} too" for n in [*missing, *(n for n, _ in drops)]
                                   if (note := sql(conn, DROPS_WITH, [t["mirror"], n])[0][0])))
@@ -356,7 +363,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
             continue
         if name in retired:
             raise Exception(f"column {name} of the source has the name under which the change log keeps the old "
-                            f"values of {retired[name]}: " + way(quote(name)))
+                            f"values of {retired[name]}: " + way(pasted(name)))
         if family(logged[name]) == family(type):
             continue
         new = f"{name}__{t['run']}"
@@ -371,7 +378,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                         f"{' and '.join(overlong.values())}, names longer than 63 bytes, the most Postgres keeps of a "
                         "name: give each the same shorter name in mirror, change log and history view, and the next run lets "
                         "it go as a column gone from the source, in one step: " + "; ".join(
-                            f"ALTER {kind} {table} RENAME COLUMN {quote(n)} TO <a shorter name>" for n in overlong
+                            f"ALTER {kind} {table} RENAME COLUMN {pasted(n)} TO <a shorter name>" for n in overlong
                             for kind, table in ([("TABLE", t["mirror"])] if n in had else [])
                             + [("TABLE", t["log_table"]), ("VIEW", t["history"])]))
     if mirror:
@@ -435,8 +442,8 @@ def check(conn, t, staged, mirror, log_columns, renamed):
         if not was and set(primary_key) == set(key):
             [(name,)] = sql(conn, "SELECT conname FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'p'",
                             [t["mirror"]])
-            back = (f"ALTER TABLE {t['mirror']} DROP CONSTRAINT {quote(name)}, ADD PRIMARY KEY "
-                    f"({', '.join(quote(c) for c in keys[-1]['key'])})")
+            back = (f"ALTER TABLE {t['mirror']} DROP CONSTRAINT {pasted(name)}, ADD PRIMARY KEY "
+                    f"({', '.join(pasted(c) for c in keys[-1]['key'])})")
             way = (f"put the old primary key back, and the next run changes it as the definition says, {back}"
                    # without a note the text is built from the definition's key, never written under (ticket 19)
                    if not note or text == comments(conn, t)["_op"] else
@@ -457,7 +464,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
             text = retired_comment(note)
             raise Exception(f"the comment on column {name} of the change log {t['name']}__log, which says that it "
                             f"keeps the old values of {retirement(text)}, is missing or unreadable: put it back, "
-                            f"COMMENT ON COLUMN {t['log_table']}.{quote(name)} IS {literal(text)}")
+                            f"COMMENT ON COLUMN {t['log_table']}.{pasted(name)} IS {literal(text)}")
     if key:
         names = ", ".join(quote(k) for k in key)
         # without statistics the planner expects few keys and hashes them, which spills a batch per row under a small
@@ -1073,13 +1080,22 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         sql(conn, "BEGIN")
     if t["long"]:  # the rows of the mirror and the change log, under the lock that load() named
         say(long=t["long"])
+    # a statement goes to the mirror or the change log only with rows, with a key and without, so that a consumer's
+    # statement trigger fires for a change alone (docs/target.md)
+    differs = bool(counts and any(counts.values()))
+    logs = log_columns
+    if t.get("taken") and differs and t["key"] and t["log"]:  # decision 54, item 11: before the mirror's rows change,
+        # at the claim's moment, which the source's rows are of; before this transaction's, also under a clock set back
+        begin_log(conn, t, names, "(SELECT least(attempted_at, now() - interval '1 microsecond') FROM _rowvioli.tables "
+                                  f"WHERE id = {int(t['id'])})")
+        logs = sql(conn, COLUMNS, [t["log_table"]])
+        if counts["deleted"] or counts["updated"]:  # said in the record of its first column
+            t["found"] = ("taken over: the rows this run found in the table begin the change log, before the rows of "
+                          "this run that deleted or changed them")
     if new:  # created inside publishing, so a mirror never exists empty
         sql(conn, f"CREATE TABLE {t['mirror']} (LIKE _stage)")
     else:
         add_columns(conn, t["mirror"], staged, [(moved.get(n, n), type) for n, type in mirror if n not in plan["gone"]])
-    # a statement goes to the mirror or the change log only with rows, with a key and without, so that a consumer's
-    # statement trigger fires for a change alone (docs/target.md)
-    differs = bool(counts and any(counts.values()))
     if t["key"] and not new and plan["key"].get("by") != "definition":
         on = " AND ".join(f"d.{quote(k)} = m.{quote(k)}" for k in t["key"])
         # a row that differs only in a column that went keeps its place in the mirror (story 5)
@@ -1139,10 +1155,10 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
             raise Exception(f"the mirror {t['name']} holds rows of one value of its key ({primary}) more than once, "
                             "which rowvioli did not write, added while its primary key was changed by hand: delete "
                             f"the copies, and the next run puts the primary key back: DELETE FROM {t['mirror']} m "
-                            f"USING {t['mirror']} o WHERE ({', '.join(f'm.{quote(k)}' for k in t['key'])}) = "
-                            f"({', '.join(f'o.{quote(k)}' for k in t['key'])}) AND m.ctid > o.ctid") from None
+                            f"USING {t['mirror']} o WHERE ({', '.join(f'm.{pasted(k)}' for k in t['key'])}) = "
+                            f"({', '.join(f'o.{pasted(k)}' for k in t['key'])}) AND m.ctid > o.ctid") from None
     if t["key"] and t["log"]:  # the change log's columns under the names the plan gave them
-        write_log(conn, t, staged, [(moved.get(n, n), type) for n, type in log_columns], logged, differs,
+        write_log(conn, t, staged, [(moved.get(n, n), type) for n, type in logs], logged, differs,
                   [moved.get(n, n) for n in plan.get("closed", [])], view)
         prune(conn, t)
     if t["long"]:
@@ -1186,7 +1202,7 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
 # (UPDATE on the mirror with a key $4)
 OTHERS = """
     SELECT CASE c.relkind WHEN 'v' THEN 'VIEW' ELSE 'TABLE' END, n.nspname::text, c.relname::text,
-           c.relowner::regrole::text, quote_ident(current_user),
+           c.relowner::regrole::text, current_user::text,
            c.relkind <> 'v' AND NOT (has_table_privilege(c.oid, 'SELECT') AND has_table_privilege(c.oid, 'INSERT')
                                      AND (c.oid <> to_regclass($1) OR has_table_privilege(c.oid, 'DELETE')
                                           AND (NOT $4 OR has_table_privilege(c.oid, 'UPDATE'))))
@@ -1207,7 +1223,7 @@ def owned(conn, t, change):
                         f"{' and '.join(dict.fromkeys(owner for *_, owner, _, _ in others))}, whose member the "
                         f"worker's role {me} is not, and a run needs the rights of their owner: the mirror, its change "
                         "log and its history view must belong to the worker's role, or to one it is a member of: "
-                        + "; ".join(f"ALTER {kind} {quote(schema)}.{quote(name)} OWNER TO {me}"
+                        + "; ".join(f"ALTER {kind} {quote(schema)}.{quote(name)} OWNER TO {pasted(me)}"
                                     for kind, schema, name, *_ in others))
 
 
@@ -1225,7 +1241,7 @@ def lock(conn, t):
     # the history view is created again, which only a member of its owner may, and given back to its owner, which
     # needs CREATE on the schema; a lock of a view takes its owner's rights on the change log (story 43, ticket 15)
     for owner, me, schema in sql(conn, """
-            SELECT relowner::regrole::text, quote_ident(current_user), relnamespace::regnamespace::text FROM pg_class
+            SELECT relowner::regrole::text, current_user::text, relnamespace::regnamespace::text FROM pg_class
              WHERE oid = to_regclass($1) AND relowner <> quote_ident(current_user)::regrole
                AND NOT (pg_has_role(relowner, 'MEMBER') AND has_schema_privilege(relowner, relnamespace, 'CREATE')
                         AND has_table_privilege(relowner, $2, 'UPDATE, DELETE, TRUNCATE'))""",
@@ -1233,7 +1249,7 @@ def lock(conn, t):
         raise Exception(f"the history view {t['history']} is owned by {owner}, which the run cannot keep as its owner "
                         f"when it creates the view again for a change of columns: the worker's role must be a member of "
                         f"{owner}, and {owner} needs CREATE on schema {schema} and UPDATE on the change log "
-                        f"{t['log_table']}; or give it back, ALTER VIEW {t['history']} OWNER TO {me}")
+                        f"{t['log_table']}; or give it back, ALTER VIEW {t['history']} OWNER TO {pasted(me)}")
     while True:
         sql(conn, "BEGIN")
         try:
@@ -1251,14 +1267,27 @@ def lock(conn, t):
             time.sleep(0.1)
 
 
-# what Postgres drops with a column without a word (decision 54): indexes, constraints, the grants on the column
+# what Postgres drops with a column without a word (decision 54): indexes, constraints, statistics, the grants on the
+# column, its comment
 DROPS_WITH = """
     SELECT concat_ws(', ', (SELECT string_agg(pg_describe_object(classid, objid, 0), ', ' ORDER BY objid) FROM pg_depend
                              WHERE refclassid = 'pg_class'::regclass AND refobjid = a.attrelid
                                AND refobjsubid = a.attnum AND deptype = 'a'),
                            (SELECT string_agg(format('the grant of %s to %s', privilege_type, CASE grantee WHEN 0
-                                   THEN 'public' ELSE grantee::regrole::text END), ', ') FROM aclexplode(a.attacl)))
+                                   THEN 'public' ELSE grantee::regrole::text END), ', ') FROM aclexplode(a.attacl)),
+                           CASE WHEN col_description(a.attrelid, a.attnum) IS NOT NULL THEN 'its comment' END)
       FROM pg_attribute a WHERE attrelid = $1::regclass AND attname = $2"""
+# of those, the guarantees a consumer gave on columns $2 (a JSON list) of table $1, as (column, object): a unique index,
+# a unique, check, exclusion or foreign key constraint, also over several columns. Not the primary key, the run's own
+GUARDS = """
+    SELECT DISTINCT a.attname::text, pg_describe_object(d.classid, d.objid, 0) COLLATE "C"
+      FROM pg_depend d JOIN pg_attribute a ON (a.attrelid, a.attnum) = (d.refobjid, d.refobjsubid)
+      LEFT JOIN pg_index i ON d.classid = 'pg_class'::regclass AND i.indexrelid = d.objid
+      LEFT JOIN pg_constraint c ON d.classid = 'pg_constraint'::regclass AND c.oid = d.objid
+     WHERE d.refclassid = 'pg_class'::regclass AND a.attrelid = $1::regclass AND d.deptype = 'a'
+       AND a.attname IN (SELECT json_array_elements_text($2::json))
+       AND (i.indisunique OR c.contype IN ('u', 'c', 'x', 'f'))
+     ORDER BY 2"""
 
 
 # the grants on a view but its owner's, as (privilege, column or None, grantee, grant option, grantor or None for the
@@ -1390,14 +1419,20 @@ def carry_out(conn, t, plan):
             keys += [{"from": now, "key": key}]
             note = KEYS_NOTE + keys_of_log(conn, t, keys)
         changes.update({c: {**changes.get(c, {}), "by": by, "note": note} for c in {*was, *key}})  # a rename keeps was
+    guards, named = sql(conn, GUARDS, [t["mirror"], json.dumps(plan["gone"])]) if plan["gone"] else [], set()
     for name in plan["gone"]:
         [(note,)] = sql(conn, DROPS_WITH, [t["mirror"], name])
         changes[name] = {"note": f"{note} went with it" if note else None}
         if name in plan["retired"]:  # it comes back anew: a rename before was of the column the change log keeps
             changes[name]["was"] = None
-        alter(conn, t, f"column {name} " + ("has another type in the source" if name in plan["retired"]
-                                         else "is gone from the source") + f" and would leave the mirror {t['name']}",
-              f"ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}", t["mirror"], [name])
+        why = f"column {name} " + ("has another type in the source" if name in plan["retired"]
+                                   else "is gone from the source") + f" and would leave the mirror {t['name']}"
+        before = len(t["blocked"])
+        alter(conn, t, why, f"ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}", t["mirror"], [name])
+        if on := [o for c, o in guards if c == name and o not in named]:  # each named once, in the one stop
+            named.update(on)
+            t["blocked"][before:] = [f"{why}, but Postgres would drop {', '.join(on)} with it without a word" + "".join(
+                "; " + b.removeprefix(f"{why}, but ") for b in t["blocked"][before:])]
     for name in plan["unpinned"]:  # decision 54: a type the definition gave, and took back
         changes[name]["by"] = changes[plan["retired"][name]]["by"] = "definition"
     for table in (t["mirror"], t["log_table"]):  # decision 54, one ALTER per table, so it is rewritten at most once
@@ -1556,7 +1591,11 @@ def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True
         done = False
         found = sql(conn, IN_THE_WAY, [table, json.dumps(columns), t["history"] if t["key"] and t["log"] else None,
                                        constraint, drop])
-        named = [f"{d} depends on {w}" for d, w, history in found if not history]
+        first = {}  # an object once, by the first of what it depends on (a foreign key on a column and its index)
+        for d, w, history in found:
+            if not history:
+                first.setdefault(d, f"{d} depends on {w}")
+        named = list(first.values())
         if typed:
             broken = details.get("PG_DIAG_CONSTRAINT_NAME")
             named = list(dict.fromkeys(named + [f"{d} depends on {w}" for d, w in sql(
@@ -1588,12 +1627,8 @@ def write_log(conn, t, staged, log_columns, names, differs, closed, view):
         added = add_columns(conn, t["log_table"], staged, log_columns)
         rows = f"SELECT _op, {names} FROM _diff" if differs else None
     else:
-        # the mirror's columns without NOT NULL, which a person may have set and the U rows of a column gone break
-        sql(conn, f"CREATE TABLE {t['log_table']} AS SELECT NULL::bigint AS _run, NULL::text AS _op, "
-                  f"NULL::timestamptz AS _loaded_at, m.* FROM ONLY {t['mirror']} m WITH NO DATA")
-        # its one key said, so that a change of key the columns table noted for an earlier change log does not stop it
-        keys_of_log(conn, t, [{"key": t["key"]}])
-        rows = f"SELECT 'I', {names} FROM ONLY {t['mirror']}"  # a table created just now, which no trigger is on
+        begin_log(conn, t, names, "now()")
+        rows = None
     if rows:  # now() is the transaction's moment, the one that goes into tables.loaded_at
         sql(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {names}) SELECT $1, now(), * FROM ({rows}) r",
             [t["run"]])
@@ -1654,6 +1689,18 @@ def write_log(conn, t, staged, log_columns, names, differs, closed, view):
         sql(conn, grant)
     for statement in kept:
         sql(conn, statement)
+
+
+def begin_log(conn, t, names, moment):
+    """A new change log, with an I row for every row of the mirror at `moment`."""
+    # the mirror's columns without NOT NULL, which a person may have set and the U rows of a column gone break
+    sql(conn, f"CREATE TABLE {t['log_table']} AS SELECT NULL::bigint AS _run, NULL::text AS _op, "
+              f"NULL::timestamptz AS _loaded_at, m.* FROM ONLY {t['mirror']} m WITH NO DATA")
+    # its one key said, so that a change of key the columns table noted for an earlier change log does not stop it
+    keys_of_log(conn, t, [{"key": t["key"]}])
+    # a table created just now, which no trigger is on
+    sql(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {names}) SELECT $1, {moment}, 'I', {names} "
+              f"FROM ONLY {t['mirror']}", [t["run"]])
 
 
 def keys_and_cuts(conn, t):
@@ -1764,6 +1811,9 @@ def record_columns(conn, t, delivered, mirror, log_columns, changes):
                 r["by"] = "definition"
         if r["by"] == "source" and differs:
             r.update({"by": "reader", "note": "; ".join(filter(None, [note, r["note"]]))})
+    if "found" in t:  # a table taken over (publish)
+        first = next(r for r in rows if r["op"] != "D")
+        first["note"] = "; ".join(filter(None, [first["note"], t["found"]]))
     typed = ", ".join(f'"{f}" {type}' for f, type in FIELDS.items())
     recordset = f"jsonb_to_recordset($1::jsonb) AS x(op text, {typed})"
     payload = json.dumps(rows)
@@ -1866,8 +1916,8 @@ def main(worker, source, table, since=""):
     # a library may write to stdout, DuckDB its progress bar: only say() reaches the worker, the rest is dropped
     CHANNEL = os.fdopen(os.dup(1), "w")
     os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
-    threading.Thread(target=orphaned, daemon=True).start()
-    try:
+    try:  # under a limit of threads the watch's start raises: said as a reason too
+        threading.Thread(target=orphaned, daemon=True).start()
         conn = target.connect(pooler=False)  # the worker that started this process checked for a pooler
         t = claim(conn, worker, source, table, since)
     except (Exception, SystemExit) as e:  # nothing to record it on: the worker says it (decision 54, item 8: by the

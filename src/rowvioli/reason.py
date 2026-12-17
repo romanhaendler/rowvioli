@@ -55,7 +55,7 @@ WRAPPER = re.compile(r"^(?:[A-Z_]+: )?(?:\[libpq\] )?(?:Execution error \[PGRES_
 
 # a value quoted in a message without a SQLSTATE, a connector's of one's own say: last, after a colon (`invalid input
 # syntax for type integer: "abc"`), or before `is out of range` (`value "…"`, bare for a float), as Postgres quotes them
-VALUE = re.compile(r'(?<=: )"[^\n]*"$|(?:^|(?<=\s))"[^\n]*"(?= is out of range)')
+VALUE = re.compile(r'(?<=: )"[^\n]*"\r?$|(?:^|(?<=\s))"[^\n]*"(?= is out of range)')
 # and the forms of Arrow's casts and parsers and of Python's, which a connector of one's own may let through (pyarrow's
 # `Failed to parse string: '…' as a scalar of type int64`, Python's int(): `…base 10: '…'`), a group their words before
 # it; through ADBC a full stop follows. The value is taken up to its form's last words, a quote of its own inside it too
@@ -112,6 +112,16 @@ def plain(text):
     return "".join("?" if unseen(c) else c for c in text)
 
 
+def pasted(name):
+    """A name in a statement a reason gives to paste: quoted, and where it holds a character that does not show, with
+    Unicode escapes (U&), so that the statement works when pasted and the reason stays one line. The prose of a reason
+    names it as it is, with ? for such a character (plain)."""
+    quoted = '"' + name.replace('"', '""') + '"'
+    return quoted if not any(map(unseen, name)) else "U&" + "".join(
+        (f"\\{ord(c):04X}" if ord(c) < 0x10000 else f"\\+{ord(c):06X}") if unseen(c) else c
+        for c in quoted.replace("\\", "\\\\"))
+
+
 def reason_line(values, e, step, source=None, name=None, keyless=False):
     """The reason as it is stored, shown and logged: the first line of the driver's message without its wrapper,
     joined with the next when it ends in a colon, without a value of a row (VALUE), scrubbed after the wrapper is
@@ -133,11 +143,7 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     # the program's own reason is one line: a name in it may hold a control character. A plain Exception raised
     # elsewhere, by a connector of one's own, is cut as a driver's message is, since its next lines may quote a row
     own = type(e) is Exception and raised and os.path.abspath(raised.tb_frame.f_code.co_filename).startswith(OWN)
-    if own:
-        # a name its way out quotes with one is written with Unicode escapes, so that the statement works when pasted
-        text = re.sub(r'"(?:[^"]|"")*"', lambda m: "U&" + "".join(
-            (f"\\{ord(c):04X}" if ord(c) < 0x10000 else f"\\+{ord(c):06X}") if unseen(c) else c
-            for c in m[0].replace("\\", "\\\\")) if any(map(unseen, m[0])) else m[0], text)
+    if own:  # a name in its way out is pasted() already
         text = plain(text)
     before, _, traceback = text.partition("Traceback (most recent call last)")
     before = re.sub(r"\s*Detail: Python exception:\s*$", "", before)
@@ -329,10 +335,12 @@ def withheld(e, step, source, name=None):
 
 
 def scrub(values, text):
-    """`text` with each of `values` replaced by `***`: as written, stripped, and as repr writes it in quotes."""
+    """`text` with each of `values` replaced by `***`: as written, stripped, and as repr writes it in quotes. One of
+    up to three letters or digits only where it is a word of its own, so that it leaves the words it is part of."""
     values = [w for v in values if v for w in (v, v.strip(), repr(v)[1:-1], repr(v.strip())[1:-1])]
     for value in sorted(filter(None, values), key=len, reverse=True):  # a whole URL before its parts
-        text = text.replace(value, "***")
+        text = re.sub(rf"(?<!\w){value}(?!\w)", "***", text) if re.fullmatch(r"\w{1,3}", value) else \
+            text.replace(value, "***")
     return text
 
 

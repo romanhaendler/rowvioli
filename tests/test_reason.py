@@ -56,6 +56,13 @@ def test_a_password_that_occurs_in_the_wrapper_does_not_keep_the_wrapper_in_the_
     assert reason(message, [password]) == "boom at x".replace(password, "***")
 
 
+def test_a_password_of_up_to_three_letters_is_hidden_as_a_word_of_its_own_and_leaves_the_words_it_is_part_of():
+    assert reason("max_delete_share: x at 'x' and x@h with xx, permission denied", ["x"]) == (
+        "max_delete_share: *** at '***' and ***@h with xx, permission denied")
+    assert reason("no access for de: denied", ["de"]) == "no access for ***: denied"
+    assert reason("as ab+, ++ and ++c", ["ab+", "++"]) == "as ***, *** and ***c"  # not only letters: everywhere
+
+
 def test_a_password_with_a_line_break_is_scrubbed_before_the_reason_is_cut_there():
     assert reason("cannot connect as Ge'he\nim, sorry", ["Ge'he\nim"]) == "cannot connect as ***, sorry"
 
@@ -188,17 +195,41 @@ def test_a_long_message_is_cut_after_its_secrets_are_scrubbed_and_in_linear_time
     assert "Geh" not in said and said.startswith("x" * 990 + "***")
 
 
-@pytest.mark.parametrize("message", ['invalid input syntax for type integer: "{}"', 'value "{}" is out of range for '
-                                     'type integer', 'cannot parse row: "{}"'])
-def test_a_quoted_value_longer_than_the_cut_is_hidden_whole_though_the_cut_took_its_closing_quote(message):
-    said = reason(message.format("Anna Example, IBAN DE02120300000000202051 " * 40))
-    assert said == message.format("***").partition(" is out")[0], said
+@pytest.mark.parametrize("message, said", [
+    ('value "Anna Example" is out of range for type integer', 'value "***" is out of range for type integer'),
+    ('"1e400" is out of range for type double precision', '"***" is out of range for type double precision'),
+    ('invalid input syntax for type integer: "Anna Example"', 'invalid input syntax for type integer: "***"'),
+    ('invalid input syntax for type integer: "Anna Example"\r\nCONTEXT:  COPY t, line 1',  # a driver on Windows
+     'invalid input syntax for type integer: "***"'),
+    ('permission denied: "pg_class" is a system catalog', 'permission denied: "pg_class" is a system catalog')])
+def test_a_short_message_hides_the_value_it_quotes_and_keeps_a_name(message, said):
+    assert reason(message) == said
+
+
+def test_a_message_is_cut_after_its_thousandth_character():
+    assert reason("a" * 1000) == "a" * 1000 and reason("a" * 1000 + "Z") == "a" * 1000
+
+
+VALUES = ['Anna "the boss" Example, ', 'Anna"s ', 'table ""Anna"" ', 'Anna\\"s ', "'Anna \"x' ", 'a: "Anna ',
+          "O'Brien "]
+
+
+@pytest.mark.parametrize("value", VALUES)
+def test_a_value_whose_closing_quote_is_the_first_character_cut_away_is_hidden(value):
+    head = 'value "'  # the cut falls right before the quote that closes the value
+    said = reason(head + (value * 1000)[:1000 - len(head)] + '" is out of range for type integer')
+    assert said == 'value "***"', said
+
+
+@pytest.mark.parametrize("value", VALUES)
+def test_a_long_value_on_a_line_that_ends_in_a_carriage_return_is_hidden_whole(value):
+    said = reason(f'invalid input syntax for type integer: "{value * 100}"\r\nCONTEXT:  COPY t, line 1')
+    assert said == 'invalid input syntax for type integer: "***"', said
 
 
 @pytest.mark.parametrize("message", ['invalid input syntax for type integer: "{}"', 'value "{}" is out of range for '
                                      'type integer', 'cannot parse row: "{}"'])
-@pytest.mark.parametrize("value", ['Anna "the boss" Example, ', 'Anna"s ', 'table ""Anna"" ', 'Anna\\"s ',
-                                   "'Anna \"x' ", 'a: "Anna ', "O'Brien "])
+@pytest.mark.parametrize("value", VALUES)
 def test_a_quoted_value_longer_than_the_cut_is_hidden_whole_whatever_quotes_of_its_own_it_holds(message, value):
     # a count of quotes before the cut told whether the cut fell inside the value: a quote of its own broke it
     for pad in range(len(value)):  # the cut after each of its characters
