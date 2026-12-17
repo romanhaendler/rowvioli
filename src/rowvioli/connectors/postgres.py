@@ -33,13 +33,20 @@ ITEM = {"int16": "smallint", "int32": "integer", "int64": "bigint", "float": "re
         "timestamp[us, tz=UTC]": "timestamptz", "month_day_nano_interval": "interval", "binary": "bytea",
         "string": "text", "extension<arrow.uuid>": "uuid", "extension<arrow.json>": "jsonb"}
 # per column: whether it is an array (int2vector and oidvector are read as lists too, but are none), the name of its
-# type or its element's where pg_catalog has it (nothing a person created), and its type with its modifier
-CATALOGUE = """SELECT a.attname::text, e.oid IS NOT NULL,
-                      CASE WHEN b.typnamespace = 'pg_catalog'::regnamespace THEN b.typname::text END,
-                      format_type(a.atttypid, a.atttypmod)
-                 FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_type e ON e.typarray = t.oid
-                 JOIN pg_type b ON b.oid = coalesce(e.oid, t.oid)
-                WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped"""
+# type or its element's where pg_catalog has it (nothing a person created), and that type with its modifier. A domain
+# is its base type, with the domain's modifier, an array of one or a domain over an array too (ticket arrays/03)
+CATALOGUE = """WITH RECURSIVE c(name, is_array, type, typmod) AS (
+                   SELECT attname::text, false, atttypid, atttypmod FROM pg_attribute
+                    WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
+                   UNION ALL
+                   SELECT name, is_array OR d.typtype <> 'd', coalesce(nullif(d.typbasetype, 0), e.oid),
+                          CASE WHEN typmod = -1 THEN d.typtypmod ELSE typmod END
+                     FROM c JOIN pg_type d ON d.oid = c.type LEFT JOIN pg_type e ON e.typarray = d.oid
+                    WHERE d.typtype = 'd' OR e.oid IS NOT NULL)
+               SELECT name, is_array, CASE WHEN b.typnamespace = 'pg_catalog'::regnamespace THEN b.typname::text END,
+                      format_type(b.oid, typmod)
+                 FROM c JOIN pg_type b ON b.oid = c.type
+                WHERE b.typtype <> 'd' AND NOT EXISTS (SELECT FROM pg_type e WHERE e.typarray = b.oid)"""
 
 
 def _pin(cur):
@@ -121,20 +128,20 @@ def _read_as(field, array, name, written):
     them (a negative scale or one above the precision needs Postgres 15); `money`, which the driver delivers as cents,
     as `numeric`; `oid`, which it reads as a signed 32-bit integer, as `bigint`. A type the driver cannot name arrives
     as its wire bytes (Arrow's opaque over binary), so it is read as text, typed where it is one of NAMED. Every other
-    type is read as it is (measured in tests/test_run.py)."""
-    column, driver = quote(field.name), (field.metadata or {}).get(b"POSTGRESQL:type", b"").lstrip(b"_")
+    type is read as it is (measured in tests/test_run.py). A domain as its base type, whose name the catalogue gives."""
+    column = quote(field.name)
     item = field.type.value_type if pa.types.is_list(field.type) else field.type
     brackets = "[]" if array else ""
-    if driver in (b"numeric", b"money"):  # a domain over numeric too, which the driver names by its base type
+    if name in ("numeric", "money"):
         m = re.match(r"numeric(\((\d+),(\d+)\))", written)  # a negative scale Postgres 14 cannot have
         typmod = m[1] if m and int(m[3]) <= int(m[2]) else ""
-        money = f"::numeric{brackets}" if driver == b"money" else ""
+        money = f"::numeric{brackets}" if name == "money" else ""
         return f"{column}{money}::text AS {column}", f"numeric{typmod}{brackets}"
-    if driver == b"oid" and not array:
+    if name == "oid" and not array:
         return f"{column}::bigint AS {column}", None
     if array and name == "regproc":  # the driver reads its oids, its text is names: the driver's list, as before 0.10.0
         return column, None
-    if array and (type := "bigint" if driver == b"oid" else NAMED.get(name) or ITEM.get(str(item))):
+    if array and (type := "bigint" if name == "oid" else NAMED.get(name) or ITEM.get(str(item))):
         return f"{column}::text AS {column}", type + "[]"
     # a composite, which the driver reads as a struct it cannot write, goes as its text too
     if (name in NAMED or isinstance(item, pa.OpaqueType) and pa.types.is_binary(item.storage_type)

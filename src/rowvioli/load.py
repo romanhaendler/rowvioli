@@ -242,9 +242,14 @@ def check(conn, t, staged, mirror, log_columns, renamed):
         with long(f"reading {', '.join(n for n, _ in cast)} in every row of {t['name']}"
                   + (" and its change log" if log_columns else "") + " to tell whether each value casts to the "
                   "source's type; raise max_seconds once, until a run has told it"):
-            plan["cast"] = dict(casts(conn, t["mirror"], cast, key))
+            # a consumer's unique index too, which the cast builds anew (ticket arrays/02)
+            unique = sql(conn, "SELECT a.attname::text FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid "
+                               "AND a.attnum = ANY (i.indkey) WHERE i.indrelid = $1::regclass AND i.indisunique",
+                         [t["mirror"]])
+            plan["cast"] = dict(casts(conn, t["mirror"], cast, [*key, *(n for (n,) in unique)]))
             if log_columns:
                 plan["cast"] = dict(casts(conn, t["log_table"], list(plan["cast"].items())))
+    drops = []
     for name, type in mirror:
         if name in renamed.values():
             continue
@@ -283,10 +288,16 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                                     f"and the next run adds it anew: ALTER TABLE {t['mirror']} DROP COLUMN "
                                     f"{quote(name)}")
                 plan["unpinned"].append(name)
-            if not log_columns:
-                raise Exception(f"{changed}, and no change log keeps its values, so a person drops it "
-                                f"and the next run adds it anew: ALTER TABLE {t['mirror']} DROP COLUMN {quote(name)}")
+            if not log_columns:  # stopped below, with every other one, so that one drop leads out
+                drops.append((name, type))
             plan["gone"].append(name)
+    if drops:
+        one = len(drops) == 1
+        raise Exception(", ".join(f"column {n} " + ("has changed its type " if n == drops[0][0] else "")
+                                  + f"from {type} to {types[n]}" for n, type in drops)
+                        + f", and no change log keeps {'its' if one else 'their'} values, so a person drops "
+                        f"{'it' if one else 'them'} and the next run adds {'it' if one else 'them'} anew: ALTER TABLE "
+                        f"{t['mirror']} " + ", ".join(f"DROP COLUMN {quote(n)}" for n, _ in drops))
     # decision 54: the columns the last run recorded and its key (this target name's: an old one that stays keeps the
     # key it had)
     recorded = sql(conn, 'SELECT "column", mirror, "key" FROM _rowvioli.columns WHERE id = $1 AND target_schema = $2 '
@@ -597,20 +608,27 @@ def fit(conn, t, staged, mirror, log_columns, renamed, cast):
 # the types a text column takes in place (decision 54, item 9), without []: those whose text reads the same under any
 # setting of the target, as format_type writes them. Not a date's or a time's, whose text DateStyle and TimeZone read
 IN_PLACE = re.compile(r"numeric(\(\d+,-?\d+\))?|inet|cidr|macaddr8?|bit varying|time with time zone|tsvector|tsquery"
-                      r"|pg_lsn|xid8|(int4|int8|num)(multi)?range")
+                      r"|pg_lsn|xid8|(int4|int8|num|date|ts|tstz)(multi)?range")
+# but a range over dates or timestamps only where each moment of its text is ISO, which every DateStyle reads alike, a
+# timestamptz's with its offset, so that TimeZone does not read it either: before 0.9.1 the text was in the source
+# role's DateStyle (ticket arrays/01). What else its text may hold: brackets, quotes and backslashes of a range or array
+MOMENT = {"date": r"\d{4,}-\d\d-\d\d( BC)?", "ts": r"\d{4,}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?( BC)?",
+          "tstz": r"\d{4,}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?[+-]\d\d(:\d\d){0,2}( BC)?"}
 
 
 def casts(conn, table, columns, key=()):
     """The (column, type) of `columns` whose every value in `table` casts to the type unchanged, in one scan: a value a
-    numeric's modifier rounds does not, nor two values of a `key` column that become one. A value that does not cast
-    raises, and column by column finds which."""
+    numeric's modifier rounds does not, nor a range's moment not in ISO (MOMENT), nor two values of a `key` column, or
+    one under a unique index, that become one. A value that does not cast raises, and column by column finds which."""
     if not columns:
         return []
 
     def unchanged(n, type):
-        n, plain = quote(n), re.sub(r"\(.*?\)", "", type)
+        n, plain, over = quote(n), re.sub(r"\(.*?\)", "", type), re.match(r"(date|ts|tstz)(multi)?range", type)
         return " AND ".join([f"count({n}::{type}) = count({n})"]
                             + [f"bool_and({n}::{type} = {n}::{plain}) IS NOT FALSE"] * (plain != type)
+                            + ([f"bool_and(regexp_replace({n}::text, '{MOMENT[over[1]]}|-?infinity|empty|NULL', '', "
+                                r"""'g') !~ '[^][(){},"\\]') IS NOT FALSE"""] if over else [])
                             + [f"count(DISTINCT {n}::{type}) = count(DISTINCT {n})"] * (n in map(quote, key)))
     try:
         [row] = sql(conn, f"SELECT {', '.join(unchanged(n, type) for n, type in columns)} FROM ONLY {table}")

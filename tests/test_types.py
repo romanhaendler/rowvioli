@@ -9,7 +9,7 @@ from test_checks import failed
 from test_columns_go_and_come import log_replays
 from test_file import files, load  # noqa: F401 (files is a fixture)
 from test_history import MIRROR, again, at
-from test_run import apply, definition, erp, ok, rows, run  # noqa: F401 (erp is a fixture)
+from test_run import apply, column_types, definition, erp, ok, rows, run  # noqa: F401 (erp is a fixture)
 from test_upgrade import old, released_0_9_3  # noqa: F401 (released_0_9_3 is a fixture)
 
 TYPES = ("select format_type(atttypid, atttypmod) from pg_attribute where attname = %s and attrelid in "
@@ -116,6 +116,25 @@ def test_B6_B8_without_a_change_log_a_type_of_another_family_stops_and_says_how_
     again(erp)
     assert erp.target("select format_type(atttypid, atttypmod) from pg_attribute where attname = 'a' "
                       "and attrelid = 'raw_erp.amounts'::regclass") == [("timestamp with time zone",)]
+
+
+def test_without_a_change_log_every_column_of_another_family_is_named_in_the_one_stop_with_its_drop(erp):
+    # the shakedown of 0.10.0: a table with two such columns took a run for each
+    erp.source("create table amounts (id int primary key, a timestamp, b int, c text)")
+    erp.source("insert into amounts values (1, '2024-01-01 12:00', 1, 'x')")
+    apply(erp, definition(erp, '"public.amounts" = { key = ["id"], log = false }\n'))
+    ok(erp)
+    erp.source("alter table amounts alter a type timestamptz, alter b type text")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    drop = 'ALTER TABLE "raw_erp"."amounts" DROP COLUMN "a", DROP COLUMN "b"'
+    assert failed(erp) == ("column a has changed its type from timestamp without time zone to timestamp with time "
+                           "zone, column b from integer to text, and no change log keeps their values, so a person "
+                           f"drops them and the next run adds them anew: {drop}")
+    erp.target(drop)  # the way out
+    again(erp)
+    assert erp.target("select attname, format_type(atttypid, atttypmod) from pg_attribute where attname in ('a', 'b') "
+                      "and attrelid = 'raw_erp.amounts'::regclass order by 1") == [
+        ("a", "timestamp with time zone"), ("b", "text")]
 
 
 # types 0.9.3 delivered as text or text[] (an array of a type the driver cannot name as text), which now arrive as
@@ -259,6 +278,52 @@ def test_a_text_column_whose_source_column_became_a_date_goes_and_comes_and_the_
     log_replays(erp, "raw_erp.amounts")
 
 
+# ranges over dates and timestamps as 0.9.1 to 0.9.3 left them in a text column: in ISO, which every DateStyle reads
+# alike, a timestamptz with the offset of the source role's TimeZone; the source column's type and the value it has then
+SPANS = {"d": ("daterange", "[2024-01-01,2024-02-01)"), "b": ("daterange", '["4713-01-01 BC",12345-06-07)'),
+         "s": ("tsrange", '["2024-01-01 10:00:00","2024-01-02 00:00:00.5")'),
+         "z": ("tstzrange", '["2024-01-01 10:00:00+05:30",infinity)'),
+         "o": ("tstzrange", '["1800-01-01 00:00:00+00:53:28",)'),
+         "m": ("datemultirange", "{[2024-01-01,2024-01-05),[2024-02-01,2024-02-03)}"),
+         "a": ("tstzrange[]", r'{"[\"2024-01-01 00:00:00-03:30\",)",empty}')}
+
+
+@pytest.mark.parametrize("table", ['{ key = ["id"] }', '{ key = ["id"], log = false }', "{}"])
+def test_a_text_column_of_ranges_over_dates_or_timestamps_in_iso_takes_the_sources_type_in_place(erp, table):
+    # ticket arrays/01: they went and came, or stopped the run without a change log
+    erp.source("create table spans (id int, " + ", ".join(f"{c} text{'[]' * t.endswith('[]')}"
+                                                         for c, (t, _) in SPANS.items()) + ")")
+    erp.source(f"insert into spans values (1, {', '.join(['%s'] * len(SPANS))}), (2{', null' * len(SPANS)})",
+               [v for _, v in SPANS.values()])
+    apply(erp, definition(erp, f'"public.spans" = {table}\n'))
+    ok(erp)
+    erp.source("alter table spans " + ", ".join(f"alter {c} type {t} using {c}::{t}" for c, (t, _) in SPANS.items()))
+    # the source role's offsets are now others than the text's, the moments the same
+    erp.source(f"alter database {erp.source('select current_database()')[0][0]} set timezone = 'America/St_Johns'")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    counts = {"inserted": 0, "deleted": 0} if "key" in table else {"inserted": 2, "deleted": 2}
+    assert run(erp, "erp")[1]["tables"]["raw_erp.spans"] == {"status": "ok", "updated": 0, **counts}
+    named = {t: erp.source("select format_type(%s::regtype, null)", [t])[0][0] for t, _ in SPANS.values()}
+    for name in ["raw_erp.spans"] + ["raw_erp.spans__log"] * (table == '{ key = ["id"] }'):
+        assert [t for c, t in column_types(erp, name) if c in SPANS] == [named[t] for t, _ in SPANS.values()]
+    # the source's text, with its offsets, read by the target: the same moments
+    [(_, *texts)] = erp.source(f"select id, {', '.join(f'{c}::text' for c in SPANS)} from spans where id = 1")
+    assert erp.target("select " + ", ".join(f"{c} = %s::{t}" for c, (t, _) in SPANS.items())
+                      + " from raw_erp.spans where id = 1", texts) == [(True,) * len(SPANS)]
+
+
+def test_a_text_column_of_a_range_over_dates_not_in_iso_goes_and_comes_and_the_change_log_keeps_its_text(erp):
+    # as 0.9.0 left it, in the source role's DateStyle: the target would read 03/04 by its own order of day and month
+    amounts(erp, "text", "(1, '[03/04/2020,05/04/2020)'), (2, null)")
+    erp.source("alter table amounts alter a type daterange using '[2020-04-03,2020-04-05)'")
+    again(erp)
+    run = max_run(erp)
+    assert types(erp, "a") == ["daterange", "daterange"]
+    assert erp.target(f"select a__{run}, a::text from raw_erp.amounts__history where id = 1 order by _valid_from") \
+        == [("[03/04/2020,05/04/2020)", None), (None, "[2020-04-03,2020-04-05)")]
+    log_replays(erp, "raw_erp.amounts")
+
+
 @pytest.mark.parametrize("was, value, now", [("text", "1.234", "numeric(10,2)"),
                                              ("text[]", "{1.234}", "numeric(10,2)[]")])
 def test_a_text_column_whose_value_the_sources_numeric_would_round_goes_and_comes_and_keeps_it(erp, was, value, now):
@@ -280,6 +345,29 @@ def test_a_text_key_column_whose_values_would_become_one_goes_the_way_of_a_key_o
     assert failed(erp) == ("column ip has changed its type from text to inet, a type of another family in the key, so "
                            "a row before cannot be told from one after: give the table another target_table, which "
                            "begins a new mirror")
+
+
+@pytest.mark.parametrize("log", [True, False])
+def test_a_text_column_under_a_consumers_unique_index_whose_values_would_become_one_goes_the_old_way(erp, log):
+    # ticket arrays/02: the cast in place failed every run with Postgres's "could not create unique index"
+    erp.source("create table hosts (id int primary key, ip text); "
+               "insert into hosts values (1, '10.0.0.1'), (2, '10.0.0.1/32'), (3, '::1')")
+    apply(erp, definition(erp, f'"public.hosts" = {{ key = ["id"]{"" if log else ", log = false"} }}\n'))
+    ok(erp)
+    erp.target("create unique index ips on raw_erp.hosts (ip)")  # a consumer's
+    erp.source("alter table hosts alter ip type inet using ip::inet")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    if not log:
+        assert failed(erp) == ("column ip has changed its type from text to inet, and no change log keeps its values, "
+                               "so a person drops it and the next run adds it anew: ALTER TABLE "
+                               '"raw_erp"."hosts" DROP COLUMN "ip"')
+        return
+    ok(erp)  # the column goes and comes, and Postgres drops the index with it, which the columns table notes
+    run = max_run(erp)
+    assert types(erp, "ip", "raw_erp.hosts") == ["inet", "inet"]
+    assert erp.target(f"select id, ip__{run} from raw_erp.hosts__log where _run < {run} order by id") == [
+        (1, "10.0.0.1"), (2, "10.0.0.1/32"), (3, "::1")]
+    log_replays(erp, "raw_erp.hosts")
 
 
 @pytest.mark.parametrize("log", [True, False])

@@ -155,6 +155,29 @@ def test_an_enum_and_a_domain_arrive_as_text_and_as_their_base_type(erp):  # cas
     assert erp.target("select m from raw_erp.moods") == [("c",)]
 
 
+@pytest.mark.parametrize("key", ['{ key = ["id"] }', "{}"])
+def test_a_domain_arrives_as_its_base_type_with_its_modifier_single_and_as_an_array(erp, key):
+    # ticket arrays/03: an array of a domain over numeric arrived as text[], two dimensions flattened, in a run that
+    # ended ok, one over inet as one text value; a single one over numeric without its modifier, over inet as text; a
+    # domain over an array flattened
+    erp.source("create domain amount as numeric(10,2); create domain price as amount check (value > 0); "
+               "create domain address as inet; create domain whole as int; create domain grid as int[]")
+    domains = {"n": ("amount", "numeric(10,2)"), "p": ("price", "numeric(10,2)"), "ip": ("address", "inet"),
+               "w": ("whole", "integer")}
+    erp.source("create table doms (id int, " + ", ".join(f"{c} {d}, {c}s {d}[]" for c, (d, _) in domains.items())
+               + ", g grid)")
+    erp.source("insert into doms values (1, 1.5, '{{1.5,2},{3,4}}', 2, '[0:1]={1,2}', '10.0.0.1/8', "
+               "'{{10.0.0.1},{::1}}', 7, '{{1,2},{3,4}}', '{{5,6},{7,8}}'), "
+               "(2, null, '{}', null, '{null}', null, '{}', null, '{}', null)")
+    apply(erp, definition(erp, f'"public.doms" = {key}\n'))
+    ok(erp)
+    assert column_types(erp, "raw_erp.doms") == [("id", "integer")] + [
+        (c + s, b + "[]" * bool(s)) for c, (_, b) in domains.items() for s in ("", "s")] + [("g", "integer[]")]
+    cols = ", ".join(f"{c}::text, {c}s::text" for c in domains) + ", g::text"
+    assert rows(erp.target, f"select id, {cols} from raw_erp.doms") == rows(erp.source, f"select id, {cols} from doms")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.doms"] == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
+
+
 NOTES = '"public.notes" = {}\n'
 
 
@@ -248,17 +271,17 @@ def test_types_the_driver_cannot_name_whose_equality_is_identity_arrive_with_the
 
 
 def test_types_without_an_equality_that_is_identity_or_that_the_target_may_lack_stay_text(erp):
-    # xml has no equality, box compares areas, citext ignores case; an enum, a domain and a composite are a person's
-    # (the driver reads a composite as a struct, which it cannot write: the run failed with its words)
+    # xml has no equality, box compares areas, citext ignores case; an enum, a domain over one and a composite are a
+    # person's (the driver reads a composite as a struct, which it cannot write: the run failed with its words)
     citext = bool(erp.source("select 1 from pg_available_extensions where name = 'citext'"))
-    erp.source("create type mood as enum ('sad', 'ok'); create domain address as inet; "
+    erp.source("create type mood as enum ('sad', 'ok'); create domain feeling as mood; "
                "create type pair as (a int, b text)" +
                ("; create extension citext" if citext else ""))
-    stay = {"x": "xml", "bx": "box", "e": "mood", "a": "address", "xs": "xml[]", "bxs": "box[]", "p": "pair",
+    stay = {"x": "xml", "bx": "box", "e": "mood", "a": "feeling", "xs": "xml[]", "bxs": "box[]", "p": "pair",
             "ps": "pair[]",
             **({"ci": "citext"} if citext else {})}
     erp.source(f"create table odd (id int primary key, {', '.join(f'{c} {t}' for c, t in stay.items())})")
-    values = {"x": "<a>b</a>", "bx": "(1,1),(0,0)", "e": "sad", "a": "10.0.0.1", "xs": "{<a/>}", "bxs": "{(1,1),(0,0)}",
+    values = {"x": "<a>b</a>", "bx": "(1,1),(0,0)", "e": "sad", "a": "ok", "xs": "{<a/>}", "bxs": "{(1,1),(0,0)}",
               "ci": "Anna", "p": '(1,"x, y")', "ps": '{"(2,z)"}'}
     erp.source(f"insert into odd values (1, {', '.join(['%s'] * len(stay))}), (2{', null' * len(stay)})",
                [values[c] for c in stay])
