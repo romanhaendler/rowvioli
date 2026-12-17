@@ -26,3 +26,9 @@ From the shakedown of 2026-12-17 (hosts H2, U1, H4, persona P20):
   after `init` brought the target to 7 and a whole run of 0.10.0 went through: it would turn a column back once.
 - A trigger function of a consumer that names a table without its schema fails the run with a withheld reason;
   the reason does not say that the session's search_path is pg_catalog.
+- Under a limit that fails only some starts, `a run process could not start` is said after nearly every claim, since
+  each claim lets it be said again (37 lines in 70 s under a limit of open files with 31 tables and 6 slots).
+- `run` under that limit ends with exit 1 and its cause; the tables it never tried are in neither its lines nor its JSON.
+- A worker that cannot start a run process claims nothing, so the status view says `no worker is free to take it`.
+- `apply` takes a postgres `url` written as keywords and values; the connector refuses it at the first run and at `list`.
+- A definition file that is not UTF-8 gives Python's sentence, not "save it as UTF-8".
