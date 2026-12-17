@@ -2,13 +2,16 @@
 
 ## 0.10.1 (2026-12-17)
 
-What 0.10.0 left open, and what two reviews of that found. Nothing changes in the target's schema: no `rowvioli init` is needed after 0.10.0.
+What 0.10.0 left open, and what two reviews of that found.
 
 Changed (a working set-up can notice these):
 
+- **The target's schema is version 8: run `rowvioli init` before the workers of 0.10.1 load.** One call brings a target of 0.9.3 (version 6) or of 0.10.0 (version 7) to it; the step replaces the status view and prints no `GRANT`. A worker of 0.10.0 or before refuses the target from then on.
+- **The warning of a late table that no worker took has new words:** `due for 24m and no worker took it: none is running, every slot is busy, or a worker's output says why`. Before, it said `no worker is free to take it`, also while a worker ran that could not start its run processes.
 - **A range of dates or timestamps takes its type in place.** A `text` column of a mirror that holds a `daterange`, `tsrange`, `tstzrange`, one of their multiranges or an array of these becomes the source's type without a column that goes and comes, and a table without a change log no longer stops for it, where every value stands in the ISO form (a `tstzrange` with its offset). That is every mirror loaded by 0.9.1 or later. A column that still holds text in another `DateStyle`, from 0.9.0 or before, follows the old rule, since the target would read `03/04/2020` by its own setting.
 - **A domain arrives as its base type**, with the domain's precision and scale, single and as an array, also a domain over a domain and a domain over an array. A domain over `inet` was `text` and becomes `inet` in place. An array of a domain over `numeric` arrived as `text[]`, and one of two dimensions flattened in a run that ended `ok`, as did a domain over `int[]`: they are written again once in their shape. An array of a domain over `money` failed the run and loads. A domain over an enum or over a type of an extension stays `text`; an array of a domain over an array arrives as `text[]` of the inner arrays' texts.
 - **A table without a change log names every column in one stop.** Columns missing in the source and columns that changed to a type of another family stand in the one reason with one `ALTER TABLE … DROP COLUMN …, DROP COLUMN …`, where each took a run of its own.
+- A single `regproc` arrives as the `bigint` of its function's oid and a `regproc[]` as `bigint[]`, as `oid` does, so that one above 2³¹ does not arrive negative. A mirror keeps its `integer` column until such an oid comes; its `integer[]` column takes `bigint[]` in place at the first run.
 - `apply` and `list` refuse a `postgres` source's `url` written as keywords and values, also one a variable gives; before, `apply` took it and every run refused it.
 - `run` that stops because a run process could not start, or died before its claim, answers every table it did not try as `failed` with that cause, in its lines and its JSON.
 
@@ -18,6 +21,9 @@ Fixed:
 - A worker under a limit that fails only some starts of its run processes said `a run process could not start` after nearly every claim. It says it once, and again after a round in which every start succeeded; one limit is one cause whether or not the system names a file with it, and a run process that died before its claim in the same round is said as well.
 - A line of a run process behind a library's text that holds a brace was lost, and a line missing a field the worker reads ended the worker with a traceback. A claim whose `max_seconds` the worker cannot read is bounded by the default.
 - `key new` that could not write one of its two files whole left the other, or a part, behind, and the next call said the key exists.
+- A run process reads the schema's version again in its claim, under the lock `rowvioli init` holds through its step: none claims a table once an `init` of a later version has run. Before, one that had read the version just before `init` could claim one more table. It holds from this version on, not for a worker of 0.10.0 or before left running.
+- A reason cut at 1,000 characters hides a value the cut falls in from the value's opening quote, also where the value holds quotes of its own; a part of such a value could stay.
+- The run that closes a column a person dropped from the mirror reads the change log once, not twice.
 - A definition file that is not UTF-8 says `<file>: cannot be read: it is not UTF-8; save it as UTF-8`.
 - A reason withheld from a consumer's function that did not find a table, a function or a type now says that the run's session has `search_path = pg_catalog, pg_temp`, and how to give the function a path of its own.
 - docs/connectors.md says what a single `regproc`, `regclass`, `regtype`, `xid`, `cid` and `tid` arrive as; docs/operation.md says that `no worker is free to take it` also stands while a worker cannot start its run processes.

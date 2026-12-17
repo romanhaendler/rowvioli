@@ -48,7 +48,12 @@ def claim(conn, worker, source, table, since=""):
     version = importlib.metadata.version("rowvioli")  # milliseconds, not to be spent under the lock every claim shares
     sql(conn, "BEGIN")
     try:
-        sql(conn, f"SELECT {UNBOUNDED}, pg_advisory_xact_lock(0, 0)")
+        # init's lock, shared: an init waits for the claims under way, and a claim for an init, whose version it then
+        # reads in the next statement; connect() read it before, and an init in between let a program of before claim
+        sql(conn, f"SELECT {UNBOUNDED}, pg_advisory_xact_lock_shared(hashtext('_rowvioli')), "
+                  "pg_advisory_xact_lock(0, 0)")
+        if (schema := sql(conn, "SELECT schema_version FROM _rowvioli.meta")[0][0]) != target.SCHEMA_VERSION:
+            raise SystemExit(target.VERSION.format(schema, target.SCHEMA_VERSION))
         picked = sql(conn, f"SELECT id, source_id FROM ({CLAIMABLE}) c ORDER BY overdue DESC NULLS FIRST LIMIT 1",
                      [source, table, since])
         if not picked:
@@ -1492,9 +1497,10 @@ def write_log(conn, t, staged, log_columns, names, differs, closed, view):
                      JOIN (SELECT DISTINCT ON ({key}) {key}, {gone} FROM ONLY {t['log_table']}
                             ORDER BY {key}, _loaded_at DESC, _op = 'D') l USING ({key})
                     WHERE {current}"""
-        if sql(conn, f"SELECT 1 FROM ({rows}) r LIMIT 1"):  # as above, only with rows; asked once for a column
+        # as above, only with rows, which one read of the change log keeps aside
+        if rowcount(conn, f"CREATE TEMP TABLE _closed (_op, {mine}) AS {rows}"):
             sql(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {mine}) SELECT $1, now(), * "
-                      f"FROM ({rows}) r", [t["run"]])
+                      "FROM _closed", [t["run"]])
     if log_columns and not added and sql(conn, "SELECT to_regclass($1) IS NOT NULL", [t["history"]])[0][0]:
         return
     columns = ", ".join(quote(c) for c, _ in sql(conn, COLUMNS, [t["log_table"]])

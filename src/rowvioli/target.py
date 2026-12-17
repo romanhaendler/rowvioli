@@ -6,7 +6,7 @@ from importlib.resources import files
 
 import adbc_driver_postgresql.dbapi as adbc
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 # schema.sql is version 3; the step at index i brings version 3 + i to 3 + i + 1 (decision 54), with what a worker's
 # role needs on the objects it creates: the program grants nothing, so init prints it
 MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _rowvioli.columns TO worker;\n"
@@ -15,7 +15,9 @@ MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _
               ("sql/migrate_4_5.sql", "GRANT SELECT ON _rowvioli.freshness TO worker;"),
               # new columns of tables and the views replaced in place: no new object, no new right
               ("sql/migrate_5_6.sql", ""),
-              ("sql/migrate_6_7.sql", "")]
+              ("sql/migrate_6_7.sql", ""),
+              # the status view replaced in place: no new object, no new right
+              ("sql/migrate_7_8.sql", "")]
 
 # docs/target.md "Failures": a dead client or network is noticed by Postgres within seconds to a minute. The URL's
 # keepalive is libpq's, so the worker notices a dead server; SESSION is the server's, so Postgres notices a dead worker
@@ -46,6 +48,7 @@ CLAIMABLE = files(__package__).joinpath("sql/claimable.sql").read_text()
 
 
 NO_SCHEMA = "the target has no schema _rowvioli: run `rowvioli init` first"
+VERSION = "the target has schema version {}, this program works with version {}"
 NOT_OWNER = "_rowvioli belongs to the role {0}: run rowvioli init as {0} or as a superuser; nothing was changed"
 
 
@@ -146,7 +149,9 @@ def connect(init=False, versioned=True, pooler=True):
         if not sql(conn, "SELECT to_regclass('_rowvioli.status') IS NOT NULL")[0][0]:
             raise SystemExit(NO_SCHEMA)
         return conn
-    if init:  # a second init waits for the first and reads the version it left (init containers on replicas)
+    # a second init waits for the first and reads the version it left (init containers on replicas); a claim waits
+    # for both, until after the step's COMMIT (load.claim)
+    if init:
         sql(conn, f"SELECT {UNBOUNDED}, pg_advisory_lock(hashtext('_rowvioli'))")
     version = None
     try:
@@ -179,7 +184,7 @@ def connect(init=False, versioned=True, pooler=True):
     if version is None:
         raise SystemExit(NO_SCHEMA)
     if version != SCHEMA_VERSION:
-        raise SystemExit(f"the target has schema version {version}, this program works with version {SCHEMA_VERSION}"
+        raise SystemExit(VERSION.format(version, SCHEMA_VERSION)
                          + (f"; rowvioli init brings it to {SCHEMA_VERSION}" if 3 <= version < SCHEMA_VERSION else ""))
     return conn
 

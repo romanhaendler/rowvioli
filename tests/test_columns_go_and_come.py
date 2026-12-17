@@ -143,6 +143,19 @@ def test_a_column_a_person_dropped_is_closed_by_the_latest_version_of_a_key_the_
                       "_rowvioli.runs) order by customer_no") == [("U", 2)]
 
 
+def test_a_column_a_person_dropped_without_a_value_to_close_sends_the_change_log_no_statement(erp):
+    erp.source("update customers set city = null")
+    ok(erp)  # a consumer's statement trigger fires for a change alone (docs/target.md)
+    erp.target("create table calls (op text); create function note() returns trigger language plpgsql as "
+               "$$ begin insert into public.calls values (tg_op); return null; end $$; "
+               "create trigger note after insert on raw_erp.customers__log for each statement execute function note()")
+    erp.source("alter table customers drop column city")
+    erp.target("alter table raw_erp.customers drop column city")
+    again(erp)
+    assert erp.target(LAST) == [("U", "city", False, "hand", None)]
+    assert erp.target("select * from calls") == []
+
+
 @pytest.mark.parametrize("table", ['{ key = ["customer_no"], log = false }', "{}", "begins"])
 def test_A5_without_a_change_log_a_gone_column_stops_the_run_and_says_how_to_drop_it(erp, table):
     if table == "begins":  # the first run onto a table it did not create, whose change log begins (ticket 17, M5)

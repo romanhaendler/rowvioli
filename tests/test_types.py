@@ -434,6 +434,29 @@ def test_an_integer_array_of_0_9_3_for_an_oid_array_takes_bigint_in_place(erp, l
             == ["_run", "_op", "_loaded_at", "id", "a"]
 
 
+def test_a_regproc_0_9_3_loaded_as_integer_changes_no_row_and_widens_to_bigint_for_an_oid_above_2_31(
+        erp, released_0_9_3):
+    erp.source("create table procs (id int primary key, p regproc, ps regproc[]); "
+               "insert into procs values (1, 'now', '{now,pg_backend_pid}'), (2, null, null)")
+    erp.definition({"erp.toml": definition(erp, '"public.procs" = { key = ["id"] }\n')})
+    erp.target("update _rowvioli.meta set schema_version = 6")  # a target of 0.9.3: version 7 adds no object
+    for args in (["apply", "sources"], ["run"]):
+        assert old(erp, released_0_9_3, *args).returncode == 0
+    assert erp.run("init").returncode == 0
+    assert types(erp, "p", "raw_erp.procs") + types(erp, "ps", "raw_erp.procs") == ["integer"] * 2 + ["integer[]"] * 2
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.procs"] == {"status": "ok", "inserted": 0, "updated": 0,
+                                                             "deleted": 0}
+    # the array takes bigint[] in place, as an oid[]'s; the single column keeps integer while its oids fit
+    assert types(erp, "p", "raw_erp.procs") + types(erp, "ps", "raw_erp.procs") == ["integer"] * 2 + ["bigint[]"] * 2
+    erp.source("update procs set p = 4000000000::oid::regproc, ps = array[4000000000::oid::regproc] where id = 2")
+    again(erp)
+    assert types(erp, "p", "raw_erp.procs") + types(erp, "ps", "raw_erp.procs") == ["bigint"] * 2 + ["bigint[]"] * 2
+    assert erp.target("select p, ps from raw_erp.procs where id = 2") == [(4000000000, [4000000000])]
+    assert erp.target("select _op from raw_erp.procs__log where id = 1") == [("I",)]
+    log_replays(erp, "raw_erp.procs")
+
+
 def test_an_array_of_0_9_3_flattened_from_two_dimensions_is_written_again_once_in_its_shape(erp):
     amounts(erp, "integer[]", "(1, '{{1,2},{3,4}}'), (2, '{5,6}')")
     for table in ("raw_erp.amounts", "raw_erp.amounts__log"):  # as 0.9.3 left them

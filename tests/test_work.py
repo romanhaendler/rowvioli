@@ -777,11 +777,31 @@ def test_a_run_process_whose_target_the_program_refuses_says_why_before_its_clai
     worker = ready.start("work")
     until(lambda: ready.target("select 1 from pg_stat_activity where datname = current_database() and query like "
                                "'%The claimable tables%' and pid <> pg_backend_pid()"))  # it asks what is claimable
-    ready.target("update _rowvioli.meta set schema_version = 8; update _rowvioli.tables set requested_at = now()")
+    ready.target("update _rowvioli.meta set schema_version = 9; update _rowvioli.tables set requested_at = now()")
     time.sleep(4)  # shortcut: a time, not a condition: the run process says it on the worker's stderr alone
     worker.send_signal(signal.SIGTERM)
-    assert ("before it claimed anything: the target has schema version 8, this program works with version 7"
+    assert ("before it claimed anything: the target has schema version 9, this program works with version 8"
             in worker.communicate(timeout=20)[1])
+
+
+def test_a_run_process_whose_target_an_init_of_a_later_version_upgrades_after_its_check_claims_nothing(ready):
+    """Between a run process's check of the version and its claim: the claim waits for the init and reads the
+    version again, so a program of before claims nothing once init has brought the target further."""
+    ready.source("create table customers (id int primary key)")
+    apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
+    waiting = ("select 1 from pg_stat_activity where datname = current_database() and wait_event = 'advisory' "
+               "and pid <> pg_backend_pid()")
+    with psycopg.connect(ready.target_url, autocommit=True) as init:  # as `init` does it: its lock, then its step
+        init.execute("select pg_advisory_lock(hashtext('_rowvioli'))")
+        init.execute("begin")
+        init.execute("update _rowvioli.meta set schema_version = 9")
+        run = ready.start("run")  # its check reads version 8: the step is not committed
+        until(lambda: run.poll() is not None or ready.target(waiting), timeout=30)
+        init.execute("commit")
+        init.execute("select pg_advisory_unlock(hashtext('_rowvioli'))")
+    err = run.communicate(timeout=30)[1]
+    assert "before it claimed anything: the target has schema version 9, this program works with version 8" in err, err
+    assert ready.target("select count(*) from _rowvioli.runs") == [(0,)]
 
 
 def test_work_shows_the_mascot_before_its_start_line_at_a_terminal_and_nothing_that_moves_the_cursor(ready):

@@ -82,9 +82,9 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     cut, so that a password that occurs in the wrapper (`x`, `query`) does not keep it, and with a control or format
     character as `?`. A message that holds a traceback gives the text before it, or the exception's own line (the
     traceback's last) when nothing is before it; ADBC cuts long messages, and the line is cut at 1,000 characters, so
-    the end may be missing, and a quote the cut leaves open hides what follows it. A line saying so, with the
-    exception's type, when there is no message. A database's message that may hold a row's value is withheld
-    (withheld); `source` is the source table, `name` the source's; `keyless`: the table has no key."""
+    the end may be missing, and a value the cut falls in, or a quote it leaves open, hides what follows it. A line
+    saying so, with the exception's type, when there is no message. A database's message that may hold a row's value
+    is withheld (withheld); `source` is the source table, `name` the source's; `keyless`: the table has no key."""
     if reason := withheld(e, step, source, name):
         return plain(scrub(values, reason))
     text = str(e)
@@ -111,8 +111,14 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     # program's own reason is whole: its way out may be a statement to paste
     line = scrub(values, line)
     if not own and len(line) > 1000:
+        # where VALUE finds a value in the whole line, from the first quote that may open it, since a quote of its own
+        # (doubled, \", one of a pair) breaks a count of them before the cut
+        opened = (re.search(r'(?<=: )"', line) if line.endswith('"') else
+                  re.search(r'(?:^|(?<=\s))"', line) if '" is out of range' in line else None)
         line = line[:1000]
-        if line.count('"') % 2:  # the cut took the closing quote of a value: from its opening quote it is the value
+        if opened and opened.start() < 1000:
+            line = line[:opened.start()] + '"***"'
+        elif line.count('"') % 2:  # the cut took the closing quote of a value: from its opening quote it is the value
             line = line[:line.rindex('"')] + '"***"'
     line = VALUE.sub('"***"', line).strip()
     where = "source" if step == "reading the source" else "target"

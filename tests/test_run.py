@@ -317,13 +317,16 @@ def test_an_oid_above_2_31_arrives_as_bigint_single_and_in_an_array(erp):
     assert rows(erp.target, "select * from raw_erp.objects") == [(1, 4000000000, [4000000000, 1]), (2, None, None)]
 
 
-def test_a_regproc_array_arrives_as_the_drivers_list_of_oids_as_before(erp):
-    erp.source("create table procs (id int primary key, ps regproc[])")
-    erp.source("insert into procs values (1, '{now,pg_backend_pid}'), (2, null)")  # names, read by the driver as oids
+def test_a_regproc_single_and_in_an_array_arrives_as_the_bigint_of_its_oid_also_above_2_31(erp):
+    erp.source("create table procs (id int primary key, p regproc, ps regproc[])")  # names, read as their oids
+    erp.source("insert into procs values (1, 'now', '{now,pg_backend_pid}'), (2, null, null), "
+               "(3, 4000000000::oid::regproc, array[4000000000::oid::regproc])")
     apply(erp, definition(erp, '"public.procs" = { key = ["id"] }\n'))
-    ok(erp)
-    assert column_types(erp, "raw_erp.procs") == [("id", "integer"), ("ps", "integer[]")]
-    assert rows(erp.target, "select * from raw_erp.procs") == rows(erp.source, "select id, ps::oid[]::int[] from procs")
+    ok(erp)  # the driver read them as signed 32-bit integers: -294967296
+    assert column_types(erp, "raw_erp.procs") == [("id", "integer"), ("p", "bigint"), ("ps", "bigint[]")]
+    assert rows(erp.target, "select * from raw_erp.procs") == rows(
+        erp.source, "select id, p::oid::bigint, ps::oid[]::bigint[] from procs")
+    assert erp.target("select p, ps from raw_erp.procs where id = 3") == [(4000000000, [4000000000])]
 
 
 # arrays of the types the driver reads as lists, with two values each, and the type the mirror has: the one the list

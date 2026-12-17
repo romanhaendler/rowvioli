@@ -145,7 +145,7 @@ def test_a_target_of_the_released_0_4_1_with_every_stuck_state_is_upgraded_by_in
 
     # the new program refuses the old target, and the old program the new one
     r = rv.run("run")
-    assert r.returncode == 1 and "this program works with version 7; rowvioli init brings it to 7" in r.stderr
+    assert r.returncode == 1 and "this program works with version 8; rowvioli init brings it to 8" in r.stderr
     catalogue = [rv.target(q) for q in CATALOGUE]
     role = f"reader_{rv.target_url.rsplit('/', 1)[1]}"
     rv.target(f"create role {role} login password 'r'")
@@ -160,7 +160,7 @@ def test_a_target_of_the_released_0_4_1_with_every_stuck_state_is_upgraded_by_in
     assert rv.run("init", env={"ROWVIOLI_TARGET_URL": rv.source_url}).returncode == 0
     assert [rv.source(q) for q in CATALOGUE] == [rv.target(q) for q in CATALOGUE]
     r = old(rv, released, "run")
-    assert r.returncode == 1 and "7" in r.stderr and "3" in r.stderr, r.stderr
+    assert r.returncode == 1 and "8" in r.stderr and "3" in r.stderr, r.stderr
 
     rv.target("update _rowvioli.tables set requested_at = now()")
     assert subprocess.run([ROWVIOLI, "run"], cwd=rv.dir, env=rv._env(None), capture_output=True,
@@ -385,7 +385,7 @@ def test_a_comment_on_op_naming_columns_the_change_log_has_several_rows_of_at_on
     assert rv.target("select count(*) from raw_erp.b__log where _run = (select max(run) from _rowvioli.runs)") == [(0,)]
 
 
-def test_a_target_of_the_released_0_5_2_is_brought_to_version_7_by_init_and_a_second_init_changes_nothing(
+def test_a_target_of_the_released_0_5_2_is_brought_to_version_8_by_init_and_a_second_init_changes_nothing(
         rv, released_0_5_2):
     for args in (["init"], ["key", "new"]):
         assert old(rv, released_0_5_2, *args).returncode == 0
@@ -399,7 +399,7 @@ def test_a_target_of_the_released_0_5_2_is_brought_to_version_7_by_init_and_a_se
     shown = lambda out: re.findall(r"public\.customers\s+raw_erp\.customers", out)  # noqa: E731 (the due time moves)
     r = rv.run("init")
     assert r.returncode == 0 and "GRANT SELECT ON _rowvioli.freshness TO worker;" in r.stdout, r.stdout + r.stderr
-    assert rv.target("select schema_version from _rowvioli.meta") == [(7,)]
+    assert rv.target("select schema_version from _rowvioli.meta") == [(8,)]
     assert shown(rv.run("status").stdout) == shown(status.stdout) != []
     # the freshness view measures from the run of 0.5.2 on
     assert rv.target("select target_table, since = finished_at from _rowvioli.freshness, _rowvioli.runs "
@@ -452,7 +452,7 @@ def test_a_target_of_the_released_0_7_0_gets_each_tables_read_and_usual_run_from
     assert rv.run("run").returncode == 0, reasons(rv)
 
 
-def test_a_worker_of_0_9_3_left_running_beside_0_10_0_refuses_the_target_init_brought_to_7_and_keeps_the_types(
+def test_a_worker_of_0_9_3_left_running_beside_0_10_0_refuses_the_target_init_brought_to_8_and_keeps_the_types(
         rv, released_0_9_3):
     """The shakedown of 0.10.0: a worker of 0.9.3 left running delivered an inet column as text again, so with a change
     log the column went and came at each of its runs, and the next run of 0.10.0 made it inet again, each time with a
@@ -468,11 +468,11 @@ def test_a_worker_of_0_9_3_left_running_beside_0_10_0_refuses_the_target_init_br
     lines = said(worker)
     until(lambda: rv.target("select status from _rowvioli.status") == [("ok",)])
     r = rv.run("run")
-    assert r.returncode == 1 and "schema version 6, this program works with version 7; rowvioli init brings it to 7" \
+    assert r.returncode == 1 and "schema version 6, this program works with version 8; rowvioli init brings it to 8" \
         in r.stderr, r.stderr
     assert "raw_erp.hosts" in rv.run("status").stdout  # status reads a target of either version
     r = rv.run("init")  # while the worker of 0.9.3 runs: the step waits for none of its runs
-    assert r.stdout == "the schema _rowvioli is brought from version 6 to 7\nthe schema _rowvioli is ready in the " \
+    assert r.stdout == "the schema _rowvioli is brought from version 6 to 8\nthe schema _rowvioli is ready in the " \
                        "target\n", r.stdout + r.stderr
     # the same schema as a target the new program begins: init it in the source's database
     assert rv.run("init", env={"ROWVIOLI_TARGET_URL": rv.source_url}).returncode == 0
@@ -487,7 +487,7 @@ def test_a_worker_of_0_9_3_left_running_beside_0_10_0_refuses_the_target_init_br
                                      "select run, status from _rowvioli.runs order by 1")]
     assert ("raw_erp.hosts", "ip", "inet") in before[0] and len(before[0]) == 7, before[0]
     rv.target("update _rowvioli.tables set requested_at = now()")
-    refused = "the target has schema version 7, this program works with version 6"
+    refused = "the target has schema version 8, this program works with version 6"
     # its next run process: before 7 it made ip text again (`ip__<run>` retired in the change log)
     until(lambda: any("before it claimed anything: " + refused in line for line in lines)
           or rv.target(shape) != before[0], timeout=20)

@@ -127,9 +127,10 @@ def _read_as(field, array, name, written):
     and docs/connectors.md "Types"). An array is read as its text, which keeps its dimensions and lower bounds, as the
     type the driver's list made of it. `numeric` is read as text, with its precision and scale where the target takes
     them (a negative scale or one above the precision needs Postgres 15); `money`, which the driver delivers as cents,
-    as `numeric`; `oid`, which it reads as a signed 32-bit integer, as `bigint`. A type the driver cannot name arrives
-    as its wire bytes (Arrow's opaque over binary), so it is read as text, typed where it is one of NAMED. Every other
-    type is read as it is (measured in tests/test_run.py). A domain as its base type, whose name the catalogue gives."""
+    as `numeric`; `oid` and `regproc`, which it reads as a signed 32-bit integer, as `bigint`. A type the driver cannot
+    name arrives as its wire bytes (Arrow's opaque over binary), so it is read as text, typed where it is one of NAMED.
+    Every other type is read as it is (measured in tests/test_run.py). A domain as its base type, whose name the
+    catalogue gives."""
     column = quote(field.name)
     item = field.type.value_type if pa.types.is_list(field.type) else field.type
     brackets = "[]" if array else ""
@@ -140,12 +141,11 @@ def _read_as(field, array, name, written):
         typmod = m[1] if m and int(m[3]) <= int(m[2]) else ""
         money = f"::numeric{brackets}" if name == "money" else ""
         return f"{column}{money}::text AS {column}", f"numeric{typmod}{brackets}"
-    if name == "oid" and not array:
+    if name in ("oid", "regproc") and not array:
         return f"{column}::bigint AS {column}", None
-    if array and name == "regproc":  # the driver reads its oids, its text is names: the driver's list, as before 0.10.0
-        return column, None
-    if array and (type := "bigint" if name == "oid" else NAMED.get(name) or ITEM.get(str(item))):
-        return f"{column}::text AS {column}", type + "[]"
+    if array and (type := "bigint" if name in ("oid", "regproc") else NAMED.get(name) or ITEM.get(str(item))):
+        # a regproc's text is names: the text of its oids, which the driver read as before 0.10.0
+        return f"{column}{'::oid[]' * (name == 'regproc')}::text AS {column}", type + "[]"
     # a composite, which the driver reads as a struct it cannot write, goes as its text too
     if (name in NAMED or isinstance(item, pa.OpaqueType) and pa.types.is_binary(item.storage_type)
             or pa.types.is_struct(item)):

@@ -195,6 +195,17 @@ def test_a_quoted_value_longer_than_the_cut_is_hidden_whole_though_the_cut_took_
     assert said == message.format("***").partition(" is out")[0], said
 
 
+@pytest.mark.parametrize("message", ['invalid input syntax for type integer: "{}"', 'value "{}" is out of range for '
+                                     'type integer', 'cannot parse row: "{}"'])
+@pytest.mark.parametrize("value", ['Anna "the boss" Example, ', 'Anna"s ', 'table ""Anna"" ', 'Anna\\"s ',
+                                   "'Anna \"x' ", 'a: "Anna ', "O'Brien "])
+def test_a_quoted_value_longer_than_the_cut_is_hidden_whole_whatever_quotes_of_its_own_it_holds(message, value):
+    # a count of quotes before the cut told whether the cut fell inside the value: a quote of its own broke it
+    for pad in range(len(value)):  # the cut after each of its characters
+        said = reason(message.format("x" * pad + (value + "IBAN DE02120300000000202051 ") * 40))
+        assert said == message.format("***").partition(" is out")[0], said
+
+
 def test_a_key_error_is_a_value_the_connection_lacks_only_where_the_connection_lacks_that_key():
     assert missing_value(KeyError("url"), {"host": "x"}, "erp") == (
         "the connection of source erp has no url: it belongs in the source's connection block, which apply stores")
