@@ -153,3 +153,21 @@ def test_a_share_stop_of_a_table_taken_over_says_first_that_rowvioli_has_not_pub
     assert failed(erp) == ("raw_erp.customers exists, rowvioli has not published it and it holds 15 rows, of which "
                            "87 % would be deleted, more than max_delete_share = 0.5 allows: check that target_table "
                            "names the table meant; if so, max_delete_share = 1.0 on the table lets one run through")
+
+
+@pytest.mark.parametrize("change", ["alter table customers add column phone text",
+                                    "alter table customers drop column city"])
+def test_a_mirror_that_is_a_partition_stops_where_the_run_would_change_its_columns_naming_the_parent(erp, change):
+    # a shakedown's: a pasted DROP COLUMN failed with "cannot drop inherited column", an added one with SQLSTATE 42809
+    erp.target("create table public.all_customers (customer_no int primary key, name text, city text) partition by "
+               "range (customer_no)")
+    ok(erp)
+    erp.target("alter table public.all_customers attach partition raw_erp.customers for values from (0) to (100)")
+    erp.source(change)
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == ("raw_erp.customers is a partition of public.all_customers, which gives it its columns, and "
+                           "this run would change them: detach it, and the next run goes on: ALTER TABLE "
+                           'public.all_customers DETACH PARTITION "raw_erp"."customers"')
+    erp.target('alter table all_customers detach partition raw_erp.customers')
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)

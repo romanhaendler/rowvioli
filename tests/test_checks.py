@@ -794,8 +794,9 @@ def test_a_message_a_function_in_pl_perl_or_pl_python_in_a_source_view_raises_is
                              "values, so it is left out here: the source's server log or a trace has it")
 
 
-KEPT = ("a trigger on the mirror raw_erp.{table} kept {kept}, so the mirror would differ from the source; nothing was "
-        "published: drop it or disable it, and the next run goes on")
+KEPT = ("the trigger keep on the mirror raw_erp.{table} kept {kept}, so the mirror would differ from the source; "
+        "nothing was published: drop it or disable it, and the next run goes on: ALTER TABLE \"raw_erp\".\"{table}\" "
+        "DISABLE TRIGGER \"keep\"")
 NULL = "create function nothing() returns trigger language plpgsql as $$ begin return null; end $$;\n"
 
 
@@ -925,8 +926,9 @@ LOG_RULE = ("raw_erp.customers__log has the rule keep, which does something inst
     ("create table public.aud (n int);\ncreate rule keep as on insert to raw_erp.customers__log do instead insert into "
      "public.aud values (1)", LOG_RULE),
     (NULL + "create trigger keep before insert on raw_erp.customers__log for each row execute function nothing()",
-     "a trigger on the change log raw_erp.customers__log kept 3 of 3 rows from being inserted, so the change log "
-     "would lose them; nothing was published: drop it or disable it, and the next run goes on"),
+     "the trigger keep on the change log raw_erp.customers__log kept 3 of 3 rows from being inserted, so the change "
+     "log would lose them; nothing was published: drop it or disable it, and the next run goes on: ALTER TABLE "
+     "\"raw_erp\".\"customers__log\" DISABLE TRIGGER \"keep\""),
     # a rule or trigger on the change log's delete only keeps old rows that log_keep would forget: no stop
     ("create rule keep as on delete to raw_erp.customers__log do instead nothing", None),
     # a rule that does not fire, and a rule of the history view, which is a view's _RETURN and a run's no business
@@ -984,3 +986,45 @@ def test_a_consumers_trigger_that_writes_the_mirror_in_a_subtransaction_stops_no
     erp.source("alter table things drop column extra")
     erp.target("update _rowvioli.tables set requested_at = now()")
     ok(erp)
+
+
+@pytest.mark.parametrize("table, on, way", [
+    ("customers", "customers", "force"), ("notes", "notes", "force"), ("customers", "customers__log", "force"),
+    ("customers", "customers", "owner"), ("customers", "customers", "bypassrls")])
+def test_row_level_security_that_hides_rows_from_the_worker_stops_the_run_before_it_reads(erp, table, on, way):
+    # a shakedown's: a table without a key grew at every run by what the run could not see, one with a key failed with
+    # a duplicate key and advice that could not help
+    from test_history import WORKER
+    db = erp.target("select current_database()")[0][0]
+    worker = f"rls_{db}"
+    key = ' key = ["customer_no"] ' if table == "customers" else ""
+    apply(erp, definition(erp, f'"public.{table}" = {{{key}}}\n'))
+    erp.target(f"create role {worker} login password 'w'; create schema raw_erp authorization {worker}")
+    try:
+        for statement in WORKER.format(worker, db).split(";\n"):
+            erp.target(statement)
+        env = {"ROWVIOLI_TARGET_URL": erp.target_url.replace("postgres:harness-pw-7@", f"{worker}:w@")}
+        assert erp.run("run", env=env).returncode == 0
+        erp.target(f"alter table raw_erp.{on} enable row level security; create policy p on raw_erp.{on} using (false) "
+                   "with check (true)")
+        if way != "owner":
+            erp.target(f"alter table raw_erp.{on} force row level security")
+        if way == "bypassrls":
+            erp.target(f"alter role {worker} bypassrls")
+        erp.source(f"insert into {table} values " + ("(4, 'Dora', 'Ulm')" if key else "('c', 3)"))
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        before = rows(erp.target, f"select * from raw_erp.{table}")
+        r = erp.run("run", env=env)
+        if way != "force":  # the owner without FORCE, a role with BYPASSRLS: row security is not active for it
+            assert r.returncode == 0, r.stdout
+            assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")
+            return
+        assert r.returncode == 1
+        assert erp.target("select reason from _rowvioli.runs order by run desc limit 1")[0][0] == (
+            f"row level security is active on raw_erp.{on} for the worker's role {worker}, which sees only the rows "
+            "its policies let through, so a run would write again what it does not see; the program cannot tell a "
+            "policy that lets every row through: drop it, or let the role through, and the next run goes on: ALTER "
+            f'TABLE "raw_erp"."{on}" NO FORCE ROW LEVEL SECURITY, or ALTER ROLE "{worker}" BYPASSRLS')
+        assert rows(erp.target, f"select * from raw_erp.{table}") == before
+    finally:
+        erp.target(f"drop schema raw_erp cascade; drop owned by {worker}; drop role {worker}")

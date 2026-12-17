@@ -73,4 +73,4 @@ Answer of `run` on stdout:
 |---|---|
 | 0 | No table failed. |
 | 1 | At least one table failed. The other tables are published. A target lost while `run` waits for its runs answers each table in flight as failed with `connection to the target lost`, or, where the target stopped answering, with `the target gave no answer for 60 seconds: …`. A run process that could not start or ended before it claimed a table stops `run` from starting more: each table it did not try is answered as failed with the first such cause as its reason. |
-| 130 | Ctrl+C: the run processes are ended, one line on stderr says so, nothing is on stdout. |
+| 130 | Ctrl+C: the run processes are ended, one line on stderr says so, nothing is on stdout. `status`, `apply` and `list` end so too, with `stopped by Ctrl+C`. |

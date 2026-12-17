@@ -319,3 +319,19 @@ def test_check_prints_a_late_table_with_no_grace_time_and_status_still_exits_0(r
         assert r.returncode == 1 and [l.split()[1] for l in r.stdout.splitlines()[1:]] == ["late"], r.stdout
         assert rv.run("status").returncode == 0
     assert "late" in " ".join(rv.run("status", "--help").stdout.split())
+
+
+def test_ctrl_c_while_status_waits_for_the_target_ends_it_as_run_does_without_a_traceback(rv, add):
+    # a review's: Ctrl+C in the wait of a minute ended in a KeyboardInterrupt traceback from work.ask
+    import signal
+
+    from conftest import until
+    add("erp", "orders")
+    with psycopg.connect(rv.target_url) as held:
+        held.execute("lock table _rowvioli.tables in access exclusive mode")
+        p = rv.start("status")
+        until(lambda: rv.target("select count(*) from pg_stat_activity where datname = current_database() and "
+                                "wait_event_type = 'Lock'")[0][0] == 1)
+        p.send_signal(signal.SIGINT)
+        out, err = p.communicate(timeout=30)
+    assert (p.returncode, out, err) == (130, "", "stopped by Ctrl+C\n")

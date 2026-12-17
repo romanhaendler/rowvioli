@@ -67,6 +67,9 @@ def main():
                                 else f"running {a.command}"))
     except work.Silent as e:  # the bound of `run` and `work` (work.ask)
         stop(f"the target gave {e.args[0]}")
+    except KeyboardInterrupt:  # Ctrl+C in a command that has no handler of its own, as `run` and `work` answer it
+        work.out("stopped by Ctrl+C\n")
+        raise SystemExit(130) from None
     except SystemExit as e:
         if not isinstance(e.code, str):
             raise
@@ -226,10 +229,10 @@ def print_tables(directory, name):
     if not hasattr(connector, "tables"):
         raise SystemExit(f"connector {s['type']} of source {name} cannot list tables")
     try:
-        tables = connector.tables(s["connection"])
+        tables = connector.tables(reason.Connection(s["connection"]))
     except Exception as e:  # a driver may quote the connection in its message
         values = reason.connection_values(s["connection"], reason.READABLE.get(s["type"], ()))
-        if text := reason.missing_value(e, s["connection"], name):
+        if text := reason.missing_value(e, name):
             raise SystemExit(reason.plain(reason.scrub(values, text)))
         line = reason.reason_line(values, e, "reading the source")
         # its hint on a stored connection fits a list from the target, not one from a definition read just now

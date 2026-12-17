@@ -1069,15 +1069,28 @@ def test_staging_names_a_column_only_where_postgres_refused_a_value_of_it(monkey
     from rowvioli import load
 
     def sql(conn, query, params=None):
-        if "server_version_num" in query:
-            return [(False,)]  # Postgres 14 or 15, which have no pg_input_is_valid
         raise Refused(alter if query.startswith("ALTER") else probe)
     monkeypatch.setattr(load, "sql", sql)
+    monkeypatch.setattr(load.target, "SERVER_VERSION", 140000)  # Postgres 14 or 15, which have no pg_input_is_valid
     with pytest.raises(Exception) as e:
-        load.cast_staged(None, {"source_table": "public.amounts"}, ['ALTER "a" TYPE inet USING "a"::inet'],
-                         {"a": "inet"})
+        load.cast_staged(None, {"source_table": "public.amounts", "type": "lab"},
+                         ['ALTER "a" TYPE inet USING "a"::inet'], {"a": "inet"})
     assert (str(e.value).startswith("public.amounts: column a has a value") if said == "a value"
             else getattr(e.value, "sqlstate", None) == said), str(e.value)
+
+
+@pytest.mark.parametrize("connector, asked", [("postgres", False), ("lab", True)])
+def test_the_staged_values_are_asked_before_their_cast_only_of_a_connector_other_than_postgres(monkeypatch, connector,
+                                                                                              asked):
+    # a review's: a scan of every run of every table with a numeric, an array or an inet column, for the postgres
+    # connector, whose text is the source's own output of the type
+    from rowvioli import load
+    sent = []
+    monkeypatch.setattr(load, "sql", lambda conn, query, params=None: sent.append(query) or [(True,)])
+    monkeypatch.setattr(load.target, "SERVER_VERSION", 160000)
+    load.cast_staged(None, {"source_table": "public.amounts", "type": connector},
+                     ['ALTER "a" TYPE inet USING "a"::inet'], {"a": "inet"})
+    assert [q.startswith("SELECT bool_and(pg_input_is_valid") for q in sent] == [True] * asked + [False]
 
 
 @pytest.mark.parametrize("stated", [True, False])

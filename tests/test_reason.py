@@ -393,13 +393,19 @@ def test_a_message_python_or_arrow_builds_from_a_value_is_withheld_with_its_type
     assert reason_line([], raised(lambda _: error(), None), "reading the source") == said
 
 
-def test_a_key_error_is_a_value_the_connection_lacks_only_where_the_connection_lacks_that_key():
-    assert missing_value(KeyError("url"), {"host": "x"}, "erp") == (
-        "the connection of source erp has no url: it belongs in the source's connection block, which apply stores")
-    # a connector's own row["url"], a key that is no text, none: an ordinary error
-    for error, connection in [(KeyError("url"), {"url": "x"}), (KeyError(1), {}), (KeyError(), {}),
-                              (ValueError("url"), {})]:
-        assert missing_value(error, connection, "erp") is None
+def test_a_key_error_is_a_value_the_connection_or_the_options_lack_only_where_they_raised_it():
+    from rowvioli.reason import Connection, Options
+    for given, said in [(Connection({"host": "x"}), "the connection of source erp has no url: it belongs in the "
+                                                    "source's connection block, which apply stores"),
+                        (Options({"rows": "x"}), "public.t: the table has no option url, which the connector reads: it "
+                                                 "belongs in its definition")]:
+        with pytest.raises(KeyError) as e:  # a connector that catches KeyError still catches it
+            given["url"]
+        assert missing_value(e.value, "erp", "public.t") == said
+        assert given.get("url") is None and dict(given) == {k: v for k, v in given.items()}
+    # a shakedown's: a connector's own {"city": 1}[a row's value] was taken for the connection's, with the value
+    for error in [KeyError("Anna Example"), KeyError("url"), KeyError(1), ValueError("url")]:
+        assert missing_value(error, "erp", "public.t") is None
     # a field's name, the common slip of a connector of one's own: shown (decision 54, item 8)
     assert reason_line([], KeyError("city"), "reading the source", "public.t", "erp") == "KeyError: 'city'"
 

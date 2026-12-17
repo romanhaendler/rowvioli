@@ -46,3 +46,26 @@ def test_another_roles_functions_and_tables_in_public_are_not_used_by_a_run(bag)
     assert rerun(bag)["status"] == "ok"
     assert bag.target("select count(*) from raw_erp.bag") == [(98,)]
     assert bag.target("select count(*) from public._diff") == [(0,)]
+
+
+def test_a_role_that_may_not_set_lc_messages_is_not_made_to_try_which_would_log_an_error_at_every_connection(rv):
+    # a shakedown's: 1,010 lines of "permission denied to set parameter" in the server log of one session of work
+    import os
+    import subprocess
+    db = rv.target("select current_database()")[0][0]
+    role = f"plain_{db}"
+    rv.run("init")
+    rv.target(f"create role {role} login password 'w'; alter role {role} set lc_messages = 'en_US.utf8'; "
+              f"grant usage on schema _rowvioli to {role}; grant select on _rowvioli.status to {role}")
+
+    def denied():
+        log = subprocess.run(["docker", "logs", os.environ["ROWVIOLI_TEST_SERVERS"].split(",")[1]],
+                             capture_output=True, text=True).stderr
+        return log.count('permission denied to set parameter "lc_messages"')
+    try:
+        before = denied()
+        r = rv.run("status", env={"ROWVIOLI_TARGET_URL": rv.target_url.replace("postgres:harness-pw-7@", f"{role}:w@")})
+        assert r.returncode == 0, r.stderr
+        assert denied() == before
+    finally:
+        rv.target(f"drop owned by {role}; drop role {role}")

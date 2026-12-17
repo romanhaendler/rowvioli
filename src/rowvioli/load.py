@@ -22,7 +22,7 @@ from datetime import datetime
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from . import contract, seal, target
+from . import contract, reason, seal, target
 from .reason import READABLE, connection_values, lost, missing_value, pasted, plain, reason_line, target_secrets
 from .definition import CONTROL, RESERVED
 from .target import CLAIMABLE, UNBOUNDED, literal, quote, sql
@@ -43,7 +43,13 @@ TABLE = """SELECT t.id, s.name AS source, s.type, s.connection, s.key_id, t.sour
                           JOIN pg_namespace n ON n.oid = c.relnamespace
                     WHERE n.nspname = t.target_schema AND r.is_instead AND r.ev_enabled IN ('O', 'A')
                       AND (c.relname = t.target_table AND r.ev_type IN ('2', '3', '4')
-                           OR c.relname = t.target_table || '__log' AND r.ev_type = '3')) AS instead
+                           OR c.relname = t.target_table || '__log' AND r.ev_type = '3')) AS instead,
+                  -- mirror and change log under row level security the worker's role is subject to: false for their
+                  -- owner without FORCE, a superuser and a role with BYPASSRLS
+                  (SELECT json_agg(json_build_array(c.relname, c.relforcerowsecurity) ORDER BY c.relname)::text
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = t.target_schema AND c.relname IN (t.target_table, t.target_table || '__log')
+                      AND c.relkind = 'r' AND CASE WHEN c.relrowsecurity THEN row_security_active(c.oid) END) AS hidden
              FROM _rowvioli.tables t JOIN _rowvioli.sources s ON s.name = t.source WHERE t.id = $1"""
 
 # the columns of a table by name and type as Postgres shows them; none for a table that does not exist
@@ -109,6 +115,15 @@ def load(conn, t):
     if t["kind"]:  # what the claim found at the mirror's name, which no statement of a run fits
         raise Exception(f"{t['name']} is {t['kind']}, where the mirror is to be a table of its own, which rowvioli "
                         "creates or takes over: give the table another target_table")
+    if t["hidden"]:  # a run that does not see every row writes again what it does not see
+        tables, role = json.loads(t["hidden"]), reason.ROLE
+        raise Exception(f"row level security is active on {' and '.join(t['schema'] + '.' + n for n, _ in tables)} "
+                        f"for the worker's role {role}, which sees only the rows its policies let through, so a run "
+                        "would write again what it does not see; the program cannot tell a policy that lets every row "
+                        "through: drop it, or let the role through, and the next run goes on: "
+                        + "; ".join(f"ALTER TABLE {quote(t['schema'])}.{quote(n)} {'NO FORCE' if forced else 'DISABLE'}"
+                                    " ROW LEVEL SECURITY" for n, forced in tables)
+                        + f", or ALTER ROLE {pasted(role)} BYPASSRLS")
     if t["instead"]:  # Postgres counts what the rule did, so no count of the run could tell
         rules, said = json.loads(t["instead"]), []
         for table in dict.fromkeys(table for table, _ in rules):
@@ -122,8 +137,8 @@ def load(conn, t):
     t["step"] = "reading the source"
     try:
         rows_read = stage(conn, t)
-    except KeyError as e:  # a value the connector reads and the connection lacks, in the program's words
-        if text := "fields" in t and t["step"] == "reading the source" and missing_value(e, t["fields"], t["source"]):
+    except KeyError as e:  # a value the connector reads and the connection or the options lack, in the program's words
+        if t["step"] == "reading the source" and (text := missing_value(e, t["source"], t["source_table"])):
             raise Exception(text) from None
         raise
     t["step"] = "checking the data"
@@ -200,16 +215,28 @@ def load(conn, t):
             time.sleep(0.1)
 
 
-def held(t, short, log=False):
+def held(conn, t, short, log=False):
     """Fails the run where a consumer's trigger on the mirror, or with `log` on the change log, kept rows of it from
     changing, which Postgres does without a word (a BEFORE trigger that returns NULL; a rule DO INSTEAD stops the run
-    before, in load()): `short`, (what, rows kept, rows the run changed). Before COMMIT, so nothing is published."""
-    if said := [f"{n} of {of} rows from being {what}" for what, n, of in short if n]:
-        raise Exception((f"a trigger on the change log {t['name']}__log kept {' and '.join(said)}, so the change log "
-                         "would lose them" if log else
-                         f"a trigger on the mirror {t['name']} kept {' and '.join(said)}, so the mirror would differ "
-                         "from the source") + "; nothing was published: drop it or disable it, and the next run goes "
-                        "on")
+    before, in load()): `short`, (what, rows kept, rows the run changed). Before COMMIT, so nothing is published. Names
+    the enabled row-level BEFORE triggers of the table for those events, which only this stop reads."""
+    if not (said := [f"{n} of {of} rows from being {what}" for what, n, of in short if n]):
+        return
+    table, name = (t["log_table"], f"{t['name']}__log") if log else (t["mirror"], t["name"])
+    events = sum({"inserted": 4, "deleted": 8, "updated": 16}[what] for what, n, _ in short if n)
+    # tgtype: 1 a row's, 2 before; tgenabled O and A fire in a session of origin, as the run's is
+    [(names,)] = sql(conn, "SELECT array_agg(tgname::text ORDER BY tgname) FROM pg_trigger WHERE tgrelid = "
+                           "$1::regclass AND NOT tgisinternal AND tgenabled IN ('O', 'A') AND tgtype & 3 = 3 AND "
+                           f"tgtype & {events} <> 0", [table])
+    where, so = (f"the change log {name}", "so the change log would lose them") if log else \
+        (f"the mirror {name}", "so the mirror would differ from the source")
+    if not names:  # dropped or disabled since, or another cause
+        raise Exception(f"{where} kept {' and '.join(said)}, {so}, though no enabled BEFORE trigger on it does that "
+                        "now; nothing was published, and the next run compares again")
+    raise Exception(f"the trigger{'s' if names[1:] else ''} {' or '.join(names)} on {where} kept {' and '.join(said)}"
+                    f", {so}; nothing was published: drop {'them' if names[1:] else 'it'} or disable "
+                    f"{'them' if names[1:] else 'it'}, and the next run goes on: "
+                    + "; ".join(f"ALTER TABLE {table} DISABLE TRIGGER {pasted(n)}" for n in names))
 
 
 def acting(stated, had, delivered, logged):
@@ -718,7 +745,7 @@ def casts(conn, table, columns, key=()):
     message would write the value into the server log; before, it raises, and column by column finds which."""
     if not columns:
         return []
-    [(ask,)] = sql(conn, "SELECT current_setting('server_version_num')::int >= 160000")
+    ask = target.SERVER_VERSION >= 160000
 
     def unchanged(n, type):
         n, plain, over = quote(n), re.sub(r"\(.*?\)", "", type), MOMENT.get(type.removesuffix("[]"))
@@ -783,8 +810,8 @@ def stage(conn, t):
         connection = seal.unseal(os.environ["ROWVIOLI_KEY_FILE"], t["key_id"], t["source"], t["connection"])
     except Exception as e:
         raise Exception(f"the connection of source {t['source']} cannot be decrypted on worker {t['worker']}: {e}")
-    t["values"], t["fields"] = connection_values(connection, READABLE.get(t["type"], ())), set(connection)
-    options = dict(t["options"])
+    t["values"] = connection_values(connection, READABLE.get(t["type"], ()))
+    connection, options = reason.Connection(connection), reason.Options(t["options"])
     options.pop("renamed", None)  # the run's, not the connector's (decision 54)
     batches = stream(connector.read(connection, t["source_table"], options), t["type"])
     if batches is None:
@@ -912,11 +939,13 @@ def cast_staged(conn, t, altered, typed):
     """The staging table's columns `altered` in one ALTER, so it is rewritten once. Where a value of a column the
     connector types does not cast, Postgres names no column and its message may hold the value, which goes to the
     target's server log too: from Postgres 16 every typed column is asked first, in one scan, so that nothing raises;
-    before, each is probed after the ALTER failed, and the first that fails is named."""
+    before, each is probed after the ALTER failed, and the first that fails is named. Not asked of the `postgres`
+    connector, whose text is the source's own output of the type under pinned settings: a scan of every run for a
+    failure it practically cannot have, which the probe names all the same."""
     def refused(n, type, state=""):
         return Exception(f"{t['source_table']}: column {n} has a value that the target does not cast to {type}, the "
                          f"type the connector gives it{state}; cast it to text in a view of the source")
-    if typed and sql(conn, "SELECT current_setting('server_version_num')::int >= 160000")[0][0]:
+    if typed and t["type"] != "postgres" and target.SERVER_VERSION >= 160000:
         valid = sql(conn, "SELECT " + ", ".join(f"bool_and(pg_input_is_valid({quote(n)}::text, {literal(type)})) "
                                                 "IS NOT FALSE" for n, type in typed.items()) + " FROM _stage")[0]
         if bad := [(n, type) for (n, type), fits in zip(typed.items(), valid) if not fits]:
@@ -955,7 +984,7 @@ def whole(batches, t):
     a decimal256 a hundred times slower than its text, so that goes as text, and stage() makes it numeric."""
     # shortcut: top-level columns only, a decimal256 in a list or struct goes the driver's slow way, and not an
     # interval's nanoseconds; upgrade when a source delivers one
-    def held(type):
+    def kept(type):
         if pa.types.is_uint64(type):
             return pa.decimal128(20, 0)
         if pa.types.is_decimal256(type):
@@ -964,7 +993,7 @@ def whole(batches, t):
             return type
         return pa.timestamp("us", type.tz) if pa.types.is_timestamp(type) else \
             pa.time64("us") if pa.types.is_time64(type) else pa.duration("us")
-    schema = pa.schema([f.with_type(held(f.type)) for f in batches.schema], metadata=batches.schema.metadata)
+    schema = pa.schema([f.with_type(kept(f.type)) for f in batches.schema], metadata=batches.schema.metadata)
     if schema.equals(batches.schema):
         return batches
 
@@ -1146,10 +1175,17 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
             sql(conn, f"CREATE SCHEMA IF NOT EXISTS {quote(t['schema'])}")
         sql(conn, "SELECT pg_advisory_unlock(hashtext($1))", [t["schema"]])
     changes, view = {}, None
+    added = not new and dict(staged).keys() - {moved.get(n, n) for n, _ in mirror}
+    if (added or any(v for k, v in plan.items() if k != "closed")) and (parent := sql(
+            conn, "SELECT inhparent::regclass::text FROM pg_inherits JOIN pg_class ON oid = inhrelid WHERE inhrelid = "
+                  "$1::regclass AND relispartition", [t["mirror"]])):  # Postgres refuses each change but on the parent
+        raise Exception(f"{t['name']} is a partition of {parent[0][0]}, which gives it its columns, and this run would "
+                        f"change them: detach it, and the next run goes on: ALTER TABLE {parent[0][0]} DETACH "
+                        f"PARTITION {t['mirror']}")
     if any(v for k, v in plan.items() if k != "closed"):  # anything but added columns and closed ones, rows alone
         lock(conn, t)
         changes, view = carry_out(conn, t, plan)
-    elif not new and dict(staged).keys() - {moved.get(n, n) for n, _ in mirror}:
+    elif added:
         # added columns alone: mirror, change log and history view are altered one after the other, so a run that waited
         # for one while holding another could deadlock with a consumer reading them (story 43)
         lock(conn, t)
@@ -1193,7 +1229,7 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         inserted = rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff d WHERE _op = 'I'"
                                   f"{lost}") if counts["inserted"] or lost else 0
         # fewer rows than the diff's: a row a person deleted while the run compared, a U that differs only in a column
-        # that went, or a consumer's trigger or rule that kept it, which the diff's rows the mirror does not show tell
+        # that went, or a consumer's trigger that kept it, which the diff's rows the mirror does not show tell
         if deleted < counts["deleted"] or updated + inserted < counts["updated"] + counts["inserted"]:
             first = quote(t["key"][0])
             # a row this run wrote is its, whatever a trigger made of its values: its xmin is the run's transaction
@@ -1206,7 +1242,8 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
                                                ELSE m.{first} IS NULL OR age(m.xmin) > 0
                                                     AND ROW({diffs}) IS DISTINCT FROM ROW({mirrors}) END
                                          GROUP BY 1"""))
-            held(t, [("deleted", missed.get("D"), counts["deleted"]), ("updated", missed.get("U"), counts["updated"]),
+            held(conn, t, [("deleted", missed.get("D"), counts["deleted"]),
+                           ("updated", missed.get("U"), counts["updated"]),
                      ("inserted", missed.get("I"), counts["inserted"])])
         # the counts are the mirror's: a U only the change log gets, for a column that went, updates no row of it
         counts = {**counts, "updated": updated + inserted - counts["inserted"]}
@@ -1226,24 +1263,24 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
             sql(conn, "SET LOCAL enable_hashjoin = on")
             sql(conn, "SET LOCAL enable_mergejoin = on")
             sql(conn, "RESET random_page_cost")
-        if deleted != counts["deleted"]:  # the copies still there a consumer's trigger or rule kept
-            held(t, [("deleted", sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']} m, {copies}")[0][0],
+        if deleted != counts["deleted"]:  # the copies still there a consumer's trigger kept
+            held(conn, t, [("deleted", sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']} m, {copies}")[0][0],
                       counts["deleted"])])
             raise Exception(f"the mirror of {t['name']} was changed or rewritten while this run compared; nothing "
                             "was published, the next run compares again")
         inserted = rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series("
                                   f"1, {n}) AS _g({i}) WHERE {n} > 0") if counts["inserted"] else 0
-        held(t, [("inserted", counts["inserted"] - inserted, counts["inserted"])])
+        held(conn, t, [("inserted", counts["inserted"] - inserted, counts["inserted"])])
     else:  # replaced as a whole (decision 54): a first run, a widened column, more than half gone without a key, or
         # under another key
         deleted = 0 if new else rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
         # fewer than load() counted: a trigger kept those still there. shortcut: a row a person adds between the
         # delete and the count is counted as kept; a data-modifying WITH, one snapshot, refuses a DO ALSO rule
         if not new and deleted < t["before"]:
-            held(t, [("deleted", sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']}")[0][0], t["before"])])
+            held(conn, t, [("deleted", sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']}")[0][0], t["before"])])
         counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _stage")
                   if rows_read else 0, "updated": 0, "deleted": deleted}
-        held(t, [("inserted", rows_read - counts["inserted"], rows_read)])
+        held(conn, t, [("inserted", rows_read - counts["inserted"], rows_read)])
     # once the old rows are gone, which may hold the new key twice; a new mirror's after its rows, which is faster
     if t["key"] and (new or plan["key"]):
         primary = ", ".join(quote(k) for k in t["key"])
@@ -1679,7 +1716,6 @@ def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True
     try:
         sql(conn, statement)
         done = True
-        sql(conn, "RELEASE SAVEPOINT alter")  # the mirror's rows are written in the transaction itself (publish)
     except Exception as e:
         details = {k.decode(): v.decode() for k, v in getattr(e, "details", None) or []}
         state = details.get("PG_DIAG_SQLSTATE")
@@ -1691,7 +1727,6 @@ def alter(conn, t, why, statement, table, columns=(), constraint=None, drop=True
                           or state != "55P03" and "PG_DIAG_MESSAGE_DETAIL" not in details):
             raise
         sql(conn, "ROLLBACK TO SAVEPOINT alter")
-        sql(conn, "RELEASE SAVEPOINT alter")
         done = False
         found = sql(conn, IN_THE_WAY, [table, json.dumps(columns), t["history"] if t["key"] and t["log"] else None,
                                        constraint, drop])
@@ -1737,7 +1772,7 @@ def write_log(conn, t, staged, log_columns, names, differs, closed, view):
     if rows:  # now() is the transaction's moment, the one that goes into tables.loaded_at
         logged = rowcount(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {names}) SELECT "
                                 f"{int(t['run'])}, now(), * FROM ({rows}) r")  # with a parameter, no count
-        held(t, [("inserted", differs - logged, differs)], log=True)
+        held(conn, t, [("inserted", differs - logged, differs)], log=True)
     if closed:  # after this run's rows, in one pass over the change log (tickets 17, M3, and 18)
         key, mine, mirrored, gone = (", ".join(f"{a}{quote(c)}" for c in cs) for a, cs in (
             ("", t["key"]), ("", dict(staged)), ("m.", dict(staged)), ("", closed)))
@@ -1752,7 +1787,7 @@ def write_log(conn, t, staged, log_columns, names, differs, closed, view):
         if closing := rowcount(conn, f"CREATE TEMP TABLE _closed (_op, {mine}) AS {rows}"):
             logged = rowcount(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {mine}) SELECT "
                                     f"{int(t['run'])}, now(), * FROM _closed")
-            held(t, [("inserted", closing - logged, closing)], log=True)
+            held(conn, t, [("inserted", closing - logged, closing)], log=True)
     if log_columns and not added and sql(conn, "SELECT to_regclass($1) IS NOT NULL", [t["history"]])[0][0]:
         return
     columns = ", ".join(quote(c) for c, _ in sql(conn, COLUMNS, [t["log_table"]])

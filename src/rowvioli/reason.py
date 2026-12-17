@@ -266,13 +266,32 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     return plain(scrub(values, line) or f"the driver gave no message while {step} ({type(e).__name__})")
 
 
-def missing_value(e, connection, name):
-    """The reason for a value the connector reads and the connection of source `name` lacks (`url`), or None: a
-    KeyError of a key the connection has, a connector's own `row["city"]` say, is an ordinary error."""
-    if type(e) is KeyError and len(e.args) == 1 and isinstance(e.args[0], str) and e.args[0] not in connection:
-        return (f"the connection of source {name} has no {e.args[0]}: it belongs in the source's connection block, "
-                "which apply stores")
-    return None
+class Lacking(KeyError):
+    """A key a connector looked up and a Connection or Options lacks: the program's own, so that a KeyError of anything
+    else, a connector's own `{...}[value]` say, is an ordinary error and never taken for the connection's."""
+
+
+class Connection(dict):
+    """The connection handed to a connector. A copy, dict(connection), is a plain dict again."""
+    def __missing__(self, key):
+        raise Lacking(key)
+
+
+class Options(dict):
+    """The options of a table handed to a connector."""
+    def __missing__(self, key):
+        raise Lacking(key, "option")
+
+
+def missing_value(e, name, table=None):
+    """The reason for a value the connector reads and the connection of source `name` lacks (`url`), or the options of
+    its `table`, or None for any other error."""
+    if not (isinstance(e, Lacking) and isinstance(e.args[0], str)):
+        return None
+    if e.args[1:]:
+        return f"{table}: the table has no option {e.args[0]}, which the connector reads: it belongs in its definition"
+    return (f"the connection of source {name} has no {e.args[0]}: it belongs in the source's connection block, which "
+            "apply stores")
 
 
 # a frame of a function in the context Postgres gives an error, in every language that names its frames:

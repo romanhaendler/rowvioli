@@ -96,6 +96,7 @@ def unquoted(url, **options):
 # a wait for one of the program's own advisory locks is not the role's lock_timeout to end: with one on the server
 # all but one run process of `run --slots N` ended before they claimed anything (local: gone with the transaction)
 UNBOUNDED = "set_config('lock_timeout', '0', true)"
+SERVER_VERSION = 0  # the target's server_version_num, which connect() reads with the session's settings
 
 
 def connect(init=False, versioned=True, pooler=True):
@@ -116,12 +117,19 @@ def connect(init=False, versioned=True, pooler=True):
         # the first two columns say whether the next two settings differ (the calls do not touch them)
         row = sql(conn, f"SELECT current_setting('lc_messages') <> 'C', current_setting('session_replication_role') "
                         f"<> 'origin', {calls}, CASE WHEN current_setting('server_version_num')::int >= 170000 "
-                        "THEN set_config('transaction_timeout', '0', false) END, current_user")[0]
+                        "THEN set_config('transaction_timeout', '0', false) END, "
+                        "(SELECT rolsuper FROM pg_roles WHERE rolname = current_user), "
+                        "current_setting('server_version_num')::int, current_user")[0]
         from . import reason  # here: reason imports definition, which imports this module
         reason.ROLE = row[-1]
+        global SERVER_VERSION
+        SERVER_VERSION = row[-2]
         # a role may not be allowed to set these two: messages in another language only cost the readable errors
         # (which fail closed elsewhere), but a replica role hides a run's writes from a consumer's keys and triggers
-        if row[0]:
+        # asked first: a set the role may not make writes an error into the server log, at every connection. Before
+        # Postgres 15 only a superuser may set it; has_parameter_privilege does not exist there
+        if row[0] and (row[-3] or SERVER_VERSION >= 150000 and sql(
+                conn, "SELECT has_parameter_privilege(current_user, 'lc_messages', 'SET')")[0][0]):
             with contextlib.suppress(adbc.Error):
                 sql(conn, "SELECT set_config('lc_messages', 'C', false)")
         if row[1]:
