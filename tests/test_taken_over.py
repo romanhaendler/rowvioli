@@ -204,3 +204,16 @@ def test_a_trigger_on_the_parent_of_a_mirror_that_is_a_partition_that_keeps_a_ro
     erp.target("update _rowvioli.tables set requested_at = now()")
     ok(erp)
     assert rows(erp.target, MIRROR) == rows(erp.source, "select customer_no, name, city from customers")
+
+
+def test_a_mirror_that_is_a_partition_takes_another_key_where_its_parent_has_none(erp):
+    # a review's: a change of key alone, which changes no column, stopped as though the run would change them
+    ok(erp)
+    erp.target("create table public.all_customers (customer_no int, name text, city text) partition by range "
+               "(customer_no)")
+    erp.target("alter table public.all_customers attach partition raw_erp.customers for values from (0) to (100)")
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no", "name"] }\n'))
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert erp.target("select pg_get_constraintdef(oid) from pg_constraint where contype = 'p' and conrelid = "
+                      "'raw_erp.customers'::regclass") == [("PRIMARY KEY (customer_no, name)",)]

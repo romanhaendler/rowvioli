@@ -854,6 +854,19 @@ def test_a_trigger_that_keeps_the_insert_of_a_row_deleted_while_the_run_compared
     assert failed(erp) == KEPT.format(table="customers", kept="1 of 2 rows from being updated")
 
 
+def test_an_insert_trigger_beside_the_update_trigger_that_kept_the_rows_is_not_named(erp):
+    # a review's: the innocent insert trigger was named, with its DISABLE, beside the guilty one
+    ok(erp)
+    for statement in (NULL + "create function same() returns trigger language plpgsql as $$ begin return new; end $$;\n"
+                      "create trigger a_ins before insert on raw_erp.customers for each row execute function same();\n"
+                      "create trigger keep before update on raw_erp.customers for each row execute function "
+                      "nothing()").split(";\n"):
+        erp.target(statement)
+    erp.source("update customers set city = 'Köln' where customer_no in (1, 2)")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == KEPT.format(table="customers", kept="2 of 2 rows from being updated")
+
+
 RULE = ("raw_erp.{table} has the rule keep, which does something instead of what a run writes into it, so the mirror "
         "would differ from the source: drop it, and the next run goes on: DROP RULE \"keep\" ON "
         "\"raw_erp\".\"{table}\"")
@@ -1013,7 +1026,7 @@ def test_a_consumers_trigger_that_writes_the_mirror_in_a_subtransaction_stops_no
 def test_row_level_security_that_hides_rows_from_the_worker_stops_the_run_before_it_reads(erp, table, on, way):
     # a shakedown's: a table without a key grew at every run by what the run could not see, one with a key failed with
     # a duplicate key and advice that could not help; a review's: DISABLE, offered where another role owns the table,
-    # switched off its policies for every role
+    # switched off its policies for every role, and OWNER TO took the owner's rights
     from test_history import WORKER
     db = erp.target("select current_database()")[0][0]
     worker = f"rls_{db}"
@@ -1046,13 +1059,12 @@ def test_row_level_security_that_hides_rows_from_the_worker_stops_the_run_before
         assert said == (
             f"row level security is active on raw_erp.{on} for the worker's role {worker}, which sees only the rows "
             "its policies let through, so a run would write again what it does not see; the program cannot tell a "
-            "policy that lets every row through: drop it, or let the role through, and the next run goes on: ALTER "
-            f'TABLE "raw_erp"."{on}" ' + {"force": "", "other": f'OWNER TO "{worker}"',
-                                          "other forced": f'OWNER TO "{worker}", '}[way]
-            + ("NO FORCE ROW LEVEL SECURITY" if "forc" in way else "")
-            + f', or ALTER ROLE "{worker}" BYPASSRLS')
+            "policy that lets every row through: drop it, or let the role through, and the next run goes on: "
+            + ("" if "other" in way else f'ALTER TABLE "raw_erp"."{on}" NO FORCE ROW LEVEL SECURITY, or ')
+            + f'ALTER ROLE "{worker}" BYPASSRLS, by a superuser')
         assert rows(erp.target, f"select * from raw_erp.{table}") == before
-        erp.target(said.split("goes on: ")[1].split(", or ")[0])  # the way out, pasted: the policy stays for others
+        # the first way out, pasted (erp.target is a superuser's): the policy stays for others
+        erp.target(said.split("goes on: ")[1].split(", ")[0])
         erp.target("update _rowvioli.tables set requested_at = now()")
         assert erp.run("run", env=env).returncode == 0
         assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")

@@ -448,3 +448,15 @@ def test_a_limit_of_processes_or_threads_is_named_with_the_way_to_raise_it():  #
     said = reason_line([], RuntimeError("can't start new thread"), "reading the source")
     assert said == ("can't start new thread: a limit of processes or threads stopped the run process; raise it (a "
                     "container's pids limit, TasksMax of a systemd unit, ulimit -u)"), said
+
+
+def test_a_missing_right_of_the_worker_on_a_server_not_in_english_still_gives_the_grant(monkeypatch):
+    # a review's: the hint hung on the English words, so a German server's worker read only the lc_messages sentence
+    from test_settings_load import german
+    monkeypatch.setattr("rowvioli.reason.ROLE", "etl")
+    assert reason_line([], german("42501", "keine Berechtigung für Tabelle runs"), "publishing") == (
+        "a statement was refused a right in the target (SQLSTATE 42501): the worker's role lacks one in _rowvioli, as "
+        'docs/operation.md "The target" lists them (GRANT <the right> ON _rowvioli.<the table> TO "etl"), or USAGE and '
+        'CREATE on the mirror\'s schema (GRANT USAGE, CREATE ON SCHEMA <it> TO "etl"); the target\'s server writes its '
+        "messages in a language other than English, which rowvioli cannot read: ALTER ROLE <the worker's role> SET "
+        "lc_messages = 'C', by a superuser, brings the precise reasons back")

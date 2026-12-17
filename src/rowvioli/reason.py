@@ -377,6 +377,14 @@ def withheld(e, step, source, name=None):
     language = (f"; the {where}'s server writes its messages in a language other than English, which rowvioli cannot "
                 "read: ALTER ROLE " + ("<the worker's role>" if where == "target" else "<its role>") + " SET "
                 "lc_messages = 'C', by a superuser, brings the precise reasons back") if foreign else ""
+    # a right the worker's role lacks, which the English words tell reason_line; outside a consumer's function only
+    if foreign and state == "42501" and where == "target" and not step.startswith("running ") and not details.get(
+            "PG_DIAG_CONTEXT"):
+        to = pasted(ROLE) if ROLE else "<the worker's role>"
+        return ("a statement was refused a right in the target (SQLSTATE 42501): the worker's role lacks one in "
+                "_rowvioli, as docs/operation.md \"The target\" lists them (GRANT <the right> ON _rowvioli.<the "
+                f"table> TO {to}), or USAGE and CREATE on the mirror's schema (GRANT USAGE, CREATE ON SCHEMA <it> TO {to})"
+                f"{language}")
     if state == "57014":  # in English only the words tell the statement_timeout from a cancel
         return (f"a statement in the {where} was canceled (SQLSTATE 57014): the statement_timeout of the role in the "
                 f"{where} ended it, or a cancel (pg_cancel_backend); to let a run take longer, ALTER ROLE <its role> IN "

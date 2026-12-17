@@ -46,7 +46,7 @@ TABLE = """SELECT t.id, s.name AS source, s.type, s.connection, s.key_id, t.sour
                            OR c.relname = t.target_table || '__log' AND r.ev_type = '3')) AS instead,
                   -- mirror and change log under row level security the worker's role is subject to: false for their
                   -- owner without FORCE, a superuser and a role with BYPASSRLS; whether the role acts as the owner
-                  (SELECT json_agg(json_build_array(c.relname, c.relforcerowsecurity, pg_has_role(c.relowner, 'USAGE'))
+                  (SELECT json_agg(json_build_array(c.relname, pg_has_role(c.relowner, 'USAGE'))
                                    ORDER BY c.relname)::text
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                     WHERE n.nspname = t.target_schema AND c.relname IN (t.target_table, t.target_table || '__log')
@@ -118,15 +118,16 @@ def load(conn, t):
                         "creates or takes over: give the table another target_table")
     if t["hidden"]:  # a run that does not see every row writes again what it does not see
         tables, role = json.loads(t["hidden"]), reason.ROLE
-        raise Exception(f"row level security is active on {' and '.join(t['schema'] + '.' + n for n, *_ in tables)} "
+        raise Exception(f"row level security is active on {' and '.join(t['schema'] + '.' + n for n, _ in tables)} "
                         f"for the worker's role {role}, which sees only the rows its policies let through, so a run "
                         "would write again what it does not see; the program cannot tell a policy that lets every row "
                         "through: drop it, or let the role through, and the next run goes on: "
-                        # never DISABLE: a table another role owns keeps its policies for the others
-                        + "; ".join(f"ALTER TABLE {quote(t['schema'])}.{quote(n)} " + ", ".join(
-                            ([] if owner else [f"OWNER TO {pasted(role)}"]) + ["NO FORCE ROW LEVEL SECURITY"] * forced)
-                                    for n, forced, owner in tables)
-                        + f", or ALTER ROLE {pasted(role)} BYPASSRLS")
+                        # never DISABLE, which ends the policies for every role, nor OWNER TO, which takes the
+                        # owner's rights: a table another role owns leaves the role's BYPASSRLS alone
+                        + ("" if not all(owner for _, owner in tables) else "; ".join(
+                            f"ALTER TABLE {quote(t['schema'])}.{quote(n)} NO FORCE ROW LEVEL SECURITY"
+                            for n, _ in tables) + ", or ")
+                        + f"ALTER ROLE {pasted(role)} BYPASSRLS, by a superuser")
     if t["instead"]:  # Postgres counts what the rule did, so no count of the run could tell
         rules, said = json.loads(t["instead"]), []
         for table in dict.fromkeys(table for table, _ in rules):
@@ -226,14 +227,15 @@ def held(conn, t, short, log=False):
     if not (said := [f"{n} of {of} rows from being {what}" for what, n, of in short if n]):
         return
     table, name = (t["log_table"], f"{t['name']}__log") if log else (t["mirror"], t["name"])
-    # an update's shortfall may be the insert of a row a person deleted while the run compared (the U's lost branch)
-    bits = {"inserted": {4}, "deleted": {8}, "updated": {16, 4}}
-    events = sum(set().union(*(bits[what] for what, n, _ in short if n)))
     # tgtype: 1 a row's, 2 before; tgenabled O and A fire in a session of origin, as the run's is; a parent's trigger
     # Postgres 14 clones to a partition as an internal one
-    [(names,)] = sql(conn, "SELECT array_agg(tgname::text ORDER BY tgname) FROM pg_trigger WHERE tgrelid = "
-                           "$1::regclass AND (NOT tgisinternal OR tgparentid <> 0) AND tgenabled IN ('O', 'A') AND "
-                           f"tgtype & 3 = 3 AND tgtype & {events} <> 0", [table])
+    triggers = sql(conn, "SELECT tgname::text, tgtype FROM pg_trigger WHERE tgrelid = $1::regclass AND (NOT "
+                         "tgisinternal OR tgparentid <> 0) AND tgenabled IN ('O', 'A') AND tgtype & 3 = 3 ORDER BY 1",
+                   [table])
+    events = sum({"inserted": 4, "deleted": 8, "updated": 16}[what] for what, n, _ in short if n)
+    if not (names := [n for n, type in triggers if type & events]) and events & 16:
+        # an update's shortfall may be the insert of a row a person deleted while the run compared (the lost branch)
+        names = [n for n, type in triggers if type & 4]
     where, so = (f"the change log {name}", "so the change log would lose them") if log else \
         (f"the mirror {name}", "so the mirror would differ from the source")
     if not names:  # dropped or disabled since, or another cause
@@ -1182,8 +1184,9 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         sql(conn, "SELECT pg_advisory_unlock(hashtext($1))", [t["schema"]])
     changes, view = {}, None
     added = not new and dict(staged).keys() - {moved.get(n, n) for n, _ in mirror}
-    # the change log's columns following a person's widening of the mirror's leave the mirror's as they are
-    if (added or any(v for k, v in plan.items() if k not in ("closed", "widen", "followed"))
+    # the change log's columns following a person's widening of the mirror's leave the mirror's as they are, and so
+    # does another key
+    if (added or any(v for k, v in plan.items() if k not in ("closed", "widen", "followed", "key"))
             or any(into == t["mirror"] for into, *_ in plan["widen"])) and (parent := sql(
             conn, "SELECT inhparent::regclass::text FROM pg_inherits JOIN pg_class ON oid = inhrelid WHERE inhrelid = "
                   "$1::regclass AND relispartition", [t["mirror"]])):  # Postgres refuses each change but on the parent

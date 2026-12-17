@@ -92,6 +92,8 @@ Two more hosts and three reviews went over the final state, after the three wave
 | The review of the whole diff | The staged values of a `postgres` source were read twice on Postgres 16 and later; leftovers of the rounds | fixed: the pre-check is for the other connectors |
 | The review of the words | The changelog as a list of rounds; eight places of the docs behind the program; Ctrl+C in `status` ended in a traceback | fixed |
 | The review of that last patch | The partition stop counted work on the change log alone, so that a parent a consumer widened stopped every run; the row security stop offered `DISABLE ROW LEVEL SECURITY` to a worker that is not the owner; on Postgres 14 a trigger of a partition's parent was not named | fixed |
+| The review of the patch after that | The row security stop offered `OWNER TO` the worker's role, which only a superuser can run and which takes the former owner's rights; a key change on a mirror that is a partition stopped; an innocent `BEFORE INSERT` trigger was named beside the one that kept an update | fixed: `BYPASSRLS` is the only way offered where another role owns the table |
+| G1 (a target that writes German to a worker that is no superuser; Postgres 14 and 18) | A right the worker's role lacks read only as SQLSTATE 42501, without the `GRANT`; the server's German words for a view and a column stand in an English reason | the first fixed, the second left |
 | F1 (a beginner by the README; the upgrade from 0.10.0 beside a 0.10.0 left running as the control) | nothing | |
 
 What held up in it: every harmful object on the 52 tables stopped its run and no healthy one did; nine tables of
