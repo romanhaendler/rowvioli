@@ -206,6 +206,20 @@ def test_a_quoted_value_longer_than_the_cut_is_hidden_whole_whatever_quotes_of_i
         assert said == message.format("***").partition(" is out")[0], said
 
 
+@pytest.mark.parametrize("message", ['invalid input syntax for type integer: "{}"', 'value "{}" is out of range for '
+                                     'type integer', 'cannot parse row: "{}"'])
+@pytest.mark.parametrize("value", ["Anna\nExample", "Anna\r\nExample", "\nAnna Example", 'Anna"\nExample',
+                                   'Anna\nEx"ample', "An\nna\nExample", "Anna Example\n"])
+@pytest.mark.parametrize("around", [
+    "{}", "IO: [libpq] Failed to execute query: ERROR:  {}", "{}\nDETAIL:  more",
+    GET_NEXT + "Unknown error: {}" + TRACEBACK + "RuntimeError: {}",
+    'Traceback (most recent call last):\n  File "x.py", line 1\n    f()\nValueError: {}'])
+def test_a_quoted_value_with_a_line_break_is_hidden_whole_though_the_line_kept_ends_inside_it(message, value, around):
+    # the first line kept ended inside the value, which VALUE, ending at the line's last quote, did not take
+    said = reason(around.replace("{}", message.replace("{}", value)))
+    assert said.removeprefix("ValueError: ") == message.format("***").partition(" is out")[0], said
+
+
 def test_a_key_error_is_a_value_the_connection_lacks_only_where_the_connection_lacks_that_key():
     assert missing_value(KeyError("url"), {"host": "x"}, "erp") == (
         "the connection of source erp has no url: it belongs in the source's connection block, which apply stores")

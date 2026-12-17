@@ -81,10 +81,11 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     joined with the next when it ends in a colon, without a value of a row (VALUE), scrubbed after the wrapper is
     cut, so that a password that occurs in the wrapper (`x`, `query`) does not keep it, and with a control or format
     character as `?`. A message that holds a traceback gives the text before it, or the exception's own line (the
-    traceback's last) when nothing is before it; ADBC cuts long messages, and the line is cut at 1,000 characters, so
-    the end may be missing, and a value the cut falls in, or a quote it leaves open, hides what follows it. A line
-    saying so, with the exception's type, when there is no message. A database's message that may hold a row's value
-    is withheld (withheld); `source` is the source table, `name` the source's; `keyless`: the table has no key."""
+    last traceback's, after its frames) when nothing is before it; ADBC cuts long messages, and the line is cut at
+    1,000 characters, so the end may be missing, and a value the cut or the line's end falls in (a value with a line
+    break), or a quote it leaves open, hides what follows it. A line saying so, with the exception's type, when there
+    is no message. A database's message that may hold a row's value is withheld (withheld); `source` is the source
+    table, `name` the source's; `keyless`: the table has no key."""
     if reason := withheld(e, step, source, name):
         return plain(scrub(values, reason))
     text = str(e)
@@ -104,21 +105,28 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
         text = plain(text)
     before, _, traceback = text.partition("Traceback (most recent call last)")
     before = re.sub(r"\s*Detail: Python exception:\s*$", "", before)
-    first, *rest = (WRAPPER.sub("", before).strip() or traceback.strip().split("\n")[-1]).split("\n")
-    line = f"{first} {rest[0].strip()}" if first.endswith(":") and rest else first
+    # without text before it, the exception's own: its lines after the frames of the last traceback, which are indented
+    last = traceback.rpartition("Traceback (most recent call last)")[2].partition("\n")[2]
+    exception = re.search(r"^\S[\s\S]*", last, re.M)
+    first, *rest = (WRAPPER.sub("", before).strip() or exception and exception[0].strip()
+                    or traceback.strip().split("\n")[-1]).split("\n")
+    joined = first.endswith(":") and rest
+    line = f"{first} {rest[0].strip()}" if joined else first
+    after = "\n".join(rest[1:] if joined else rest)  # a value with a line break runs on there
     # scrubbed before the cut, which would leave a part of a secret readable; cut before VALUE, which takes time
     # quadratic in a line without its pattern: an API's error body is one line, which needs no more in a reason. The
     # program's own reason is whole: its way out may be a statement to paste
     line = scrub(values, line)
-    if not own and len(line) > 1000:
-        # where VALUE finds a value in the whole line, from the first quote that may open it, since a quote of its own
-        # (doubled, \", one of a pair) breaks a count of them before the cut
-        opened = (re.search(r'(?<=: )"', line) if line.endswith('"') else
-                  re.search(r'(?:^|(?<=\s))"', line) if '" is out of range' in line else None)
+    if not own and (len(line) > 1000 or after.strip()):
+        # the line ends inside a value where VALUE finds one in it with the lines that follow, from the first quote that
+        # may open it, since a quote of its own (doubled, \", one of a pair) breaks a count of them before the end
+        whole = f"{line}\n{after}"
+        opened = (re.search(r'(?:^|(?<=\s))"', line) if '" is out of range' in whole else
+                  re.search(r'(?<=: )"', line) if re.search(r'"\r?$', whole, re.M) else None)
         line = line[:1000]
         if opened and opened.start() < 1000:
             line = line[:opened.start()] + '"***"'
-        elif line.count('"') % 2:  # the cut took the closing quote of a value: from its opening quote it is the value
+        elif line.count('"') % 2:  # the end took the closing quote of a value: from its opening quote it is the value
             line = line[:line.rindex('"')] + '"***"'
     line = VALUE.sub('"***"', line).strip()
     where = "source" if step == "reading the source" else "target"

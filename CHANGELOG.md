@@ -23,6 +23,7 @@ Fixed:
 - `key new` that could not write one of its two files whole left the other, or a part, behind, and the next call said the key exists.
 - A run process reads the schema's version again in its claim, under the lock `rowvioli init` holds through its step: none claims a table once an `init` of a later version has run. Before, one that had read the version just before `init` could claim one more table. It holds from this version on, not for a worker of 0.10.0 or before left running.
 - A reason cut at 1,000 characters hides a value the cut falls in from the value's opening quote, also where the value holds quotes of its own; a part of such a value could stay.
+- A value with a line break that a message without a SQLSTATE quotes (a connector of one's own, a driver's own text) is hidden whole in the reason; its first line showed.
 - The run that closes a column a person dropped from the mirror reads the change log once, not twice.
 - A definition file that is not UTF-8 says `<file>: cannot be read: it is not UTF-8; save it as UTF-8`.
 - A reason withheld from a consumer's function that did not find a table, a function or a type now says that the run's session has `search_path = pg_catalog, pg_temp`, and how to give the function a path of its own.
