@@ -136,6 +136,8 @@ def _read_as(field, array, name, written):
         return column, None
     if array and (type := "bigint" if driver == b"oid" else NAMED.get(name) or ITEM.get(str(item))):
         return f"{column}::text AS {column}", type + "[]"
-    if name in NAMED or isinstance(item, pa.OpaqueType) and pa.types.is_binary(item.storage_type):
+    # a composite, which the driver reads as a struct it cannot write, goes as its text too
+    if (name in NAMED or isinstance(item, pa.OpaqueType) and pa.types.is_binary(item.storage_type)
+            or pa.types.is_struct(item)):
         return f"{column}::text AS {column}", NAMED.get(name)
     return column, None

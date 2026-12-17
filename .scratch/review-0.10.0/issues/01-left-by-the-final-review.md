@@ -15,3 +15,14 @@ Status: needs-triage
 - A blocked cast in place scans mirror and change log in every run until the object in the way is gone.
 - Not tested: a start of the pump thread that fails, a real process limit, Windows; Postgres other than 16
   outside CI.
+
+From the shakedown of 2026-12-17 (hosts H2, U1, H4, persona P20):
+
+- A stop for a column of another family names one column per run: a table without a change log with two ranges of
+  dates needed three runs. Name every such column with its `DROP COLUMN` in the one reason.
+- A single `regproc`, `regclass`, `xid`, `cid` or `tid` arrives as the driver reads it (a number, or text);
+  docs/connectors.md names only `regproc[]`.
+- A run of 0.9.3 between its check of the schema version and its claim, the next step, can still claim a table
+  after `init` brought the target to 7 and a whole run of 0.10.0 went through: it would turn a column back once.
+- A trigger function of a consumer that names a table without its schema fails the run with a withheld reason;
+  the reason does not say that the session's search_path is pg_catalog.

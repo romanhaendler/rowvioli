@@ -248,15 +248,18 @@ def test_types_the_driver_cannot_name_whose_equality_is_identity_arrive_with_the
 
 
 def test_types_without_an_equality_that_is_identity_or_that_the_target_may_lack_stay_text(erp):
-    # xml has no equality, box compares areas, citext ignores case; an enum and a domain are a person's
+    # xml has no equality, box compares areas, citext ignores case; an enum, a domain and a composite are a person's
+    # (the driver reads a composite as a struct, which it cannot write: the run failed with its words)
     citext = bool(erp.source("select 1 from pg_available_extensions where name = 'citext'"))
-    erp.source("create type mood as enum ('sad', 'ok'); create domain address as inet" +
+    erp.source("create type mood as enum ('sad', 'ok'); create domain address as inet; "
+               "create type pair as (a int, b text)" +
                ("; create extension citext" if citext else ""))
-    stay = {"x": "xml", "bx": "box", "e": "mood", "a": "address", "xs": "xml[]", "bxs": "box[]",
+    stay = {"x": "xml", "bx": "box", "e": "mood", "a": "address", "xs": "xml[]", "bxs": "box[]", "p": "pair",
+            "ps": "pair[]",
             **({"ci": "citext"} if citext else {})}
     erp.source(f"create table odd (id int primary key, {', '.join(f'{c} {t}' for c, t in stay.items())})")
     values = {"x": "<a>b</a>", "bx": "(1,1),(0,0)", "e": "sad", "a": "10.0.0.1", "xs": "{<a/>}", "bxs": "{(1,1),(0,0)}",
-              "ci": "Anna"}
+              "ci": "Anna", "p": '(1,"x, y")', "ps": '{"(2,z)"}'}
     erp.source(f"insert into odd values (1, {', '.join(['%s'] * len(stay))}), (2{', null' * len(stay)})",
                [values[c] for c in stay])
     apply(erp, definition(erp, '"public.odd" = { key = ["id"] }\n'))

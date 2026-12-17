@@ -23,6 +23,7 @@ Fixed:
 
 - An `oid` above 2³¹ arrived as a negative number, in a run that ended `ok`. It is read as `bigint`; an existing `integer` column keeps its type while the values fit.
 - A `numeric` with `NaN`, `Infinity` or more than 38 digits on a side of the point failed the run, and a `numeric[]` wrote `NaN` as the text `nan`. They arrive.
+- A column of a composite type (`CREATE TYPE ... AS (...)`), single or as an array, failed the run with the driver's words, `Can't map Arrow type 'struct' to Postgres type`. It arrives as its text.
 - A `timestamp` or `timestamptz` of `infinity` failed the run. It arrives; a moment from `294247-01-10 04:00:54.775807` on, which the driver cannot read, fails the run with its column.
 - A run process that had answered and did not end, since a library left a thread behind, held its slot for good, and `run` never ended. It is ended five seconds after its answer.
 - A line of a run process that the worker does not know (a library's banner, a newer program's message) ended `work` with a traceback, as did a run process that could not be started (too many open files, a process limit). The line is skipped; the failed start is said once and `work` goes on.
