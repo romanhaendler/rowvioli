@@ -36,18 +36,19 @@ ITEM = {"int16": "smallint", "int32": "integer", "int64": "bigint", "float": "re
 # type or its element's where pg_catalog has it (nothing a person created), and that type with its modifier. A domain
 # is its base type, with the domain's modifier, an array of one or a domain over an array too (ticket arrays/03). An
 # array of a domain over an array stops at the inner array, whose texts are its items
-CATALOGUE = """WITH RECURSIVE c(name, is_array, type, typmod) AS (
-                   SELECT attname::text, false, atttypid, atttypmod FROM pg_attribute
+CATALOGUE = """WITH RECURSIVE c(name, is_array, type, typmod, num) AS (
+                   SELECT attname::text, false, atttypid, atttypmod, attnum FROM pg_attribute
                     WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
                    UNION ALL
                    SELECT name, is_array OR d.typtype <> 'd', coalesce(nullif(d.typbasetype, 0), e.oid),
-                          CASE WHEN typmod = -1 THEN d.typtypmod ELSE typmod END
+                          CASE WHEN typmod = -1 THEN d.typtypmod ELSE typmod END, num
                      FROM c JOIN pg_type d ON d.oid = c.type LEFT JOIN pg_type e ON e.typarray = d.oid
                     WHERE d.typtype = 'd' OR e.oid IS NOT NULL AND NOT is_array)
                SELECT name, is_array, CASE WHEN b.typnamespace = 'pg_catalog'::regnamespace THEN b.typname::text END,
                       format_type(b.oid, typmod)
                  FROM c JOIN pg_type b ON b.oid = c.type
-                WHERE b.typtype <> 'd' AND (is_array OR NOT EXISTS (SELECT FROM pg_type e WHERE e.typarray = b.oid))"""
+                WHERE b.typtype <> 'd' AND (is_array OR NOT EXISTS (SELECT FROM pg_type e WHERE e.typarray = b.oid))
+                ORDER BY num"""
 
 
 def _pin(cur):
@@ -55,11 +56,17 @@ def _pin(cur):
         cur.execute(sql)
 
 
-def _connect(url):
-    # libpq reads a password with a space in a keyword/value string as two words and quotes the second in its refusal
+def refused(url):
+    """The sentence that refuses a `url` that is no URL, without connecting, or None. libpq reads a password with a
+    space in a keyword/value string as two words and quotes the second in its refusal."""
     if not url.startswith(("postgresql://", "postgres://")):
-        raise Exception("the url of a postgres source must be a URL, postgresql://user:password@host:port/database, "
-                        "not a keyword/value string (host=... dbname=...)")
+        return ("the url of a postgres source must be a URL, postgresql://user:password@host:port/database, not a "
+                "keyword/value string (host=... dbname=...)")
+
+
+def _connect(url):
+    if sentence := refused(url):
+        raise Exception(sentence)
     return unquoted(url)
 
 
@@ -69,10 +76,14 @@ def read(connection, table, options):
     cur = conn.cursor()
     _pin(cur)
     name = ".".join(quote(p) for p in table.split("."))
-    # the schema without running the query; each column is read as the type that arrives faithfully
-    fields = cur.adbc_execute_schema("SELECT * FROM " + name)
     cur.execute(CATALOGUE, [name])
     catalogue = {n: rest for n, *rest in cur.fetchall()}
+    # the schema without running the query; each column is read as the type that arrives faithfully. An array of a
+    # type the driver cannot name is read as text all the same (_read_as): asked as itself, it gave the name of a domain
+    # over the type unescaped into JSON, and one with a double quote or a backslash failed the schema
+    fields = cur.adbc_execute_schema("SELECT " + ", ".join(f"{quote(n)}::text AS {quote(n)}" if array and type in NAMED
+                                                           else quote(n) for n, (array, type, _) in catalogue.items())
+                                     + " FROM " + name)
     read_as = [_read_as(f, *catalogue[f.name]) for f in fields]
     cur.execute(f"SELECT {', '.join(column for column, _ in read_as)} FROM {name}")
     # the driver manager's own reader: an error while rows arrive keeps Postgres's SQLSTATE and fields, which decide
@@ -145,7 +156,7 @@ def _read_as(field, array, name, written):
         return f"{column}::bigint AS {column}", None
     if array and (type := "bigint" if name in ("oid", "regproc") else NAMED.get(name) or ITEM.get(str(item))):
         # a regproc's text is names: the text of its oids, which the driver read as before 0.10.0
-        return f"{column}{'::oid[]' * (name == 'regproc')}::text AS {column}", type + "[]"
+        return f"{column}{'::oid[]' if name == 'regproc' else ''}::text AS {column}", type + "[]"
     # a composite, which the driver reads as a struct it cannot write, goes as its text too
     if (name in NAMED or isinstance(item, pa.OpaqueType) and pa.types.is_binary(item.storage_type)
             or pa.types.is_struct(item)):

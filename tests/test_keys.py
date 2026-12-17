@@ -148,6 +148,29 @@ def test_a_primary_key_changed_by_hand_is_put_back_under_max_delete_share_counte
     assert "67 % of the rows would be deleted" in failed(erp)
 
 
+@pytest.mark.parametrize("log", [True, False])
+def test_rows_a_person_added_twice_to_a_mirror_without_its_primary_key_stop_with_the_copies_to_delete(erp, log):
+    if not log:
+        apply(erp, definition(erp, LOG_FALSE))
+    ok(erp)  # a foreign writer appended the mirror's rows again: Postgres's "could not create unique index", every run
+    erp.target("alter table raw_erp.customers drop constraint customers_pkey; "
+               "insert into raw_erp.customers select * from raw_erp.customers where customer_no <> 3")
+    erp.source("update customers set city = 'Köln' where customer_no = 1")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    way = ('DELETE FROM "raw_erp"."customers" m USING "raw_erp"."customers" o WHERE (m."customer_no") = '
+           '(o."customer_no") AND m.ctid > o.ctid')
+    assert failed(erp) == ('the mirror raw_erp.customers holds rows of one value of its key ("customer_no") more than '
+                           "once, which rowvioli did not write, added while its primary key was changed by hand: "
+                           f"delete the copies, and the next run puts the primary key back: {way}")
+    erp.target(way)
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert primary_key(erp) == ["customer_no"]
+    assert rows(erp.target, MIRROR) == rows(erp.source, "select * from customers")
+    if log:
+        log_replays(erp)
+
+
 def test_a_primary_key_changed_by_hand_under_a_new_target_name_is_put_back_whatever_the_old_name_recorded(erp):
     ok(erp)  # ticket 15, B3: the old target name, which stays, recorded the key that the hand now set
     apply(erp, definition(erp, '"public.customers" = { key = ["name"], target_table = "clients" }\n'))

@@ -15,12 +15,14 @@ from . import apply, contract, definition, reason, seal, target, work
 
 
 def main():
-    p = argparse.ArgumentParser(prog="rowvioli")
+    p = argparse.ArgumentParser(prog="rowvioli", epilog="ROWVIOLI_TARGET_URL: the target, a postgresql:// URL. "
+                                "ROWVIOLI_KEY_FILE: the private key of run, work and list, without it worker.key here.")
     p.add_argument("--version", action="version", version=importlib.metadata.version("rowvioli"))
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="create the schema _rowvioli in the target")
-    sub.add_parser("key", help="create a key pair").add_argument(
-        "action", choices=["new"], help="new: write worker.key (private, keep it secret) and worker.pub here")
+    new = "write worker.key (private, keep it secret) and worker.pub here"
+    sub.add_parser("key", help="create a key pair").add_subparsers(dest="action", required=True).add_parser(
+        "new", help=new, description=new)  # its own help: `key new --help` printed that of `key`
     lp = sub.add_parser("list", help="print the tables of a source")
     lp.add_argument("source")
     lp.add_argument("--definition", help="directory of the definition (default: sources here; without it, the target)")
@@ -32,7 +34,8 @@ def main():
     rp = sub.add_parser("run", help="load what is due, once")
     rp.add_argument("source", nargs="?")
     rp.add_argument("table", nargs="?")
-    rp.add_argument("--slots", type=int, default=4)
+    slots = "how many tables it loads at a time (default 4)"
+    rp.add_argument("--slots", type=int, default=4, help=slots)
     sp = sub.add_parser("status", help="print the state of the enabled tables")
     sp.add_argument("source", nargs="?")
     sp.add_argument("table", nargs="?")
@@ -40,7 +43,8 @@ def main():
                     "without loading (the grace time applies to the last only); exit 1 if any")
     sp.add_argument("--grace", help="with --check: how long a table may be due without loading, a whole number with "
                                     "s, m, h or d (default 5m)")
-    sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4)
+    sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4,
+                                                                         help=slots)
     a = p.parse_args()
     if a.command == "status" and a.grace is not None:
         if not a.check:
@@ -93,6 +97,9 @@ def command(a):
             seal.private_keys(key)
         except ValueError as e:
             raise SystemExit(str(e))
+        if os.name != "nt" and (mode := os.stat(key).st_mode & 0o777) & 0o044:  # Windows has no such bits
+            work.out(shown(f"the key file {key} may be read by others than its owner (mode {mode:o}): chmod 600 {key}")
+                     + "\n")
         os.environ["ROWVIOLI_KEY_FILE"] = key
     if a.command == "init":
         target.connect(init=True)
@@ -137,6 +144,15 @@ def print_status(source, table, grace=None):
     only the tables that are failed, late, or due for longer than the grace time without loading (the grace time
     applies to the third only) are printed; the exit code is 1 if any."""
     conn = target.connect(versioned=False)
+    try:  # status reads a target of another version, and says so; a role that may only read the view cannot tell
+        [(version,)] = target.sql(conn, "SELECT schema_version FROM _rowvioli.meta")
+    except adbc.Error as e:
+        if e.sqlstate != "42501":
+            raise
+        version = target.SCHEMA_VERSION
+    if version != target.SCHEMA_VERSION:
+        work.out(shown(target.VERSION.format(version, target.SCHEMA_VERSION) + ": what status shows may lack what "
+                       f"version {max(version, target.SCHEMA_VERSION)} added") + "\n")
     lines = [["source", "table", "target", "max_age", "age", "late", "due", "kept", "status", "reason"]]
     params = [source, table, grace and grace[:-1] + " " + definition.UNITS[grace[-1]] or ""]
     try:

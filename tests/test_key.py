@@ -69,6 +69,7 @@ def test_version_prints_the_installed_version(rv):
 def test_key_new_help_names_new_and_what_it_writes(rv):
     r = rv.run("key", "new", "--help")
     assert r.returncode == 0 and "new" in r.stdout and "worker.key" in r.stdout and "worker.pub" in r.stdout
+    assert r.stdout.startswith("usage: rowvioli key new [-h]"), r.stdout  # its own, not that of `key`
 
 
 def test_key_new_says_that_the_private_key_is_not_to_be_committed_and_writes_no_gitignore(rv):
@@ -89,3 +90,14 @@ def test_key_new_in_a_folder_it_cannot_write_names_the_file_and_the_cause(rv):
         folder.chmod(0o700)
     assert r.returncode == 1 and "worker.key" in r.stderr and "Permission denied" in r.stderr, r.stderr
     assert "Traceback" not in r.stderr
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o604])
+def test_a_private_key_that_others_may_read_is_used_with_a_warning(rv, mode):
+    assert rv.run("init").returncode == 0 and rv.run("key", "new").returncode == 0
+    key = rv.dir / "worker.key"
+    assert rv.run("run").stderr == ""  # mode 600: nothing said
+    key.chmod(mode)
+    r = rv.run("run")
+    assert r.returncode == 0 and r.stderr == (
+        f"the key file {key} may be read by others than its owner (mode {mode:o}): chmod 600 {key}\n"), r.stderr

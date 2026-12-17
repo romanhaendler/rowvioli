@@ -84,21 +84,25 @@ def test_a_value_the_source_cannot_convert_stays_out_of_the_reason(erp, value, t
     assert value not in r.stdout + r.stderr
 
 
-def test_a_connector_s_text_typed_with_rowvioli_type_arrives_in_that_type(erp):
-    lab(erp, 'rows = ["{1,2}", "{{3}}", "[0:0]={4}"]\nmeta = { "rowvioli:type" = "integer[]" }')
+@pytest.mark.parametrize("type", ["integer[]", "INTEGER[]"])  # the target reads a name in capitals alike
+def test_a_connector_s_text_typed_with_rowvioli_type_arrives_in_that_type(erp, type):
+    lab(erp, f'rows = ["{{1,2}}", "{{{{3}}}}", "[0:0]={{4}}"]\nmeta = {{ "rowvioli:type" = "{type}" }}')
     ok(erp, "lab")
     assert erp.target("select n::text from raw_lab.numbers order by 1") == [("[0:0]={4}",), ("{1,2}",), ("{{3}}",)]
     assert erp.target("select pg_typeof(n)::text from raw_lab.numbers limit 1") == [("integer[]",)]
 
 
-def test_a_text_that_does_not_cast_to_its_rowvioli_type_fails_naming_the_column_and_not_the_value(erp):
-    lab(erp, 'rows = ["1", "4000000000"]\nmeta = { "rowvioli:type" = "integer" }')
+@pytest.mark.parametrize("value, type, state", [("4000000000", "integer", "22003"), ("a & | Secret5", "tsquery", "42601"),
+                                               ("secret6.nowhere", "regclass", "42P01")])
+def test_a_text_that_does_not_cast_to_its_rowvioli_type_fails_naming_the_column_and_not_the_value(erp, value, type,
+                                                                                                state):
+    lab(erp, f'rows = ["1", "{value}"]\nmeta = {{ "rowvioli:type" = "{type}" }}')  # the target casts, not the source
     r = erp.run("run", "lab")
     assert r.returncode == 1
     assert erp.target("select reason from _rowvioli.runs") == [
-        ("numbers: column n has a value that does not cast to integer, the type the connector gives it (SQLSTATE "
-         "22003); cast it to text in a view of the source",)]
-    assert "4000000000" not in r.stdout + r.stderr
+        (f"numbers: column n has a value that the target does not cast to {type}, the type the connector gives it "
+         f"(SQLSTATE {state}); cast it to text in a view of the source",)]
+    assert value not in r.stdout + r.stderr
 
 
 @pytest.mark.parametrize("meta, said", [
@@ -107,14 +111,26 @@ def test_a_text_that_does_not_cast_to_its_rowvioli_type_fails_naming_the_column_
     # a modifier but numeric's would cut or round a text without an error
     ('"rowvioli:type" = "varchar(5)"', "rowvioli:type"), ('"rowvioli:type" = "bit(3)"', "rowvioli:type"),
     ('"rowvioli:type" = "timestamp(0)"', "rowvioli:type"), ('"rowvioli:type" = "varchar(5)[]"', "rowvioli:type"),
-    ('"rowvioli:infinity" = "true"', "rowvioli:infinity")])
+    ('"rowvioli:infinity" = "true"', "rowvioli:infinity"),
+    # a type without an equality loaded once, and every later run failed comparing it
+    ('"rowvioli:type" = "json"', "equality"), ('"rowvioli:type" = "point[]"', "equality"),
+    ('"rowvioli:type" = "xml"', "equality"),
+    # any other value was taken for false: the mirror held 294247-01-10 for infinity
+    ('"rowvioli:infinity" = "yes"', "value"), ('"rowvioli:infinity" = "TRUE"', "value")])
 def test_contract_metadata_a_column_cannot_take_fails_the_run_naming_connector_and_column(erp, meta, said):
     rows = "[1, 2]" if meta.endswith('= "integer"') or "infinity" in meta else '["1", "2"]'  # integer: no text
     lab(erp, f"rows = {rows}\nmeta = {{ {meta} }}")
-    assert failed(erp, "lab") == (
-        'connector "testing" gives column n a rowvioli:type that the contract does not allow: the name of a type of '
-        'the target, such as "numeric(10,2)" or "inet[]", for a column of text' if said == "rowvioli:type" else
-        'connector "testing" marks column n with rowvioli:infinity, which the contract allows for a timestamp only')
+    given = meta.split(" = ")[1]
+    assert failed(erp, "lab") == {
+        "rowvioli:type": f'connector "testing" gives column n the rowvioli:type {given}, which the contract does not '
+                         'allow: the name of a type of the target, such as "numeric(10,2)" or "inet[]", for a column '
+                         "of text",
+        "equality": f'connector "testing" gives column n the rowvioli:type {given}, a type without an equality, which '
+                    "a run needs to compare the rows: name one that has it, such as jsonb for json, or text",
+        "value": f'connector "testing" marks column n with rowvioli:infinity = {given}, which the contract does not '
+                 'allow: "true", or "false" for none',
+        "rowvioli:infinity": 'connector "testing" marks column n with rowvioli:infinity, which the contract allows '
+                             "for a timestamp only"}[said]
 
 
 def test_a_table_the_source_does_not_have_is_said_in_the_programs_own_words(erp):  # ticket 17, L2, G2

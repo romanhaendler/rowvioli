@@ -43,7 +43,7 @@ What follows from it:
 | `at` | source or table | none | Load times: times of day at which the table is due whatever its age, for example `["06:00", "14:00"]`. A table's list replaces the source's, and `[]` switches it off. A load after an event in the source is a request, not a load time: see [Loading now](loading.md#loading-now). Give such a table a `max_age` above the gap between its load times, or it is read once more before each: early by its usual run time for the `max_age`, then at the load time (decision 60). |
 | `timezone` | source or table | | The time zone the load times are meant in, for example `"Europe/Berlin"`. Required where `at` is not empty. There is no default. |
 | `tables` | source | | The tables to load, by name. |
-| `target_schema` | source or table | `raw_<name>` | Schema of the target tables. At the source it is the default of its tables. |
+| `target_schema` | source or table | `raw_<name>` | Schema of the target tables. At the source it is the default of its tables. Not `_rowvioli`, and not a schema of Postgres itself: `information_schema` and any name that begins with `pg_` (`pg_catalog`, `pg_temp`) are refused. |
 | `target_table` | table | last part of the name | Name of the target table. Refused at the source: it can belong to one table only. |
 | `parallel` | source | 2 | Maximum number of tables of this source loading at the same time. |
 | `key` | table | none | Columns that identify a row. Without a key the whole row is the key and a row may occur more than once; every column is compared on every run ([The target](target.md)). |

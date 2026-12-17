@@ -230,6 +230,39 @@ def test_an_object_of_another_role_that_a_change_of_columns_reaches_is_named_wit
             erp.target(f"drop owned by {role} cascade; drop role {role}")
 
 
+OTHERS = ("{names} belong to {owners}, whose member the worker's role {worker} is not, and a run needs the rights of "
+          "their owner: the mirror, its change log and its history view must belong to the worker's role, or to one "
+          "it is a member of: {way}")
+
+
+@pytest.mark.parametrize("change", ["update customers set city = 'Ulm'", "alter table customers drop column city",
+                                    "alter table customers add column phone text"])
+def test_a_mirror_made_by_another_role_names_its_owner_in_the_first_stop(erp, change):
+    # the cast in place failed with permission denied for table customers, then customers__log, then the ownership
+    db = erp.target("select current_database()")[0][0]
+    worker = f"worker_{db}"
+    try:
+        erp.target(f"create role {worker} login password 'w'")
+        for statement in WORKER.format(worker, db).split(";\n"):
+            erp.target(statement)
+        ok(erp)  # made by the superuser
+        erp.target(f"grant usage, create on schema raw_erp to {worker}")
+        erp.source(change)
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        env = {"ROWVIOLI_TARGET_URL": erp.target_url.replace("postgres:harness-pw-7@", f"{worker}:w@")}
+        assert erp.run("run", env=env).returncode == 1
+        statements = "; ".join(f'ALTER {kind} "raw_erp"."{name}" OWNER TO {worker}' for kind, name in [
+            ("TABLE", "customers"), ("TABLE", "customers__log"), ("VIEW", "customers__history")])
+        assert erp.target("select reason from _rowvioli.runs order by run desc limit 1") == [(OTHERS.format(
+            names="raw_erp.customers, raw_erp.customers__log and raw_erp.customers__history", owners="postgres",
+            worker=worker, way=statements),)]
+        erp.target(statements)
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        assert erp.run("run", env=env).returncode == 0
+    finally:
+        erp.target(f"drop owned by {worker} cascade; drop role {worker}")
+
+
 def test_a_lock_the_run_is_refused_fails_at_once_with_its_own_reason_not_after_10s_of_tries(erp):
     db = erp.target("select current_database()")[0][0]
     worker, other = f"worker_{db}", f"other_{db}"
@@ -246,8 +279,9 @@ def test_a_lock_the_run_is_refused_fails_at_once_with_its_own_reason_not_after_1
         started = time.monotonic()
         assert erp.run("run", env=env).returncode == 1
         assert time.monotonic() - started < 8
-        assert erp.target("select reason from _rowvioli.runs order by run desc limit 1") == [
-            ("permission denied for table customers__log",)]
+        assert erp.target("select reason from _rowvioli.runs order by run desc limit 1") == [(OTHERS.format(
+            names="raw_erp.customers__log", owners=other, worker=worker, way='ALTER TABLE "raw_erp"."customers__log" '
+            f"OWNER TO {worker}"),)]
     finally:
         erp.target("drop view if exists raw_erp.customers__history")
         for role in (other, worker):

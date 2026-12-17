@@ -180,6 +180,18 @@ def test_a_domain_arrives_as_its_base_type_with_its_modifier_single_and_as_an_ar
     assert run(erp, "erp")[1]["tables"]["raw_erp.doms"] == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
 
 
+def test_an_array_of_a_domain_whose_name_holds_a_double_quote_or_a_backslash_arrives_with_its_type(erp):
+    # the driver wrote the domain's name unescaped into JSON, and its schema failed with UNCLOSED_STRING
+    erp.source('create domain "add""r" as inet; create domain "add\\r" as macaddr; '
+               'create table doms (id int primary key, a "add""r"[], b "add\\r"[], c int)')
+    erp.source("insert into doms values (1, '{10.0.0.1}', '{08:00:2b:01:02:03}', 7)")
+    apply(erp, definition(erp, '"public.doms" = { key = ["id"] }\n'))
+    ok(erp)
+    assert column_types(erp, "raw_erp.doms") == [("id", "integer"), ("a", "inet[]"), ("b", "macaddr[]"),
+                                                 ("c", "integer")]
+    assert erp.target("select a::text, b::text, c from raw_erp.doms") == [("{10.0.0.1}", "{08:00:2b:01:02:03}", 7)]
+
+
 NOTES = '"public.notes" = {}\n'
 
 
@@ -584,6 +596,13 @@ def test_run_and_work_refuse_fewer_than_one_slot(rv, command):
     # with no slot nothing can start, so `run` would wait forever for what is due
     r = rv.run(command, "--slots", "0", timeout=10)
     assert r.returncode == 2 and "--slots must be at least 1" in r.stderr
+    assert "--slots SLOTS  how many tables it loads at a time (default 4)" in rv.run(command, "--help").stdout
+
+
+def test_the_help_names_the_variables_of_the_target_and_the_key_file(rv):
+    text = " ".join(rv.run("--help").stdout.split())
+    assert "ROWVIOLI_TARGET_URL: the target, a postgresql:// URL" in text, text
+    assert "ROWVIOLI_KEY_FILE: the private key of run, work and list, without it worker.key here" in text, text
 
 
 @pytest.mark.parametrize("name", [("erp", "public.nosuch"), ("nosuch", "public.customers"), ("erp", "public.notes"),

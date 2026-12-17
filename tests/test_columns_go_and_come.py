@@ -8,7 +8,7 @@ import psycopg
 import pytest
 
 from conftest import until
-from test_checks import MIRROR, failed
+from test_checks import MIRROR, UNPUBLISHED, failed
 from test_columns import LAST, heard, listen
 from test_history import LOADED_AT, again
 from test_run import apply, definition, erp, ok, rows  # noqa: F401 (erp is a fixture)
@@ -167,9 +167,25 @@ def test_A5_without_a_change_log_a_gone_column_stops_the_run_and_says_how_to_dro
     before = rows(erp.target, MIRROR)
     erp.source("alter table customers drop column city")
     erp.target("update _rowvioli.tables set requested_at = now()")
+    # a table rowvioli has not published is never told to drop a column (a target_table naming a consumer's table)
     assert failed(erp) == ("column city is missing in the source, and no change log keeps its values, "
-                           'so a person drops it: ALTER TABLE "raw_erp"."customers" DROP COLUMN "city"')
+                           'so a person drops it: ALTER TABLE "raw_erp"."customers" DROP COLUMN "city"'
+                           if table != "begins" else UNPUBLISHED.format("column city is not in the source"))
     assert rows(erp.target, MIRROR) == before
+
+
+def test_without_a_change_log_the_drop_a_stop_names_says_what_goes_with_the_column(erp):
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"], log = false }\n'))
+    ok(erp)  # followed literally, the drop took a consumer's unique index and grants on it without a word
+    erp.target("create unique index city_once on raw_erp.customers (city); grant select (city) on raw_erp.customers "
+               "to public")
+    erp.source("alter table customers drop column city, alter name type int using null")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == (
+        "column city is missing in the source, column name has changed its type from text to integer, and no change "
+        "log keeps their values, so a person drops them and the next run adds those whose type changed anew: ALTER "
+        'TABLE "raw_erp"."customers" DROP COLUMN "city", DROP COLUMN "name"; dropping column city drops index '
+        "raw_erp.city_once, the grant of SELECT to public too")
 
 
 @pytest.mark.parametrize("gone", [False, True])  # with a column that goes, whose rows the update in place keeps

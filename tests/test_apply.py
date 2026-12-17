@@ -359,6 +359,9 @@ def test_check_passes_load_times_a_time_zone_without_them_and_a_source_whose_tab
     ('"dbo.Notes"     = {}', '"dbo.Notes" = { target_schema = "" }', "empty"),
     ('"dbo.Notes"     = {}', '"dbo.Notes" = { target_schema = "_rowvioli" }', "_rowvioli"),
     ("parallel = 4", 'parallel = 4\ntarget_schema = "_rowvioli"', "_rowvioli"),
+    *[("parallel = 4", f'parallel = 4\ntarget_schema = "{schema}"', f"target_schema {schema} is a schema of Postgres "
+       "itself: the schemas pg_* and information_schema are its own") for schema in
+      ("pg_catalog", "information_schema", "pg_toast", "pg_temp", "pg_mine")],  # its own: Postgres refuses pg_*
     ("parallel = 4", 'parallel = 4\ntarget_table = "x"', "erp: target_table belongs to a table"),
     ('"dbo.Notes"     = {}', f'"dbo.Notes" = {{ target_schema = "{"s" * 64}" }}', "longer than 63 bytes"),
     ("parallel = 4", f'parallel = 4\ntarget_schema = "{"s" * 64}"', "longer than 63 bytes"),

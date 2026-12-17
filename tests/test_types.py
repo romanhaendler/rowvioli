@@ -1,5 +1,10 @@
 """Types: the target keeps its type while the values fit, is widened when one does not, and a type of another family
 is a column that goes and comes (spec tests, stage 3; the numbers are those of `.scratch/schema-changes/cases.md`)."""
+import os
+import re
+import subprocess
+import uuid
+
 import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -128,13 +133,14 @@ def test_without_a_change_log_every_column_gone_or_of_another_family_is_named_in
     erp.target("update _rowvioli.tables set requested_at = now()")
     drop = 'ALTER TABLE "raw_erp"."amounts" DROP COLUMN "a", DROP COLUMN "b"'
     assert failed(erp) == ("column a has changed its type from timestamp without time zone to timestamp with time "
-                           "zone, column b from integer to text, and no change log keeps their values, so a person "
-                           f"drops them and the next run adds them anew: {drop}")
+                           "zone, column b has changed its type from integer to text, and no change log keeps their "
+                           f"values, so a person drops them and the next run adds them anew: {drop}")
     erp.source("alter table amounts drop column c")  # and one gone: the same stop names it first
     erp.target("update _rowvioli.tables set requested_at = now()")
     assert failed(erp) == ("column c is missing in the source, column a has changed its type from timestamp without "
-                           "time zone to timestamp with time zone, column b from integer to text, and no change log "
-                           "keeps their values, so a person drops them and the next run adds those whose type changed "
+                           "time zone to timestamp with time zone, column b has changed its type from integer to text, "
+                           "and no change log keeps their values, so a person drops them and the next run adds those "
+                           "whose type changed "
                            f'anew: ALTER TABLE "raw_erp"."amounts" DROP COLUMN "c", DROP COLUMN "a", DROP COLUMN "b"')
     erp.target("alter table raw_erp.amounts drop column c")
     erp.target(drop)  # the way out
@@ -222,6 +228,49 @@ def test_a_text_column_with_a_value_that_does_not_cast_to_the_sources_new_type_g
     assert erp.target(f"select a__{run} from raw_erp.amounts__history where id = 1 order by _valid_from") == [
         ("x",), ("10.0.0.1",), (None,)]
     log_replays(erp, "raw_erp.amounts")
+
+
+@pytest.mark.parametrize("type", ["int4range", "tsquery", "tsvector"])
+def test_a_value_that_does_not_cast_in_place_stays_out_of_the_targets_server_log_from_postgres_16(erp, type):
+    # the probe's error wrote it there (malformed range literal: "..."), and the failed run's ROLLBACK outside a
+    # transaction a warning; a tsquery's or tsvector's raised outside class 22 and failed the run with it
+    column, value = f"a_{uuid.uuid4().hex[:8]}", f"'secret {uuid.uuid4().hex[:8]}"
+    erp.source(f"create table amounts (id int primary key, {column} text)")
+    erp.source("insert into amounts values (1, %s)", [value])
+    apply(erp, definition(erp, '"public.amounts" = { key = ["id"], log = false }\n'))
+    ok(erp)
+    erp.target(f"alter database {erp.target('select current_database()')[0][0]} set log_statement = 'all'")
+    erp.source(f"alter table amounts alter {column} type {type} using null")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp).startswith(f"column {column} has changed its type from text to {type}, and no change log")
+    log = subprocess.run(["docker", "logs", os.environ["ROWVIOLI_TEST_SERVERS"].split(",")[1]], capture_output=True,
+                         text=True).stderr.splitlines()
+    run = {re.search(r"\[(\d+)\]", line)[1] for line in log if column in line}  # the run's session
+    assert not [line for line in log if "there is no transaction in progress" in line
+                and re.search(r"\[(\d+)\]", line)[1] in run]
+    if erp.target("select current_setting('server_version_num')::int >= 160000")[0][0]:
+        assert not [line for line in log if value.split()[1] in line]
+
+
+def test_every_object_of_a_consumer_in_the_way_of_a_cast_in_place_is_named_in_one_stop(erp):
+    # first the views were named, and in the next run the index and the check
+    erp.source("create table hosts (ip text primary key, name text); insert into hosts values ('10.0.0.1', 'a')")
+    apply(erp, definition(erp, '"public.hosts" = { key = ["ip"] }\n'))
+    ok(erp)
+    erp.target("create view public.ips as select ip from raw_erp.hosts; "
+               "create index lowered on raw_erp.hosts (lower(ip)); "
+               "alter table raw_erp.hosts add constraint filled check (ip <> ''); "
+               "create index patterned on raw_erp.hosts (ip, name text_pattern_ops)")  # an operator class of name's
+    erp.source("alter table hosts alter ip type inet using ip::inet")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp) == ('"raw_erp"."hosts" would be given the source\'s type, which each of its values casts to, '
+                           "column ip to inet, but view public.ips depends on column ip of table raw_erp.hosts; "
+                           "constraint filled on table raw_erp.hosts depends on column ip of table raw_erp.hosts; "
+                           "index raw_erp.lowered depends on column ip of table raw_erp.hosts: change or drop that, and "
+                           "the next run goes on")
+    erp.target("drop view public.ips; drop index raw_erp.lowered; alter table raw_erp.hosts drop constraint filled")
+    again(erp)
+    assert types(erp, "ip", "raw_erp.hosts") == ["inet", "inet"]
 
 
 def test_a_text_column_that_takes_the_sources_type_in_place_stops_at_a_consumers_view_which_it_names(erp):
@@ -349,9 +398,10 @@ def test_a_text_key_column_whose_values_would_become_one_goes_the_way_of_a_key_o
     ok(erp)
     erp.source("delete from hosts where n = 2; alter table hosts alter ip type inet using ip::inet")
     erp.target("update _rowvioli.tables set requested_at = now()")
-    assert failed(erp) == ("column ip has changed its type from text to inet, a type of another family in the key, so "
-                           "a row before cannot be told from one after: give the table another target_table, which "
-                           "begins a new mirror")
+    assert failed(erp) == ("column ip has changed its type from text to inet, a type of another family in the key "
+                           "whose values do not all cast to it unchanged (two would become one, or one does not cast "
+                           "or would round), so a row before cannot be told from one after: give the table another "
+                           "target_table, which begins a new mirror")
 
 
 @pytest.mark.parametrize("log", [True, False])
@@ -367,7 +417,7 @@ def test_a_text_column_under_a_consumers_unique_index_whose_values_would_become_
     if not log:
         assert failed(erp) == ("column ip has changed its type from text to inet, and no change log keeps its values, "
                                "so a person drops it and the next run adds it anew: ALTER TABLE "
-                               '"raw_erp"."hosts" DROP COLUMN "ip"')
+                               '"raw_erp"."hosts" DROP COLUMN "ip"; dropping column ip drops index raw_erp.ips too')
         return
     ok(erp)  # the column goes and comes, and Postgres drops the index with it, which the columns table notes
     run = max_run(erp)

@@ -146,7 +146,14 @@ def connect(init=False, versioned=True, pooler=True):
         raise SystemExit("a connection pooler in transaction mode is in front of the target; use session mode or "
                          "connect directly")
     if not versioned:
-        if not sql(conn, "SELECT to_regclass('_rowvioli.status') IS NOT NULL")[0][0]:
+        try:
+            exists = sql(conn, "SELECT to_regclass('_rowvioli.status') IS NOT NULL")[0][0]
+        except adbc.Error as e:
+            if e.sqlstate != "42501":
+                raise
+            raise SystemExit("permission denied for schema _rowvioli: a role reads the status with GRANT USAGE ON "
+                             "SCHEMA _rowvioli TO <its role>; GRANT SELECT ON _rowvioli.status TO <its role>") from None
+        if not exists:
             raise SystemExit(NO_SCHEMA)
         return conn
     # a second init waits for the first and reads the version it left (init containers on replicas); a claim waits
@@ -165,14 +172,19 @@ def connect(init=False, versioned=True, pooler=True):
     if init and (version is None or 3 <= version < SCHEMA_VERSION):  # below 3 there is no step: refused below
         steps = [step for step, _ in MIGRATIONS[0 if version is None else version - 3:]]
         steps = ["sql/schema.sql", *steps] if version is None else steps
-        role = ""
+        role, kept = "", ""
         if version is not None:  # the new objects get the owner of the old ones, also when a superuser runs the step
             [(owner, member)] = sql(conn, "SELECT relowner::regrole::text, pg_has_role(relowner, 'MEMBER') "
                                           "FROM pg_class WHERE oid = '_rowvioli.runs'::regclass")
             if not member:
                 raise SystemExit(NOT_OWNER.format(owner))
             role = f"SET LOCAL ROLE {owner};\n"
-        transaction(conn, role + "".join(files(__package__).joinpath(step).read_text() for step in steps))
+            # the options a person gave a view (security_invoker, for a consumer's row-level security), which a view
+            # replaced without them loses: set again after the steps, in their transaction
+            kept = "".join(f"ALTER VIEW {view} SET ({options});\n" for view, options in sql(
+                conn, "SELECT oid::regclass::text, array_to_string(reloptions, ', ') FROM pg_class "
+                      "WHERE relnamespace = '_rowvioli'::regnamespace AND relkind = 'v' AND reloptions IS NOT NULL"))
+        transaction(conn, role + "".join(files(__package__).joinpath(step).read_text() for step in steps) + kept)
         if version is not None:
             grants = "\n".join(grants for _, grants in MIGRATIONS[version - 3:] if grants)
             print(f"the schema _rowvioli is brought from version {version} to {SCHEMA_VERSION}" + (
@@ -184,8 +196,10 @@ def connect(init=False, versioned=True, pooler=True):
     if version is None:
         raise SystemExit(NO_SCHEMA)
     if version != SCHEMA_VERSION:
-        raise SystemExit(VERSION.format(version, SCHEMA_VERSION)
-                         + (f"; rowvioli init brings it to {SCHEMA_VERSION}" if 3 <= version < SCHEMA_VERSION else ""))
+        raise SystemExit(VERSION.format(version, SCHEMA_VERSION) + (
+            f"; rowvioli init brings it to {SCHEMA_VERSION}" if 3 <= version < SCHEMA_VERSION else
+            "; a newer rowvioli brought it there: install it here too (rowvioli --version shows the one installed "
+            "here)" if version > SCHEMA_VERSION else ""))
     return conn
 
 

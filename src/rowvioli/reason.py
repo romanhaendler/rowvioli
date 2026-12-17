@@ -56,12 +56,48 @@ WRAPPER = re.compile(r"^(?:[A-Z_]+: )?(?:\[libpq\] )?(?:Execution error \[PGRES_
 # a value quoted in a message without a SQLSTATE, a connector's of one's own say: last, after a colon (`invalid input
 # syntax for type integer: "abc"`), or before `is out of range` (`value "…"`, bare for a float), as Postgres quotes them
 VALUE = re.compile(r'(?<=: )"[^\n]*"$|(?:^|(?<=\s))"[^\n]*"(?= is out of range)')
+# and the forms of Arrow's casts and parsers and of Python's, which a connector of one's own may let through (pyarrow's
+# `Failed to parse string: '…' as a scalar of type int64`, Python's int(): `…base 10: '…'`), a group their words before
+# it; through ADBC a full stop follows. The value is taken up to its form's last words, a quote of its own inside it too
+ARROW = re.compile(r"(Failed to parse string: )'.*'(?= as a scalar of type )|(The string )'.*'(?= is not a valid )"
+                   r"|(Could not convert ).*(?= with type \S+: tried to convert to )"
+                   r"|(time data )'.*'(?= does not match)|(invalid value |base \d+: |to float: )'.*'(?=\.?$)"
+                   r"|(Failed to parse value: |CSV parse error: Expected \d+ columns, got \d+: ).*")
+# where a value of these forms opens, and the words that follow its end: a line kept that ends before them is cut
+# inside it (the first quote of `value "` opens it: a name before, `relation "orders"`, does not)
+OPENS = [(re.compile(o), re.compile(c, re.M)) for o, c in (
+    (r'(?:^|(?<=\bvalue ))"', r'" is out of range'), (r'(?<=: )"', r'"\r?$'),
+    (r"(?<=Failed to parse string: )'", r"' as a scalar of type "), (r"(?<=The string )'", r"' is not a valid "),
+    (r"(?<=Could not convert )", r" with type \S+: tried to convert to "), (r"(?<=time data )'", r"' does not match"),
+    (r"(?<=invalid value )'", r"'\.?\r?$"))]
+
+
+def unclosed(line, q):
+    """Where a text quoted in q opens in the line without a quote that closes it after, or None: it opens after a space
+    or a sign (`'Anna`, `(1, 'Anna`; not the apostrophe of `can't`) and closes before one or the end."""
+    at, opening, closing = 0, re.compile(rf"(?:^|(?<=[\s(\[{{,=:])){q}"), re.compile(rf"{q}(?!\w)")
+    while o := opening.search(line, at):
+        if not (c := closing.search(line, o.end())):
+            return o.start()
+        at = c.end()
+    return None
+
+
+def masked(line, at):
+    """The line with what follows `at` hidden, in the quotes that open it there."""
+    q = line[at] if line[at] in "\"'" else ""
+    return line[:at] + f"{q}***{q}"
 # the SQLSTATE in arrow-odbc's text of a driver's diagnostic record, the ODBC standard's for every driver
 # (`ODBC emitted an error calling 'SQLExecDirect': State: 22P02, Native error: 1, Message: ...`); a driver that sets
 # none leaves five NULs there. Before it the ODBC call that failed: a failure to connect (SQLDriverConnect) comes before
 # any row and is shown, whatever its SQLSTATE (the driver manager's `Can't open lib` is a 01000)
 ODBC_STATE = re.compile(r"(?:\bcalling '(\w+)':\s*)?\bState: ([^,]{5}), Native error: (-?\d+), Message: ")
 OWN = os.path.dirname(os.path.abspath(__file__)) + os.sep  # the program's code, its shipped connectors among it
+
+
+# what a run process that may start no further thread or process says, Python's `can't start new thread` or EAGAIN
+LIMIT = ("a limit of processes or threads stopped the run process; raise it (a container's pids limit, TasksMax of a "
+         "systemd unit, ulimit -u)")
 
 
 def unseen(c):
@@ -117,25 +153,36 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     # quadratic in a line without its pattern: an API's error body is one line, which needs no more in a reason. The
     # program's own reason is whole: its way out may be a statement to paste
     line = scrub(values, line)
-    if not own and (len(line) > 1000 or after.strip()):
-        # the line ends inside a value where VALUE finds one in it with the lines that follow, from the first quote that
-        # may open it, since a quote of its own (doubled, \", one of a pair) breaks a count of them before the end
-        whole = f"{line}\n{after}"
-        opened = (re.search(r'(?:^|(?<=\s))"', line) if '" is out of range' in whole else
-                  re.search(r'(?<=: )"', line) if re.search(r'"\r?$', whole, re.M) else None)
-        line = line[:1000]
-        if opened and opened.start() < 1000:
-            line = line[:opened.start()] + '"***"'
-        elif line.count('"') % 2:  # the end took the closing quote of a value: from its opening quote it is the value
-            line = line[:line.rindex('"')] + '"***"'
-    line = VALUE.sub('"***"', line).strip()
+    if cut := not own and (len(line) > 1000 or after.strip()):
+        # the part kept ends inside a value of a known form that opens in it and whose last words follow only after it:
+        # hidden from where it opens, since a quote of its own (doubled, \", one of a pair) breaks a count of them
+        whole, kept = f"{line}\n{after}", min(len(line), 1000)
+        line = line[:kept]
+        if opened := [o.start() for opens, ends in OPENS if (o := opens.search(line))
+                      and max((e.start() for e in ends.finditer(whole)), default=-1) >= kept]:
+            line = masked(line, min(opened))
+    line = ARROW.sub(lambda m: (lead := next(filter(None, m.groups()))) + (
+        "'***'" if (v := m[0][len(lead):])[:1] == v[-1:] == "'" != v else "***" if v else ""), VALUE.sub('"***"', line))
+    # else, the values the line closes hidden, inside a text in quotes it does not close, or after an odd count of ",
+    # whose last opens a value
+    if cut and (opened := [o for o in (unclosed(line, '"'), unclosed(line, "'"),
+                                       line.rindex('"') if line.count('"') % 2 else None) if o is not None]):
+        line = masked(line, min(opened))
+    line = line.strip()
     where = "source" if step == "reading the source" else "target"
     line = re.sub(r"canceling statement due to statement timeout$", rf"\g<0>: the statement_timeout of the role in the "
                   rf"{where} ended it; to let a run take longer, ALTER ROLE <its role> IN DATABASE <its database> SET "
                   "statement_timeout = 0", line)
-    # a failed connection to a source, through ADBC or ODBC: a variable changed since apply is not in it (ticket 17)
+    line = re.sub(r"No space left on device$", rf"\g<0>: the {where}'s disk is full: free space there or enlarge it, "
+                  "and the next run tries again", line)
+    # Python's and the system's words when a run process may start no further thread or process
+    line = re.sub(r"can't start new thread$", rf"\g<0>: {LIMIT}", line)
+    # a failed connection to a source, through ADBC or ODBC: a variable changed since apply is not in it (ticket 17); a
+    # network that is down or a name that does not resolve apply does not cure
     if step == "reading the source" and (re.search(r"\bFailed to connect\b|\bcalling 'SQLDriverConnect'", str(e))
-                                         or str(getattr(e, "sqlstate", None) or "").startswith("28")):
+                                         or str(getattr(e, "sqlstate", None) or "").startswith("28")) \
+            and not re.search(r"could not translate host name|Connection refused|actively refused|timeout expired"
+                              r"|timed out|Network is unreachable|No route to host", line):
         line += ("; the connection is the one the last apply stored: after changing a variable it reads, run apply "
                  "again")
     if step == "publishing":  # a row of the mirror is updated in place, deleted only where the source deleted it

@@ -140,6 +140,41 @@ def test_a_table_or_view_of_the_team_named_like_the_change_log_or_history_view_i
     assert erp.target(f"select * from {name}") == before
 
 
+UNPUBLISHED = ("raw_erp.customers exists and rowvioli has not published it, which takes such a table over only where its "
+         "columns, their types and its primary key are those of the source, and changes none of them; here {}: make "
+         "them the source's, or give the table another target_table")
+
+
+@pytest.mark.parametrize("source, table, options, differ", [
+    ("", "customer_no int primary key, name text, city text, balance numeric, customer text", "",
+     "column balance is not in the source, column customer is not in the source"),
+    ("", "customer_no int primary key, name text", "", "column city of the source is not in it"),
+    ("", "customer_no int primary key, name int, city text", "", "column name is integer there and text in the source"),
+    ("alter table customers add column ip inet", "customer_no int primary key, name text, city text, ip text", "",
+     "column ip is text there and inet in the source"),
+    ("alter table customers add column n bigint; update customers set n = 5000000000",
+     "customer_no int primary key, name text, city text, n integer", "",
+     "column n is integer there, which a value of the source's bigint does not fit"),
+    ("", "customer_no int, name text, city text", "", "its primary key is none, the table's key (customer_no)"),
+    ("", "customer_no int, name text, city text default 'x', primary key (customer_no, city)", "",
+     "its primary key is (customer_no, city), the table's key (customer_no)"),
+    ("", "customer_no int primary key, name text, town text", ', renamed = { city = "town" }',
+     "column town is not in the source, column city of the source is not in it")])
+def test_a_table_rowvioli_has_not_published_whose_columns_differ_stops_and_is_not_changed(
+        erp, source, table, options, differ):  # a target_table that names a consumer's table by mistake
+    for statement in filter(None, source.split("; ")):
+        erp.source(statement)
+    apply(erp, definition(erp, f'"public.customers" = {{ key = ["customer_no"]{options} }}\n'))
+    erp.target(f"create schema raw_erp; create table raw_erp.customers ({table}); "
+               "insert into raw_erp.customers (customer_no) values (1), (7)")
+    shape = "select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'raw_erp.customers'" \
+            "::regclass and attnum > 0 order by attnum"
+    before = erp.target(shape), rows(erp.target, MIRROR), erp.target("select conname from pg_constraint")
+    assert failed(erp) == UNPUBLISHED.format(differ)
+    assert (erp.target(shape), rows(erp.target, MIRROR), erp.target("select conname from pg_constraint")) == before
+    assert erp.target("select to_regclass('raw_erp.customers__log')") == [(None,)]
+
+
 @pytest.mark.parametrize("table, name, widen", [
     ('"public.notes" = {}', "raw_erp.notes__history", "alter table notes alter n type bigint; "
                                                       "insert into notes values ('c', 5000000000)"),

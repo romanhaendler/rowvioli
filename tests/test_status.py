@@ -89,7 +89,7 @@ def test_a_shortened_max_age_makes_a_table_late_without_a_run(rv, table):
     assert at_now(rv, id, "read_at = now() - interval '30 minutes', max_age = '5m'", "late, status") == (timedelta(minutes=25), "ok")
 
 
-TAKEN = "no worker took it: none is running, every slot is busy, or a worker's output says why"
+TAKEN = "no worker took it: none is running (start rowvioli work), every slot is busy, or a worker's output says why"
 SLOW = "runs usually take 2m 28s, so the mirror gets 5m 6s old before the next run can publish: more than max_age 5m"
 
 

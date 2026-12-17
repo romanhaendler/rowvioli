@@ -28,6 +28,8 @@ flowchart LR
 - **`apply`** fills in the placeholders, encrypts the block as a whole with the public key and stores one ciphertext per source. It aborts if a variable is missing. A run reads the connection `apply` stored, never the environment: a password changed in a variable reaches the runs with the next `apply`, and a source that refuses a connection says it in the reason (`...password authentication failed for user "reader"; the connection is the one the last apply stored: after changing a variable it reads, run apply again`).
 - **The connector** receives the decrypted block as a dict. Which fields it expects is part of its documentation: `url` for `postgres` (a URL, `postgresql://...`: a keyword/value string, `host=... dbname=...`, is refused, by `apply` already), `string` for `odbc`, `url` and `token` for `rest`, `path` for `file`.
 
+Only the connection is encrypted. The options of a table, and a source's `options`, are stored in the target as written and readable to whoever reads the definition, so they are no place for a secret: a key in the `path` of a `rest` table (`/items?api_key=...`) would stand there in clear text, so send it as the connection's `token`, a Bearer header, which is encrypted. (A reason shows the `path` without its query string.)
+
 The address of a source is visible in the definition and in its review, and still encrypted in the target. Someone who can only write to the target cannot point a password at another server. If the source is a cluster, that is part of the connection string and nothing rowvioli has to know.
 
 For test and production with different addresses, the address becomes a placeholder too, for example `url = "$WEATHER_URL"`.

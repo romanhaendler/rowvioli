@@ -28,7 +28,7 @@ def _timestamptz(text):
 def _timestamp(text):
     t = datetime.fromisoformat(text)
     if t.tzinfo:
-        raise ValueError(f"{text} carries a zone, use timestamptz")
+        raise ValueError("carries a zone, use timestamptz")
     return t
 
 
@@ -51,7 +51,7 @@ def read(connection, table, options):
         raise Exception(f"{table}: the token holds a character outside ASCII")
     headers = {"Authorization": f"Bearer {connection['token']}"} if connection.get("token") else {}
     path, paged, page, previous = options["path"], "page" in options, 1, None
-    address = connection["url"] + path
+    address, shown = connection["url"] + path, urlsplit(path).path  # a query string may hold a secret
     here, there = urlsplit(connection["url"]), urlsplit(address)
     # the token goes to the connection's host only: `.evil.com/x` or `@host/x` would move it
     if not path.startswith("/") or (here.scheme, here.hostname, here.port) != (there.scheme, there.hostname, there.port):
@@ -61,7 +61,7 @@ def read(connection, table, options):
         while True:
             response = client.get(address, params={options["page"]: page} if paged else None)
             if not response.is_success:
-                raise Exception(f"{table}: {path} answered {response.status_code}")
+                raise Exception(f"{table}: {shown} answered {response.status_code}")
             try:
                 rows = response.json()
             except ValueError:
@@ -69,14 +69,14 @@ def read(connection, table, options):
             for field in options["rows"].split(".") if "rows" in options else []:
                 rows = rows.get(field) if isinstance(rows, dict) else None
             if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-                raise Exception(f"{table}: {path} must answer a JSON array of flat objects"
+                raise Exception(f"{table}: {shown} must answer a JSON array of flat objects"
                                 + (f" in the field {options['rows']} (option rows)" if "rows" in options else ""))
             if paged and not rows:
                 if page == 1:  # an empty table still needs its columns
                     yield pa.RecordBatch.from_pylist([], schema=schema)
                 return
             if rows == previous:  # an API that ignores the page would otherwise be asked until max_seconds
-                raise Exception(f"{table}: {path} answered page {page} like page {page - 1}, so it does not page")
+                raise Exception(f"{table}: {shown} answered page {page} like page {page - 1}, so it does not page")
             previous = rows
             arrays = []  # a column absent from every row is empty, as an API that leaves out null fields means it
             for name, type in columns.items():

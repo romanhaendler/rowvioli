@@ -27,8 +27,8 @@ SELECT t.id, s.id AS source_id, t.source, t.source_table,
                   WHEN l.late IS NOT NULL AND st.status = 'ok' AND d.due_at <= now()
                   THEN CASE WHEN coalesce(busy.n, 0) >= s.parallel
                             THEN format('due for %%s, waiting for a free slot of its source: parallel = %s', s.parallel)
-                            ELSE 'due for %s and no worker took it: none is running, every slot is busy, '
-                                 'or a worker''s output says why'
+                            ELSE 'due for %s and no worker took it: none is running (start rowvioli work), every '
+                                 'slot is busy, or a worker''s output says why'
                        END
                 END AS sentence,
                 CASE WHEN 2 * t.usual_run + interval '10 seconds' > t.max_age

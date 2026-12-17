@@ -18,7 +18,7 @@ def reason(message, values=()):
 
 def test_a_cut_message_with_a_traceback_gives_the_cause_before_it():
     assert reason(GET_NEXT + "Invalid: The string 'nan' is not a valid decimal256 number" + TRACEBACK
-                  + "pyarrow.lib.") == "The string 'nan' is not a valid decimal256 number."
+                  + "pyarrow.lib.") == "The string '***' is not a valid decimal256 number."
     assert reason(GET_NEXT + "Invalid: Rescaling Decimal value would cause data loss" + TRACEBACK
                   + "pyarrow.lib.Arro") == "Rescaling Decimal value would cause data loss."
 
@@ -220,6 +220,68 @@ def test_a_quoted_value_with_a_line_break_is_hidden_whole_though_the_line_kept_e
     assert said.removeprefix("ValueError: ") == message.format("***").partition(" is out")[0], said
 
 
+@pytest.mark.parametrize("message, said", [
+    ('value "123" is out of range for type integer\nCONTEXT:  COPY t, line 1, column a: "123"',
+     'value "***" is out of range for type integer'),
+    ('cannot write row of relation "orders"\nDETAIL:  value "x" is out of range for type integer',
+     'cannot write row of relation "orders"'),
+    ('invalid input syntax for type integer: "abc"\nCONTEXT:  COPY t, line 1, column a: "abc"',
+     'invalid input syntax for type integer: "***"')])
+def test_a_value_whose_quote_closes_on_the_line_kept_is_hidden_and_the_words_around_it_stay(message, said):
+    # a regression: the line's end counted as a cut inside the value wherever the next lines held its form
+    assert reason(message) == said
+
+
+# Arrow's own messages and Python's, which a connector of one's own may let through: each as pyarrow 21 and Python
+# write them, with the value hidden
+ARROW = [("Failed to parse string: '{}' as a scalar of type int64",
+          "Failed to parse string: '***' as a scalar of type int64"),
+         ("The string '{}' is not a valid decimal256 number", "The string '***' is not a valid decimal256 number"),
+         ("Could not convert '{}' with type str: tried to convert to int64",
+          "Could not convert '***' with type str: tried to convert to int64"),
+         ("In CSV column #0: CSV conversion error to int64: invalid value '{}'",
+          "In CSV column #0: CSV conversion error to int64: invalid value '***'"),
+         ("Failed to parse value: {}", "Failed to parse value: ***"),
+         ("CSV parse error: Expected 2 columns, got 1: {}", "CSV parse error: Expected 2 columns, got 1: ***"),
+         ("invalid literal for int() with base 10: '{}'", "invalid literal for int() with base 10: '***'"),
+         ("could not convert string to float: '{}'", "could not convert string to float: '***'"),
+         ("time data '{}' does not match format '%Y-%m-%d'", "time data '***' does not match format '%Y-%m-%d'")]
+
+
+@pytest.mark.parametrize("message, said", ARROW)
+@pytest.mark.parametrize("value", ["SECRET VAL", "O'Brien", 'Anna "x', "' as a scalar of type x", "a: 'b'"])
+@pytest.mark.parametrize("around", ["{}", GET_NEXT + "Invalid: {}" + TRACEBACK + "pyarrow.lib.", "{}\nmore"])
+def test_a_value_in_a_message_of_arrow_or_python_is_hidden_wherever_it_stands(message, said, value, around):
+    # through ADBC a sentence ends in a full stop, which a value at the line's end takes with it
+    assert reason(around.format(message.replace("{}", value))) == said + (
+        "." if "pyarrow" in around and not said.endswith("***") else "")
+
+
+@pytest.mark.parametrize("message, said", ARROW)
+def test_a_value_in_a_message_of_arrow_longer_than_the_cut_or_with_a_line_break_is_hidden_from_its_quote(message, said):
+    for value in ["Anna\nMeier", "Anna\r\nMeier", "O'Brien\nx", "Anna Example, IBAN DE02120300000000202051 " * 40]:
+        assert reason(message.replace("{}", value)) == said.partition("***")[0] + "***" + (
+            "'" if said.partition("***")[0].endswith("'") else ""), value
+
+
+@pytest.mark.parametrize("message, said", [
+    ("cannot parse 'Anna\nMeier' in column name", "cannot parse '***'"),
+    ("bad row (1, 'Anna\nMeier', 'x')", "bad row (1, '***'"),
+    ('cannot parse "a"b"c"d\n…"', 'cannot parse "***"'),
+    ("cannot parse 'O'Brien\nx' in column name", "cannot parse '***'"),
+    ("cannot read '" + "Anna Example " * 100 + "'", "cannot read '***'")])
+def test_a_quoted_text_that_runs_over_the_line_kept_is_hidden_from_its_quote_in_either_quote(message, said):
+    assert reason(message) == said
+
+
+@pytest.mark.parametrize("message", [
+    "can't open lib 'odbc.so' : file not found\nmore", 'relation "orders" does not exist\nLINE 1: select',
+    "syntax error at or near \"'\"\nLINE 1: select", "column \"x\" of type 'inet' is not known\nmore",
+    "cannot parse value 'Müller, Anna'", "[Errno 2] No such file or directory: '/data/in'"])  # a quoted text on one line: no rule tells a name from a value
+def test_names_and_a_quoted_text_that_closes_on_the_line_kept_stay_readable(message):
+    assert reason(message) == message.partition("\n")[0]
+
+
 def test_a_key_error_is_a_value_the_connection_lacks_only_where_the_connection_lacks_that_key():
     assert missing_value(KeyError("url"), {"host": "x"}, "erp") == (
         "the connection of source erp has no url: it belongs in the source's connection block, which apply stores")
@@ -232,3 +294,32 @@ def test_a_key_error_is_a_value_the_connection_lacks_only_where_the_connection_l
 
 def test_a_drivers_message_shows_a_control_or_format_character_as_a_question_mark():  # psql and a dashboard read it
     assert reason("cannot read t\x1b]0;owned\x07: no\u202eway") == "cannot read t?]0;owned?: no?way"
+
+
+@pytest.mark.parametrize("message, again", [  # as the driver gives them (tried against a server)
+    ('connection to server at "127.0.0.1", port 5432 failed: FATAL:  password authentication failed for user "r"', True),
+    ('connection to server at "127.0.0.1", port 5432 failed: FATAL:  database "erp" does not exist', True),
+    ('could not translate host name "db.invalid" to address: nodename nor servname provided, or not known', False),
+    ('connection to server at "127.0.0.1", port 1 failed: Connection refused\n\tIs the server running on that host '
+     'and accepting TCP/IP connections?', False),
+    ('connection to server at "10.255.255.1", port 5432 failed: timeout expired', False),
+    ('connection to server at "10.0.0.1", port 5432 failed: Network is unreachable', False),
+    ('connection to server at "10.0.0.1", port 5432 failed: No route to host', False)])
+def test_a_failed_connection_to_a_source_points_to_apply_only_where_apply_can_cure_it(message, again):
+    # ticket 17, L1: a variable changed since apply; a network that is down is not cured by it
+    said = reason("IO: [libpq] Failed to connect: " + message + "\n")
+    assert said == "Failed to connect: " + message.partition("\n")[0] + (AGAIN if again else ""), said
+
+
+def test_a_full_disk_says_the_way_out_and_keeps_the_file_postgres_names():
+    message = 'could not extend file "base/16384/16385": No space left on device'
+    said = reason_line([], RuntimeError(f"IO: [libpq] Failed to execute query: ERROR:  {message}\nHINT:  Check free "
+                                        "disk space.\n"), "publishing")
+    assert said == message + (": the target's disk is full: free space there or enlarge it, and the next run tries "
+                              "again"), said
+
+
+def test_a_limit_of_processes_or_threads_is_named_with_the_way_to_raise_it():  # a run process under a pids limit
+    said = reason_line([], RuntimeError("can't start new thread"), "reading the source")
+    assert said == ("can't start new thread: a limit of processes or threads stopped the run process; raise it (a "
+                    "container's pids limit, TasksMax of a systemd unit, ulimit -u)"), said

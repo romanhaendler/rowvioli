@@ -35,6 +35,8 @@ Every command that needs the target finds it in `ROWVIOLI_TARGET_URL`. A passwor
 the key file /srv/etl/worker.key: No such file or directory; copy worker.key from where `rowvioli key new` was run (only for a new target does `rowvioli key new` create it)
 ```
 
+A key file that its group or others may read is used all the same, with one line on stderr (not on Windows): `the key file /srv/etl/worker.key may be read by others than its owner (mode 644): chmod 600 /srv/etl/worker.key`. `rowvioli --help` names both variables.
+
 `apply` in detail:
 
 - **Idempotent.** Applying the same definition twice gives the same state. Sources and tables are created or updated by name.
@@ -68,5 +70,5 @@ Answer of `run` on stdout:
 | Exit code | Meaning |
 |---|---|
 | 0 | No table failed. |
-| 1 | At least one table failed. The other tables are published. A run process that could not start or ended before it claimed a table stops `run` from starting more: each table it did not try is answered as failed with the first such cause as its reason. |
+| 1 | At least one table failed. The other tables are published. A target lost while `run` waits for its runs answers each table in flight as failed with `connection to the target lost`. A run process that could not start or ended before it claimed a table stops `run` from starting more: each table it did not try is answered as failed with the first such cause as its reason. |
 | 130 | Ctrl+C: the run processes are ended, one line on stderr says so, nothing is on stdout. |

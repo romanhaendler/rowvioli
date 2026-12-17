@@ -268,6 +268,24 @@ def test_a_worker_survives_an_unreachable_target_and_loads_again_once_it_accepts
     until(lambda: ready.target("select count(*) from _rowvioli.runs where status = 'ok'") == [(2,)])
 
 
+def test_run_that_loses_its_target_answers_the_table_in_flight_as_failed_with_that_cause(ready):
+    slow(ready, "hanging", 60, 1)
+    apply(ready, source(ready, "erp", "", '"public.hanging" = { key = ["id"] }'))
+    run = ready.start("run")
+    until(lambda: ready.target("select status from _rowvioli.status") == [("loading",)], timeout=30)
+    db = ready.target("select current_database()")[0][0]
+    other = ready.target_url.rsplit("/", 1)[0] + "/postgres"
+    _query(other, f"alter database {db} allow_connections false")  # as a target that restarts
+    try:
+        _query(other, "select pg_terminate_backend(pid) from pg_stat_activity where datname = %s", [db])
+        out, err = run.communicate(timeout=30)
+    finally:
+        _query(other, f"alter database {db} allow_connections true")
+    lost = {"status": "failed", "reason": "connection to the target lost"}
+    assert run.returncode == 1 and json.loads(out)["tables"] == {"raw_erp.hanging": lost}, out + err
+    assert re.search(r"✘ raw_erp\.hanging +failed +\d+\.\ds  connection to the target lost", err), err
+
+
 def test_a_run_whose_target_restarts_ends_within_seconds_and_the_table_loads_again(ready):
     """Ticket 11: the run's process waits on its source, not on its dead connection; its worker ends it."""
     name = f"rowvioli-test-{uuid.uuid4().hex[:8]}-restarted"  # the suite's target must not restart
@@ -515,6 +533,13 @@ def test_a_run_process_dying_before_its_claim_gives_a_line_with_its_exit_code(re
                      r'violates check constraint "broken"', ready.run("run", timeout=20).stderr)
 
 
+def test_a_run_process_ended_by_a_signal_before_its_claim_gives_a_line_with_the_signals_name(ready):
+    ready.source("create table customers (id int primary key)")
+    apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
+    r = ready.run("run", env=site(ready, "import os; os.abort()"), timeout=20)  # as a library under a limit of threads
+    assert r.returncode == 1 and "✘ a run process ended by SIGABRT before it claimed anything" in r.stderr, r.stderr
+
+
 def test_work_says_a_failure_before_the_claim_once_with_its_cause_and_not_four_times_a_second(ready):  # ticket 15, I1
     ready.source("create table customers (id int primary key)")
     apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
@@ -581,7 +606,8 @@ def test_lines_of_a_run_process_that_the_worker_does_not_know_are_skipped(ready)
     two_tables(ready)
     # what a library may print before the run takes fd 1, or a newer program may say
     noise = ["some library 1.2: welcome", "[1, 2]", '"text"', "3", '{"new": 1}', '{"long": "a step"}',
-             '{"status": "x"}', '{"claimed": "x"}']  # a key the worker knows without the fields it reads, as a later format may send
+             '{"status": "x"}', '{"claimed": "x"}',  # a key the worker knows without the fields it reads, as a later
+             '{"error": "x", "status": "y"}']  # format may send; one of each side of the claim, read before it
     r = ready.run("run", env=site(ready, f"print(*{noise!r}, sep='\\n', flush=True)"))
     assert r.returncode == 0 and "Traceback" not in r.stderr, r.stderr
     assert r.stderr.count(" ok ") == 2, r.stderr
@@ -689,7 +715,8 @@ def popen(*args, **kwargs):
 subprocess.Popen = popen""")
     r = ready.run("run", "--slots", "4", env=env, timeout=30)
     assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
-    cause = "a run process could not start: [Errno 11] Resource temporarily unavailable"
+    cause = ("a run process could not start: [Errno 11] Resource temporarily unavailable: a limit of processes or threads "
+             "stopped the run process; raise it (a container's pids limit, TasksMax of a systemd unit, ulimit -u)")
     assert r.stderr.count(f"✘ {cause}") == 1, r.stderr
     assert r.stderr.count("✘ a run process ended with exit code 1 before it claimed anything: new row") == 1, r.stderr
     # the first cause, which stopped it starting more
@@ -802,6 +829,23 @@ def test_a_run_process_whose_target_an_init_of_a_later_version_upgrades_after_it
     err = run.communicate(timeout=30)[1]
     assert "before it claimed anything: the target has schema version 9, this program works with version 8" in err, err
     assert ready.target("select count(*) from _rowvioli.runs") == [(0,)]
+
+
+def test_run_processes_waiting_in_their_claim_for_an_init_under_way_are_said_once_and_load_after_it(ready):
+    ready.source("create table customers (id int primary key)")
+    apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
+    waiting = ("select 1 from pg_stat_activity where datname = current_database() and wait_event = 'advisory' "
+               "and pid <> pg_backend_pid()")
+    with psycopg.connect(ready.target_url, autocommit=True) as init:  # as `init` holds it, during a long step
+        init.execute("select pg_advisory_lock(hashtext('_rowvioli'))")
+        run = ready.start("run")
+        until(lambda: ready.target(waiting), timeout=30)
+        time.sleep(5)  # shortcut: a time, not a condition: the worker says it on its stderr alone
+        init.execute("select pg_advisory_unlock(hashtext('_rowvioli'))")
+    out, err = run.communicate(timeout=30)
+    assert run.returncode == 0 and err.count("waiting for an init") == 1, err
+    assert "  run processes are waiting for an init under way, which holds the schema _rowvioli: they claim once it " \
+           "has finished\n" in err, err
 
 
 def test_work_shows_the_mascot_before_its_start_line_at_a_terminal_and_nothing_that_moves_the_cursor(ready):

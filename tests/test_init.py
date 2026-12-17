@@ -314,6 +314,20 @@ def test_a_change_log_a_run_would_not_write_to_stops_first_also_where_nothing_te
     assert rows(erp.target, MIRROR) == rows(erp.source, "select * from customers")
 
 
+@pytest.mark.parametrize("version", [6, 7])
+def test_init_keeps_the_options_a_person_set_on_the_status_view_which_its_replacement_would_drop(rv, version):
+    rv.run("init")
+    version_7(rv)
+    rv.target(f"update _rowvioli.meta set schema_version = {version}")  # 7 changed no object
+    # a consumer's row-level security filters through the view only with these
+    rv.target("alter view _rowvioli.status set (security_invoker = true, security_barrier = true)")
+    r = rv.run("init")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert rv.target("select reloptions from pg_class where oid = '_rowvioli.status'::regclass") == [
+        (["security_invoker=true", "security_barrier=true"],)]
+    assert "no worker took it" in rv.target("select pg_get_viewdef('_rowvioli.status')")[0][0]
+
+
 def test_init_on_an_empty_target_prints_only_that_it_is_ready(rv):
     r = rv.run("init")
     assert r.returncode == 0 and r.stdout == READY, r.stderr
@@ -343,6 +357,8 @@ def test_every_command_using_the_target_refuses_another_schema_version_naming_bo
     assert r.returncode != 0
     assert re.search(r"\b99\b", r.stderr) and re.search(r"\b8\b", r.stderr), r.stderr
     assert "init brings" not in r.stderr  # only an older target is brought up
+    assert "a newer rowvioli brought it there: install it here too (rowvioli --version shows the one installed here)" \
+        in r.stderr, r.stderr
     assert rv.target(SHAPE) == shape
     assert rv.target("select count(*) from _rowvioli.sources") == [(0,)]
 

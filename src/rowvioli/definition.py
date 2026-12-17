@@ -92,12 +92,10 @@ def read(directory, env=None, only=None):
                                               env if only in (None, name) else None)})
             url = sources[-1]["connection"].get("url") if s["type"] == "postgres" else None
             # what every run and `list` refuse; a placeholder left unfilled (`$`) is not known here
-            if isinstance(url, str) and not url.startswith(("postgresql://", "postgres://", "$")):
-                from .connectors import postgres  # its sentence, raised before it connects
-                try:
-                    postgres._connect(url)
-                except Exception as e:
-                    raise SystemExit(f"{where}: connection.url: {e}") from None
+            if isinstance(url, str) and not url.startswith("$"):
+                from .connectors import postgres  # its sentence, without connecting
+                if sentence := postgres.refused(url):
+                    raise SystemExit(f"{where}: connection.url: {sentence}")
             for table, t in s["tables"].items():
                 clean(where, "source table", table)
                 spot = f"{where}: {table}"
@@ -139,6 +137,9 @@ def read(directory, env=None, only=None):
                 if not schema or not target or schema == "_rowvioli":
                     raise SystemExit(f"{spot}: target_schema and target_table must not be empty, "
                                      "and the schema must not be _rowvioli")
+                if schema.startswith("pg_") or schema == "information_schema":  # Postgres refuses to create pg_*
+                    raise SystemExit(f"{spot}: target_schema {schema} is a schema of Postgres itself: the schemas pg_* "
+                                     "and information_schema are its own")
                 for suffix in ("", "__log", "__history"):
                     if (schema, target + suffix) in names:
                         first_path, first = names[schema, target + suffix]

@@ -143,6 +143,13 @@ def test_a_refusal_fails_the_run_with_status_and_path_and_no_token(api):
     assert TOKEN not in r.stdout + r.stderr + reason(api)
 
 
+def test_a_query_string_of_the_path_stays_out_of_the_reason(api):
+    r, _ = load(api, 'a = { key = ["station"], path = "/denied?api_key=hunter2#frag", columns = { station = "text" } }')
+    assert r.returncode == 1
+    assert "/denied answered 401" in reason(api)
+    assert "hunter2" not in r.stdout + r.stderr + reason(api)
+
+
 @pytest.mark.parametrize("options, cause", [
     ('path = "/open", columns = { station = "wide" }', "text"),
     ('path = "/bad", columns = { station = "text", n = "int8" }', "n"),

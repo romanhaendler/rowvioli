@@ -189,8 +189,10 @@ def test_run_whose_own_connection_the_target_drops_says_so_in_one_line(slow):
                     [run, holder.info.backend_pid])
         out, err = worker.communicate(timeout=20)
         holder.rollback()
-    assert worker.returncode == 1 and out == ""
-    assert "SELECT" not in err and "FATAL" not in err and err.splitlines()[-1] == "connection to the target lost", err
+    # its answer still says what it knows: the table in flight failed with the cause
+    lost = {"status": "failed", "reason": "connection to the target lost"}
+    assert worker.returncode == 1 and json.loads(out)["tables"] == {"raw_erp.slow": lost}, out
+    assert "SELECT" not in err and "FATAL" not in err and "✘ connection to the target lost" in err.splitlines()[-1], err
 
 
 def test_a_reader_never_sees_an_empty_or_half_loaded_mirror(slow):
