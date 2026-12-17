@@ -1,6 +1,6 @@
 # The review before 0.10.0
 
-Status: ready-for-agent
+Status: resolved (in 0.10.0; what is left stands in issues/)
 
 Six reviewers read the whole program on 2026-12-16 (their reports: `reports/`). This file says what of it is
 taken into 0.10.0, what is the owner's and what is left, so that the work can be picked up where it stopped.

@@ -1,6 +1,6 @@
 # Arrays of a Postgres source arrive as they are
 
-Status: ready-for-agent
+Status: resolved (in 0.10.0; what is left stands in issues/)
 
 Decided by the owner on 2026-12-16, for 0.10.0: whoever has a `numeric[]` in the source expects a `numeric[]`
 in the mirror. The rule: the mirror has the source's type and value, or the run fails and says why.
