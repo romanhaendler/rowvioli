@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.10.0 (2026-12-17)
+
+The types of a Postgres source arrive as they are, and what a review of the whole code found is fixed. The rule for a value: the mirror has the source's type and value, or the run fails and says why. Found by loading arrays of 28 types and 46 single types through the driver and back, under opposed settings of source and target and between Postgres 14, 16 and 19, and by six readings of the code with an experiment for each finding.
+
+Changed (a working set-up can notice these):
+
+- **A mirror's column changes its type at the first run.** A `numeric[]` and a `money[]` of a Postgres source arrive as `numeric[]`, with the source's precision and scale, where they arrived as `text[]`; `inet`, `cidr`, `macaddr`, `macaddr8`, `bit` and `varbit` (as `bit varying`), `timetz`, `tsvector`, `tsquery`, `pg_lsn`, `xid8`, the ranges and multiranges Postgres brings, and arrays of these, arrive with their type, where they arrived as `text`; an `oid[]` arrives as `bigint[]`, where it arrived as `integer[]`. The first run alters such a column in the mirror and the change log in place, with or without a key or a change log, where every value casts to the type: the history goes on, and only a row whose value really differs is written. A query, view or function of a consumer that reads the column as text now gets the type; a view, an expression index, a check constraint or a foreign key of a consumer on the column stops the run, which names it. The ranges of dates and timestamps (`daterange`, `tsrange`, `tstzrange` and their multiranges) are not altered in place, since a text written under another `DateStyle` could be read as another day: such a column goes and comes back in a table with a change log, and a table without one stops with the `DROP COLUMN` to run. Every other type the driver cannot name stays `text`: one without an equality (`xml`, `point`), with an equality that is not identity (`box`, `circle`, `path`, `citext`), or one the target may not have (an enum, a domain, a type of an extension).
+- **The target's schema is version 7: run `rowvioli init` before the workers of 0.10.0 load.** It changes no object, and from then on a worker of 0.9.3 or before refuses the target, also one left running, which loads nothing and says so once: beside a worker of 0.10.0 it would turn the columns above back into text at each of its runs and split their history. `rowvioli status` of either version reads the other's target ([docs/operation.md](docs/operation.md#deploying-while-loads-are-running)).
+- **An array keeps its dimensions and lower bounds.** `{{1,2},{3,4}}` arrived as `{1,2,3,4}` in a run that ended `ok`, and is written again once in its shape; an array whose lower bound is not 1 failed the run and now loads. The `postgres` connector reads an array as the text Postgres writes for it and the target makes it the array again; the types of array columns a mirror has stay as they are, but for those above.
+- A `numeric` arrives with the digits the source writes: `1.50` of a `numeric` without precision arrived as `1.5`. Equal for Postgres, so no row of a mirror is written for it. A new mirror's `numeric(p,s)` of more than 38 digits has that precision, where it was a plain `numeric`; an existing mirror keeps its type.
+- A table with a key sends `DELETE`, `UPDATE` and `INSERT` to the mirror and to the change log only when they have rows, as a table without a key did. A consumer's statement trigger fired on every run and now fires for a change only ([docs/target.md](docs/target.md) names the exceptions).
+- A `postgres` source's `url` is a URL, `postgresql://...`: a keyword/value string (`host=... dbname=...`) fails `list` and the run with a message that shows no part of it. Before, a password with a space was misread and a part of it quoted in the reason.
+- `apply` refuses a `max_age` or `log_keep` of more than 6 digits (one of 200,000,000 days overflowed the status view for every table), a key that names a column twice, and a connector `type` with a format character.
+- A folder or file of the definition that cannot be read stops `apply` and `apply --check` with its path, also a folder without a definition in it. Before, `apply` skipped it, disabled its sources and emptied their connections.
+- Under a primary key a person changed, `max_delete_share` counts the rows the run deletes, not how much the table shrank.
+- The reason of a failure is at most about 1,000 characters, but for the program's own, and shows a control or format character of a driver's message as `?`.
+- A run of a Postgres table rewrites its temporary staging table once where it has a `numeric`, an array or one of the types above; for that moment the staging table takes about twice its size in the server's temporary space. Measured with a million rows: a table with four `numeric(p,s)` columns loads in 2.5 s instead of 2.8 s, one with a single `numeric` among eight columns in 2.4 s instead of 2.3 s.
+- A paged `rest` read uses one connection for all its pages, and a cookie a page sets goes with the next page of that read.
+
+Fixed:
+
+- An `oid` above 2³¹ arrived as a negative number, in a run that ended `ok`. It is read as `bigint`; an existing `integer` column keeps its type while the values fit.
+- A `numeric` with `NaN`, `Infinity` or more than 38 digits on a side of the point failed the run, and a `numeric[]` wrote `NaN` as the text `nan`. They arrive.
+- A column of a composite type (`CREATE TYPE ... AS (...)`), single or as an array, failed the run with the driver's words, `Can't map Arrow type 'struct' to Postgres type`. It arrives as its text.
+- A `timestamp` or `timestamptz` of `infinity` failed the run. It arrives; a moment from `294247-01-10 04:00:54.775807` on, which the driver cannot read, fails the run with its column.
+- A run process that had answered and did not end, since a library left a thread behind, held its slot for good, and `run` never ended. It is ended five seconds after its answer.
+- A line of a run process that the worker does not know (a library's banner, a newer program's message) ended `work` with a traceback, as did a run process that could not be started (too many open files, a process limit). The line is skipped; the failed start is said once and `work` goes on.
+- A cause of failure before the claim that came back after a claim was never said again in the worker's life.
+- A table without a change log whose schema holds a relation named `<table>__history` failed every run that changed its columns.
+- A change log switched on over a mirror in which a person had set a column `NOT NULL` failed every run once that column went from the source.
+- Putting back a primary key a person changed looked up every updated row with a scan of the mirror: 13 s for 100,000 rows with 5,000 changed. It is one hash join.
+- A column narrowed by hand outside the numbers (`timestamptz(0)`, `varchar(5)`, `numeric(10,2)[]`) failed every run with a value it does not hold; it is widened again.
+- The way out for a lost comment on the change log's `_op` named a key of before a rename; a target name with `{` or `}` turned a stop's reason into a format error.
+- A definition file was read in the platform's encoding, so a name with an umlaut arrived broken under a C locale. It is read as UTF-8, and a file that is not is a message.
+- `rowvioli list` printed a password that libpq quotes in its refusal; it says a connector's error by the rule a run uses.
+- A wrong password or a connect timeout against the target was tried twice; a pooler that refuses the startup option still gets its second try.
+- `key new` in a folder it cannot write, a date or time inside `connection`, and the target's refusal of a definition each gave a traceback or two raw lines of the driver, and are a message in one line.
+- A connector of one's own whose exception carries `details` of another shape (grpc) or a text that cannot be read was recorded as `worker lost`, and a connection without the value its connector reads failed with `'url'`. Each has its reason.
+- A clock set back between a run's claim and its publish made the table's usual run time negative, which made it due late.
+
+For a connector of one's own:
+
+- A connector may deliver a column as text and name the type the target makes of it in the Arrow field's metadata, `rowvioli:type`, and mark a timestamp column in which Arrow's largest timestamp stands for infinity, `rowvioli:infinity` ([docs/connector-guide.md](docs/connector-guide.md)).
+
+A run no longer counts the mirror's rows, `status` reads the share of time a table was fresh only for the tables it prints, and a claim no longer looks up the program's version under the lock every claim shares.
+
 ## 0.9.3 (2026-12-16)
 
 Fixed:

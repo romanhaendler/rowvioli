@@ -6,7 +6,7 @@ from importlib.resources import files
 
 import adbc_driver_postgresql.dbapi as adbc
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 # schema.sql is version 3; the step at index i brings version 3 + i to 3 + i + 1 (decision 54), with what a worker's
 # role needs on the objects it creates: the program grants nothing, so init prints it
 MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _rowvioli.columns TO worker;\n"
@@ -14,7 +14,8 @@ MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _
               # the new columns of tables and the index need no right of their own; status shows kept with this one
               ("sql/migrate_4_5.sql", "GRANT SELECT ON _rowvioli.freshness TO worker;"),
               # new columns of tables and the views replaced in place: no new object, no new right
-              ("sql/migrate_5_6.sql", "")]
+              ("sql/migrate_5_6.sql", ""),
+              ("sql/migrate_6_7.sql", "")]
 
 # docs/target.md "Failures": a dead client or network is noticed by Postgres within seconds to a minute. The URL's
 # keepalive is libpq's, so the worker notices a dead server; SESSION is the server's, so Postgres notices a dead worker
@@ -71,14 +72,16 @@ def check_address(url, name="ROWVIOLI_TARGET_URL", way=""):
 def unquoted(url, **options):
     """A connection to Postgres, a target or a source, with quote_all_identifiers off from its start: on, it breaks
     the driver's type lookup, which runs before any SET, and every column arrived as bytea. A connection with options
-    of its own keeps them, and one that fails with the startup option is tried without: a pooler may refuse it."""
+    of its own keeps them, and one that fails with the startup option is tried without: a pooler may refuse it, but
+    not for a refused login or a connect timeout."""
     if re.search(r"options\s*=", url):
         return adbc.connect(url, **options)
-    option = ("&" if "?" in url else "?") + "options=-c%20quote_all_identifiers%3Doff" if "://" in url else \
-        " options='-c quote_all_identifiers=off'"
+    option = ("&" if "?" in url else "?") + "options=-c%20quote_all_identifiers%3Doff"
     try:
         return adbc.connect(url + option, **options)
-    except adbc.Error:
+    except adbc.Error as e:
+        if re.search(r"authentication failed|timeout expired", str(e)):  # a second try would count against a lockout
+            raise  # or wait out the timeout again
         return adbc.connect(url, **options)  # its error is the one to show: the connection as it was given
 
 

@@ -139,6 +139,15 @@ def test_C15_a_primary_key_changed_by_hand_is_put_back_and_recorded_by_hand(erp)
     log_replays(erp)
 
 
+def test_a_primary_key_changed_by_hand_is_put_back_under_max_delete_share_counted_by_the_rows_deleted(erp):
+    ok(erp)  # the mirror is changed by the diff then, not replaced: its deletes count, not how much it shrinks
+    erp.target("alter table raw_erp.customers drop constraint customers_pkey, add primary key (customer_no, name)")
+    erp.source("delete from customers where customer_no <> 1")
+    erp.source("insert into customers values (4, 'D', null), (5, 'E', null)")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert "67 % of the rows would be deleted" in failed(erp)
+
+
 def test_a_primary_key_changed_by_hand_under_a_new_target_name_is_put_back_whatever_the_old_name_recorded(erp):
     ok(erp)  # ticket 15, B3: the old target name, which stays, recorded the key that the hand now set
     apply(erp, definition(erp, '"public.customers" = { key = ["name"], target_table = "clients" }\n'))
@@ -463,6 +472,24 @@ def test_a_column_of_an_old_key_retired_in_the_change_log_is_renamed_in_the_comm
     erp.target("comment on column raw_erp.customers__log._op is null")  # the text to put back is the renamed one
     erp.target("update _rowvioli.tables set requested_at = now()")
     assert failed(erp).endswith(f"._op IS '{json.dumps(keys)}'")
+    log_replays(erp)
+
+
+def test_a_lost_comment_on_op_after_a_key_column_was_renamed_is_put_back_with_the_new_name(erp):
+    ok(erp)  # the note of the old name, closed in the same moment, named the key the change log no longer has
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no", "name"] }\n'))
+    again(erp)
+    erp.source("alter table customers rename column name to label")
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no", "label"], '
+                               'renamed = { label = "name" } }\n'))
+    again(erp)
+    keys = comment(erp)
+    erp.target("comment on column raw_erp.customers__log._op is null")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    reason = failed(erp)
+    assert reason.endswith(f"._op IS '{json.dumps(keys)}'") and keys[-1]["key"] == ["customer_no", "label"]
+    erp.target(reason[reason.index("COMMENT ON COLUMN"):])
+    again(erp)
     log_replays(erp)
 
 

@@ -56,42 +56,43 @@ def read(connection, table, options):
     # the token goes to the connection's host only: `.evil.com/x` or `@host/x` would move it
     if not path.startswith("/") or (here.scheme, here.hostname, here.port) != (there.scheme, there.hostname, there.port):
         raise Exception(f"{table}: the option path must start with / and stay on the connection's host")
-    while True:
-        response = httpx.get(address, params={options["page"]: page} if paged else None,
-                             headers=headers, timeout=None)  # max_seconds bounds the run
-        if not response.is_success:
-            raise Exception(f"{table}: {path} answered {response.status_code}")
-        try:
-            rows = response.json()
-        except ValueError:
-            rows = None
-        for field in options["rows"].split(".") if "rows" in options else []:
-            rows = rows.get(field) if isinstance(rows, dict) else None
-        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-            raise Exception(f"{table}: {path} must answer a JSON array of flat objects"
-                            + (f" in the field {options['rows']} (option rows)" if "rows" in options else ""))
-        if paged and not rows:
-            if page == 1:  # an empty table still needs its columns
-                yield pa.RecordBatch.from_pylist([], schema=schema)
-            return
-        if rows == previous:  # an API that ignores the page would otherwise be asked until max_seconds
-            raise Exception(f"{table}: {path} answered page {page} like page {page - 1}, so it does not page")
-        previous = rows
-        arrays = []  # a column absent from every row is empty, as an API that leaves out null fields means it
-        for name, type in columns.items():
+    # one client for every page: its connection, and over TLS its handshake, are made once; max_seconds bounds the run
+    with httpx.Client(headers=headers, timeout=None) as client:
+        while True:
+            response = client.get(address, params={options["page"]: page} if paged else None)
+            if not response.is_success:
+                raise Exception(f"{table}: {path} answered {response.status_code}")
             try:
-                values = [r.get(name) for r in rows]
-                for v in values:  # pyarrow would truncate 1.5 and take True for a number
-                    if (type == "int8" and v is not None and v.__class__ is not int) or (
-                            type == "float8" and v.__class__ is bool):
-                        raise ValueError
-                parse = PARSE.get(type)
-                arrays.append(pa.array([None if v is None else parse(v) for v in values] if parse else values,
-                                       TYPES[type]))
-            except Exception:  # the value stays out of the reason: it would end up in the status view and the log
-                raise Exception(f"{table}: column {name} is not {type} in every row; change the value at the source, "
-                                "or its type under columns") from None
-        yield pa.RecordBatch.from_arrays(arrays, schema=schema)
-        if not paged:
-            return
-        page += 1
+                rows = response.json()
+            except ValueError:
+                rows = None
+            for field in options["rows"].split(".") if "rows" in options else []:
+                rows = rows.get(field) if isinstance(rows, dict) else None
+            if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+                raise Exception(f"{table}: {path} must answer a JSON array of flat objects"
+                                + (f" in the field {options['rows']} (option rows)" if "rows" in options else ""))
+            if paged and not rows:
+                if page == 1:  # an empty table still needs its columns
+                    yield pa.RecordBatch.from_pylist([], schema=schema)
+                return
+            if rows == previous:  # an API that ignores the page would otherwise be asked until max_seconds
+                raise Exception(f"{table}: {path} answered page {page} like page {page - 1}, so it does not page")
+            previous = rows
+            arrays = []  # a column absent from every row is empty, as an API that leaves out null fields means it
+            for name, type in columns.items():
+                try:
+                    values = [r.get(name) for r in rows]
+                    for v in values:  # pyarrow would truncate 1.5 and take True for a number
+                        if (type == "int8" and v is not None and v.__class__ is not int) or (
+                                type == "float8" and v.__class__ is bool):
+                            raise ValueError
+                    parse = PARSE.get(type)
+                    arrays.append(pa.array([None if v is None else parse(v) for v in values] if parse else values,
+                                           TYPES[type]))
+                except Exception:  # the value stays out of the reason: it would end up in the status view and the log
+                    raise Exception(f"{table}: column {name} is not {type} in every row; change the value at the "
+                                    "source, or its type under columns") from None
+            yield pa.RecordBatch.from_arrays(arrays, schema=schema)
+            if not paged:
+                return
+            page += 1

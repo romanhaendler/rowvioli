@@ -394,6 +394,17 @@ def test_a_log_switched_on_later_begins_with_the_whole_mirror(erp):
     assert erp.target("select _op, count(*) from raw_erp.customers__log group by 1") == [("I", 3)]
 
 
+def test_a_log_switched_on_later_takes_no_not_null_a_person_set_in_the_mirror(erp):
+    apply(erp, definition(erp, LOG_FALSE))
+    ok(erp)
+    erp.target("alter table raw_erp.customers alter name set not null")
+    apply(erp, definition(erp))
+    again(erp)
+    erp.source("alter table customers drop column name")  # the change log keeps it, and a U without it for each row
+    again(erp)
+    assert erp.target("select _op, count(*) from raw_erp.customers__log where name is null group by 1") == [("U", 3)]
+
+
 def test_a_log_switched_off_fails_the_next_run_until_log_and_view_are_dropped(erp):
     ok(erp)
     apply(erp, definition(erp, LOG_FALSE))

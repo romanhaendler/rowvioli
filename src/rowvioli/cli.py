@@ -11,7 +11,7 @@ from pathlib import Path
 
 import adbc_driver_postgresql.dbapi as adbc
 
-from . import apply, contract, definition, load, seal, target, work
+from . import apply, contract, definition, reason, seal, target, work
 
 
 def main():
@@ -56,8 +56,8 @@ def main():
     except adbc.Error as e:  # the target refused or is unreachable: its message in one line, not a traceback
         if a.command == "init" and e.sqlstate == "57014":  # Ctrl+C: the driver cancelled, the step is rolled back
             stop("init was interrupted; nothing was changed")
-        stop("connection to the target lost" if load.lost(e) else
-             load.reason_line(load.target_secrets(), e, "asking the target"))
+        stop("connection to the target lost" if reason.lost(e) else
+             reason.reason_line(reason.target_secrets(), e, "asking the target"))
     except SystemExit as e:
         if not isinstance(e.code, str):
             raise
@@ -76,12 +76,10 @@ def command(a):
     if from_target and not os.environ.get("ROWVIOLI_TARGET_URL"):
         raise SystemExit("list reads the source from a definition directory (sources/ here, or --definition <dir>) "
                          "or from the target (ROWVIOLI_TARGET_URL and the key file); neither is here")
-    needs = {"init": ["ROWVIOLI_TARGET_URL"], "status": ["ROWVIOLI_TARGET_URL"],
-             "run": ["ROWVIOLI_TARGET_URL"], "work": ["ROWVIOLI_TARGET_URL"]}
-    missing = [v for v in needs.get(a.command, []) if not os.environ.get(v)]
-    if missing:
-        raise SystemExit(f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not set")
-    if a.command in needs or from_target:
+    needs_target = a.command in ("init", "status", "run", "work")
+    if needs_target and not os.environ.get("ROWVIOLI_TARGET_URL"):
+        raise SystemExit("ROWVIOLI_TARGET_URL is not set")
+    if needs_target or from_target:
         target.check_address(os.environ["ROWVIOLI_TARGET_URL"])  # before the key file: it is the first slip to fix
     if a.command in ("run", "work") or from_target:  # one place for the default; the run processes inherit the absolute path
         key = os.path.abspath(os.environ.get("ROWVIOLI_KEY_FILE") or "worker.key")
@@ -118,7 +116,7 @@ def command(a):
             work.loop(a.slots)
             return
         started = time.monotonic()
-        answers, crashed = work.run(a.source or "", a.table or "", a.slots)
+        answers, crashed = work.loop(a.slots, a.source or "", a.table or "", once=True)
         print(json.dumps({"seconds": round(time.monotonic() - started, 1), "tables": answers}))
         sys.exit(1 if crashed or any(answer["status"] != "ok" for answer in answers.values()) else 0)
 
@@ -140,13 +138,6 @@ def print_status(source, table, grace=None):
     applies to the third only) are printed; the exit code is 1 if any."""
     conn = target.connect(versioned=False)
     lines = [["source", "table", "target", "max_age", "age", "late", "due", "kept", "status", "reason"]]
-    try:
-        # cut, not rounded: a table late for a minute in 30 days must not read 100.0
-        kept = dict(target.sql(conn, "SELECT id, trunc(kept, 1) FROM _rowvioli.freshness"))
-    except adbc.Error as e:  # a role that may read only the status view: no `kept`, no error
-        if e.sqlstate not in ("42501", "42P01"):  # insufficient_privilege; undefined_table: a target of version 4
-            raise
-        kept = {}
     params = [source, table, grace and grace[:-1] + " " + definition.UNITS[grace[-1]] or ""]
     try:
         rows = target.sql(conn, STATUS.format(late="late", warning="warning"), params)
@@ -154,16 +145,25 @@ def print_status(source, table, grace=None):
         if e.sqlstate != "42703":  # undefined_column: a target of version 3 to 5, which `status` is allowed on
             raise
         rows = target.sql(conn, STATUS.format(late="NULL::interval", warning="NULL::text"), params)
-    for id, src, name, target_name, max_age, age, late, wait, status, reason, written, last, warning in rows:
+    kept = {}
+    if rows:  # of the tables to print only: the whole view costs seconds with a month of runs for many tables
+        try:
+            # cut, not rounded: a table late for a minute in 30 days must not read 100.0
+            kept = dict(target.sql(conn, "SELECT id, trunc(kept, 1) FROM _rowvioli.freshness WHERE " + work.SCOPE,
+                                   [source, table]))
+        except adbc.Error as e:  # a role that may read only the status view: no `kept`, no error
+            if e.sqlstate not in ("42501", "42P01"):  # insufficient_privilege; undefined_table: a target of version 4
+                raise
+    for id, src, name, target_name, max_age, age, late, wait, status, why, written, last, warning in rows:
         if status == "loading":  # progress in place of a reason, none yet: no reason
-            reason = "" if written is None else f"{written:,} of about {last:,} rows" if last else f"{written:,} rows"
-        reason = reason or warning  # a failure's reason, else the progress, else the view's warning
+            why = "" if written is None else f"{written:,} of about {last:,} rows" if last else f"{written:,} rows"
+        why = why or warning  # a failure's reason, else the progress, else the view's warning
         # every cell: a name applied by an older version may hold a control character too
-        lines.append([work.plain(c) for c in (src, name, target_name, definition.duration(max_age),
+        lines.append([reason.plain(c) for c in (src, name, target_name, definition.duration(max_age),
                       "" if age is None else definition.duration(age),
                       "" if late is None else definition.duration(late),
                       "now" if wait is None else "in " + definition.duration(wait),
-                      "" if kept.get(id) is None else f"{kept[id]} %", status, reason or "")])
+                      "" if kept.get(id) is None else f"{kept[id]} %", status, why or "")])
     widths = [max(len(line[i]) for line in lines) for i in range(9)]
     if grace and len(lines) == 1:
         # a probe with a mistyped name would say "all well" for ever
@@ -177,7 +177,7 @@ def print_status(source, table, grace=None):
 
 def shown(text):
     """A message for a terminal: control characters as `?`, line breaks kept. stop() applies it to every message."""
-    return "\n".join(map(work.plain, text.split("\n")))
+    return "\n".join(map(reason.plain, text.split("\n")))
 
 
 def print_tables(directory, name):
@@ -205,10 +205,13 @@ def print_tables(directory, name):
     try:
         tables = connector.tables(s["connection"])
     except Exception as e:  # a driver may quote the connection in its message
-        values = load.connection_values(s["connection"], load.READABLE.get(s["type"], ()))
-        if isinstance(e, KeyError) and e.args and isinstance(e.args[0], str) and e.args[0] not in s["connection"]:
-            raise SystemExit(load.scrub(values, f"the connection of source {name} has no {e.args[0]}"))
-        raise SystemExit(load.scrub(values, str(e) or type(e).__name__))
+        values = reason.connection_values(s["connection"], reason.READABLE.get(s["type"], ()))
+        if text := reason.missing_value(e, s["connection"], name):
+            raise SystemExit(reason.plain(reason.scrub(values, text)))
+        line = reason.reason_line(values, e, "reading the source")
+        # its hint on a stored connection fits a list from the target, not one from a definition read just now
+        hint = "; the connection is the one the last apply stored"
+        raise SystemExit(line if directory is None else line.partition(hint)[0])
     for table, key in tables.items():
         # a JSON string and a JSON list of strings are TOML as well
         print(f"{json.dumps(table)} = {{ key = {json.dumps(key)} }}" if key else f"{json.dumps(table)} = {{}}")

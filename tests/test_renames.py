@@ -330,17 +330,21 @@ def test_a_renamed_header_of_a_file_without_a_change_log_is_renamed_where_a_miss
     assert columns(files, "raw_files.people") == ["id", "name", "town"]
 
 
-def test_renamed_to_a_name_the_change_log_has_stops_and_says_what_to_rename(erp):
-    people(erp)
+@pytest.mark.parametrize("target", ["people", "people{0}"])  # a brace is no field of a format of Python's
+def test_renamed_to_a_name_the_change_log_has_stops_and_says_what_to_rename(erp, target):
+    people(erp, table=f'{{ key = ["id"], target_table = "{target}" }}')
     erp.source("alter table people add column town text")
     again(erp)
     erp.source("alter table people drop column town")
     again(erp)
     erp.source("alter table people rename column city to town")
-    apply(erp, definition(erp, '"public.people" = { key = ["id"], renamed = { town = "city" } }\n'))
+    apply(erp, definition(erp, f'"public.people" = {{ key = ["id"], renamed = {{ town = "city" }}, '
+                               f'target_table = "{target}" }}\n'))
     erp.target("update _rowvioli.tables set requested_at = now()")
-    assert failed(erp).startswith("column city is renamed town in the table's definition, but the change log has a "
-                                  "column town already: rename that column of the change log")
+    reason = failed(erp)
+    assert reason.startswith("column city is renamed town in the table's definition, but the change log has a "
+                             "column town already: rename that column of the change log")
+    assert reason.endswith(f'RENAME COLUMN "town" TO <another name>; DROP VIEW "raw_erp"."{target}__history"')
 
 
 def test_renamed_applied_while_a_run_loads_stops_it_from_publishing_and_the_next_run_renames(erp):

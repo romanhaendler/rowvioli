@@ -41,7 +41,6 @@ Unchanged from the first round:
 - **All workers on one target have to be equipped alike** (decision 27).
 - **New tables of a source have to be added by hand.**
 - **Column types without equality.** `xml` cannot be compared row by row and has to arrive as text. `json` is not on the list: the staging step turns it into `jsonb` for every connector.
-- **A multi-dimensional array arrives flattened** from a Postgres source: `{{1,2},{3,4}}` becomes `{1,2,3,4}`. The driver reads it so; a view in the source that casts it to text keeps its shape.
 - **Comparison happens in the target type.** If a connector delivers the same value once as `1.0` and once as `1.00` into a text column, the row counts as updated.
 - **A compromised worker can read every connection.** It holds the private key and a database connection.
 - **The place where `apply` runs holds every secret** in its environment.
@@ -58,7 +57,6 @@ Unchanged from the first round:
 - **A change log left under a name the definition no longer has** keeps a history view that nobody updates.
 - **A history view left behind under a name a new change log takes** is replaced by the next run, or the run fails if its columns do not fit.
 - **An empty page in the middle of REST paging ends the load.** An empty page is how paging ends, so an API that answers one in the middle delivers a table that stops there. The limit on deletions catches a large cut, a small one passes.
-- **A `timestamp` or `timestamptz` of `infinity` from a Postgres source fails the run**, with a reason that names the column: the driver reads it but cannot write it into the target. A view of the source that casts it is the way out ([connectors](connectors.md)).
 - **A JSON number with a fraction passes through a 64-bit float** in the `file` connector: beyond 15 to 17 significant digits it is rounded. Whole numbers of any size and exponents arrive exactly.
 - **An unterminated quote in a CSV loads with the quote kept**: `1,"Anna` followed by more lines arrives as a row whose value is `"Anna`, without an error. Forcing `quote = '"'` would fail such a file, and also one with a literal `"` in an unquoted field, which loads right today. Whoever sets `quote = '"'` gets the failure.
 - **`columns` casts follow DuckDB**, for CSV and JSON: `1.7` cast to `integer` becomes `2`.
@@ -76,7 +74,7 @@ Unchanged from the first round:
 - **A source can keep computing the read of a run that was killed** until it notices the closed connection. A Postgres or ODBC source notices when it next sends rows, so a query that computes long before its rows arrive runs to its end, beside the retry. A run the worker ends is asked first and its driver cancels the read (ask, kill, then write; docs/target.md), but it is killed without that where it cannot be interrupted: a read that goes on inside the target's ingest, once the first batch is staged (a `postgres` source that stalls after it, a later page of an API, a large file, where the cancel lands only after the current batch, often beyond the 5 seconds), a read through `arrow-odbc`, which waits inside its driver, and a run on Windows, which cannot be sent SIGINT. So are a run process killed with `kill -9` itself, the runs of a machine that fails, and those `run` and `work` end on Ctrl+C, and `run` on SIGTERM (decision 7: nothing is recorded). Tried with `experiments/10_interrupt.py`.
 - **A full disk on the target can read as `connection to the target lost`**. When the write-ahead log cannot grow, Postgres stops with a PANIC and restarts: the run has the message but can no longer store it. Elsewhere a full disk fails the run with Postgres's message, `could not extend file ...: No space left on device`.
 - **The ADBC driver cannot run `SHOW`** and other statements that return rows but cannot be wrapped into `COPY`.
-- **The driver decides the types in the target** (decisions 28 and 49). `varchar(n)` arrives as `text`, so a change from `text` to `varchar(n)` passes unseen, and an existing `varchar(n)` target column is of another family than `text`: with a change log it goes and comes back, without one it stops. A `numeric(p,s)` beyond 38 digits arrives as `numeric` in a new mirror. An unconstrained `numeric` beyond 38 digits, `NaN` or `Infinity` fails the run, and the reason says which. A column widened to plain `numeric` reads without trailing zeros (`3.00` reads `3`). Through ODBC, psqlODBC describes an unconstrained `numeric` as `numeric(28,6)`, and the value arrives cut to six decimals.
+- **The driver decides the types in the target** (decisions 28 and 49). `varchar(n)` arrives as `text`, so a change from `text` to `varchar(n)` passes unseen, and an existing `varchar(n)` target column is of another family than `text`: with a change log it goes and comes back, without one it stops. Through ODBC, psqlODBC describes an unconstrained `numeric` as `numeric(28,6)`, and the value arrives cut to six decimals.
 
 ## Not built
 

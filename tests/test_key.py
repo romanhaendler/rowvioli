@@ -1,4 +1,7 @@
+import os
 import stat
+
+import pytest
 
 
 def test_key_new_writes_a_private_key_with_mode_600_and_a_public_key(rv):
@@ -50,3 +53,17 @@ def test_key_new_says_that_the_private_key_is_not_to_be_committed_and_writes_no_
     r = rv.run("key", "new")
     assert "not to be committed" in r.stdout and "worker.key" in r.stdout, r.stdout
     assert not (rv.dir / ".gitignore").exists()
+
+
+def test_key_new_in_a_folder_it_cannot_write_names_the_file_and_the_cause(rv):
+    if os.geteuid() == 0:
+        pytest.skip("root writes where nobody may")
+    folder = rv.dir / "locked"
+    folder.mkdir()
+    folder.chmod(0o500)
+    try:
+        r = rv.run("key", "new", cwd=folder)
+    finally:
+        folder.chmod(0o700)
+    assert r.returncode == 1 and "worker.key" in r.stderr and "Permission denied" in r.stderr, r.stderr
+    assert "Traceback" not in r.stderr

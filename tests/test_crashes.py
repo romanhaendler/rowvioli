@@ -417,3 +417,14 @@ def test_a_stopping_work_that_lost_its_target_connects_again_to_say_a_run_that_e
         holder.rollback()
     assert worker.returncode == 0, err
     assert re.search(r"✘ raw_erp\.slow +failed +\d+\.\ds  worker lost", err), err
+
+
+def test_a_connectors_exception_whose_text_cannot_be_read_fails_the_run_with_a_reason_not_as_worker_lost(rv):
+    from test_secrets import lab  # appended beside the tests of others, so the import is the test's own
+    assert rv.run("init").returncode == 0 and rv.run("key", "new").returncode == 0
+    lab(rv, 'fail = "unreadable"')
+    r = rv.run("run", "lab")
+    reason = "the driver gave a message rowvioli cannot read while reading the source (Unreadable)"
+    assert r.returncode == 1 and json.loads(r.stdout)["tables"]["raw_lab.numbers"]["reason"] == reason, r.stderr
+    assert rv.target("select status, reason from _rowvioli.runs") == [("failed", reason)]
+    assert rv.target("select reason from _rowvioli.status") == [(reason,)]

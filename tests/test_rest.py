@@ -29,13 +29,16 @@ COLUMNS = ('{ station = "text", time = "timestamptz", temp = "float8", day = "da
 @pytest.fixture
 def api(rv):
     """init, key, and an HTTP server answering `/readings` page by page (and `/open`, `/denied`, `/object`, `/bad`);
-    rv.requests records (path, query, Authorization) of every request."""
+    rv.requests records (path, query, Authorization) of every request, rv.connections the client's address of each."""
     assert rv.run("init").returncode == 0
     assert rv.run("key", "new").returncode == 0
-    requests = []
+    requests, connections = [], []
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # a connection stays open for the next request
+
         def do_GET(self):
+            connections.append(self.client_address)
             url = urlparse(self.path)
             query = parse_qs(url.query)
             requests.append((url.path, {k: v[0] for k, v in query.items()}, self.headers.get("Authorization")))
@@ -58,16 +61,18 @@ def api(rv):
                 body = {"data": []}
             elif url.path in BAD:
                 body = BAD[url.path]
+            body = body.encode() if isinstance(body, str) else json.dumps(body).encode()
             self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body.encode() if isinstance(body, str) else json.dumps(body).encode())
+            self.wfile.write(body)
 
         def log_message(self, *args):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     Thread(target=server.serve_forever, daemon=True).start()
-    rv.requests, rv.url = requests, f"http://127.0.0.1:{server.server_port}"
+    rv.requests, rv.connections, rv.url = requests, connections, f"http://127.0.0.1:{server.server_port}"
     yield rv
     server.shutdown()
 
@@ -105,6 +110,11 @@ def test_a_paged_endpoint_is_mirrored_completely_and_a_table_without_page_is_one
     assert [q for p, q, _ in api.requests].count({}) == 1
     assert api.target("select distinct driver_version from _rowvioli.runs") == [
         (f"httpx {importlib.metadata.version('httpx')}",)]  # story 38
+
+
+def test_the_pages_of_a_read_come_over_one_connection(api):
+    load(api, f'readings = {{ key = ["station"], path = "/readings", page = "page", columns = {COLUMNS} }}\n')
+    assert len(api.requests) == 4 and len(set(api.connections)) == 1
 
 
 def test_named_types_arrive_unnamed_fields_are_dropped_and_missing_ones_are_null(api):

@@ -1,4 +1,5 @@
 """`rowvioli apply`: the definition written into the target (spec tests 1-4, 18 first part, 20)."""
+import os
 import shutil
 import zoneinfo
 from datetime import timedelta
@@ -304,7 +305,8 @@ def test_apply_with_a_time_zone_the_target_does_not_know_names_it_and_changes_no
     changed = LOAD_TIMES.replace("Europe/Berlin", "Mars/Phobos").replace('max_age = "1h"', 'max_age = "2h"')
     r = apply(ready, {"erp.toml": changed}, env={**ENV, "PYTHONTZPATH": str(tmp_path)})
     assert r.returncode != 0 and "Mars/Phobos" in r.stderr, r.stderr
-    assert "Traceback" not in r.stderr
+    assert "Traceback" not in r.stderr and "SQLSTATE" not in r.stderr and "\n" not in r.stderr.strip(), r.stderr
+    assert "[libpq]" not in r.stderr, r.stderr
     assert everything(ready) == before
 
 
@@ -387,6 +389,10 @@ def test_check_passes_load_times_a_time_zone_without_them_and_a_source_whose_tab
     ('"dbo.Notes"     = {}', '"dbo.Notes" = { timezone = "../x" }', "dbo.Notes: timezone "),
     ('"dbo.Notes"     = {}', '"dbo.Notes" = { timezone = "Europe" }', "dbo.Notes: timezone "),
     ("parallel = 4", 'parallel = 4\ntimezone = "Mars/Phobos"', "erp: timezone "),
+    ('max_age = "1h"', 'max_age = "1000000d"', "erp: max_age '1000000d' is too long: at most 6 digits"),
+    ('"dbo.Notes"     = {}', '"dbo.Notes" = { max_age = "1000000d" }', "dbo.Notes: max_age '1000000d' is too long"),
+    ("parallel = 4", 'parallel = 4\nlog_keep = "1000000d"', "dbo.Customers: log_keep '1000000d' is too long"),
+    ('key = ["customer_no"]', 'key = ["customer_no", "customer_no"]', "dbo.Customers: key must name each column once"),
 ])
 def test_check_fails_each_invalid_definition_without_a_target_or_the_variables(rv, old, new, says):
     assert old in ERP
@@ -402,6 +408,7 @@ def test_check_fails_each_invalid_definition_without_a_target_or_the_variables(r
     ('"dbo.Notes"     = {}', '"dbo.Notes" = { target_table = "a\\u001b[2J\\nB" }', "target_table", r"a\x1b[2J\x0aB"),
     ('"dbo.Notes"     = {}', '"dbo.Notes" = { target_schema = "s\\u007f" }', "target_schema", r"s\x7f"),
     ("parallel = 4", 'parallel = 4\ntarget_schema = "s\\u2028x"', "target_schema", r"s\u2028x"),
+    ('type = "postgres"', 'type = "pos\\u202egres"', "type", r"pos\u202egres"),
 ])
 def test_a_control_character_in_a_name_of_the_definition_fails_apply_check_and_list(ready, old, new, setting, shown):
     ready.definition({"erp.toml": ERP.replace(old, new)})
@@ -461,3 +468,62 @@ def test_an_old_target_name_with_a_control_character_is_said_with_a_question_mar
     ready.target("update _rowvioli.tables set target_table = %s where source_table = 'dbo.Notes'", ["n\033[2Jotes"])
     r = apply(ready, {"erp.toml": ERP})
     assert r.returncode == 0 and "raw_erp.n?[2Jotes" in r.stdout and "\033" not in r.stdout, repr(r.stdout)
+
+
+def test_a_name_with_an_umlaut_arrives_right_whatever_the_encoding_of_the_platform(ready):
+    """The files are UTF-8, as TOML is: `read_text` read them in the locale's encoding (Latin-1: `kÃ¼nde`)."""
+    r = apply(ready, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', '"public.künde" = {}')},
+              env={**ENV, "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "LC_ALL": "en_US.ISO8859-1"})
+    assert r.returncode == 0, r.stderr
+    assert ready.target("select source_table, target_table from _rowvioli.tables where source_table like '%nde'") \
+        == [("public.künde", "künde")]
+
+
+def test_a_file_that_is_not_utf8_fails_apply_with_a_message(rv):
+    rv.definition({"erp.toml": ERP})
+    (rv.dir / "sources" / "erp.toml").write_bytes(ERP.replace('"dbo.Notes"', '"dbo.K\xfcnde"').encode("latin-1"))
+    r = rv.run("apply", "--check", "sources", env=NO_TARGET)
+    assert r.returncode == 1 and r.stderr.startswith("erp.toml: ") and "Traceback" not in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("named", ["team", "team/crm.toml", "team/x.toml", "team/.#y.toml"])
+def test_a_folder_a_file_or_a_link_that_cannot_be_read_stops_apply_and_names_it(ready, named):
+    ready.definition({"erp.toml": ERP})
+    sub = ready.dir / "sources" / "team"
+    sub.mkdir()
+    (sub / "crm.toml").write_text(CRM)
+    assert ready.run("apply", "sources", env=ENV).returncode == 0
+    before = tables(ready)
+    if named in ("team", "team/crm.toml"):
+        if os.geteuid() == 0:
+            pytest.skip("root reads what is not readable")
+        (ready.dir / "sources" / named).chmod(0)
+    elif named == "team/x.toml":
+        (sub / "x.toml").mkdir()
+    else:
+        (sub / ".#y.toml").symlink_to("nowhere.toml")
+    try:
+        for args in (("apply", "--check", "sources"), ("apply", "sources")):
+            r = ready.run(*args, env=ENV)
+            assert r.returncode == 1 and named in r.stderr and "Traceback" not in r.stderr, (args, r.stderr)
+            # a folder with no .toml in it too, such as a volume's lost+found, which skipping cannot tell
+            assert r.stderr.endswith(": cannot be read: Permission denied; make it readable, or keep the definition "
+                                     "in a folder of its own, since every folder below it is read\n") == (
+                named == "team"), r.stderr
+            assert tables(ready) == before
+    finally:
+        (sub).chmod(0o755), (sub / "crm.toml").chmod(0o644)
+
+
+def test_a_link_to_a_folder_is_not_followed(ready):
+    ready.definition({"erp.toml": ERP})
+    (ready.dir / "elsewhere").mkdir()
+    (ready.dir / "elsewhere" / "crm.toml").write_text(CRM)
+    (ready.dir / "sources" / "team").symlink_to(ready.dir / "elsewhere")
+    assert ready.run("apply", "sources", env=ENV).returncode == 0
+    assert {r[2] for r in tables(ready)} == {"dbo.Customers", "dbo.Orders", "dbo.Notes"}
+
+
+def test_a_date_in_the_connection_is_sealed_as_text(ready):
+    r = apply(ready, {"erp.toml": ERP.replace('"dbo.Notes"     = {}', '"dbo.Notes" = {}\n[erp.connection.extra]\nsince = 2026-01-02')})
+    assert r.returncode == 0 and "Traceback" not in r.stderr, r.stderr

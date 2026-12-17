@@ -17,11 +17,16 @@ def new_key():
                 "; if worker.key is lost, remove worker.pub, run `rowvioli key new` again and then `rowvioli apply`, "
                 "which seals every connection anew" if path == "worker.pub" else ""))
     key = PrivateKey.generate()
-    # O_EXCL: a file created meanwhile is not overwritten either
-    with os.fdopen(os.open("worker.key", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
-        f.write(key.encode(Base64Encoder) + b"\n")
-    with open("worker.pub", "xb") as f:
-        f.write(key.public_key.encode(Base64Encoder) + b"\n")
+    path = "worker.key"
+    try:
+        # O_EXCL: a file created meanwhile is not overwritten either
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(key.encode(Base64Encoder) + b"\n")
+        path = "worker.pub"
+        with open(path, "xb") as f:
+            f.write(key.public_key.encode(Base64Encoder) + b"\n")
+    except OSError as e:
+        raise SystemExit(f"{os.path.abspath(path)}: {e.strerror}")
 
 
 def public_key(path):
@@ -35,7 +40,7 @@ def key_id(public_key):
 
 def seal(public_key, source, connection):
     """The source name is sealed with its connection, so a ciphertext copied to another source is rejected."""
-    return SealedBox(public_key).encrypt(json.dumps({"source": source, "connection": connection}).encode())
+    return SealedBox(public_key).encrypt(json.dumps({"source": source, "connection": connection}, default=str).encode())
 
 
 def private_keys(key_file):

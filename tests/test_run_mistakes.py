@@ -11,40 +11,46 @@ from test_secrets import lab
 from test_run import apply, definition, erp, ok, run  # noqa: F401 (erp is a fixture)
 
 
-# whatever Arrow's message: `The string 'nan' is not a valid decimal256 number`, `Decimal value does not fit in
-# precision 76`
-@pytest.mark.parametrize("value, shown, has", [
-    ("NaN", "'nan'", "NaN or Infinity, which no decimal holds"),
-    ("-Infinity", "'-infinity'", "NaN or Infinity, which no decimal holds"),
-    ("1e39", "1" + "0" * 39, "a value of more than 38 digits before or after the point, the most a numeric without "
-                             "precision holds here"),
-    # Arrow's cast wraps a value this long without an error: it arrived as 0 with the run ok
-    ("1.5e400", "15" + "0" * 30, "a value of more than 38 digits before or after the point, the most a numeric "
-                                 "without precision holds here")])
-def test_a_numeric_the_target_cannot_hold_fails_with_the_cause_and_no_path(erp, value, shown, has):
-    erp.source("create table nn (id int primary key, v numeric)")
-    erp.source(f"insert into nn values (1, '{value}')")
+# Arrow's decimal took none of these: NaN and Infinity failed the run, and 1.5e400 arrived as 0 with the run ok
+@pytest.mark.parametrize("value", ["NaN", "-Infinity", "1e39", "1.5e400", "-1e-400"])
+def test_a_numeric_of_nan_infinity_or_any_number_of_digits_arrives_as_the_source_has_it(erp, value):
+    erp.source("create table nn (id int primary key, v numeric, vs numeric[])")
+    erp.source(f"insert into nn values (1, '{value}', array['{value}', 1.50]::numeric[])")
     apply(erp, definition(erp, '"public.nn" = { key = ["id"] }\n'))
-    why = failed(erp)
-    assert f"public.nn: column v has {has}; cast it in a view of the source" == why \
-        and shown not in why.lower() and "Traceback" not in why and ".py" not in why, why
+    ok(erp)
+    text = "select v::text, vs::text from {}"
+    assert erp.target(text.format("raw_erp.nn")) == erp.source(text.format("nn"))
+    assert run(erp, "erp")[1]["tables"]["raw_erp.nn"] == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
 
 
-@pytest.mark.parametrize("type", ["timestamp", "timestamptz", "timestamp[]"])
-def test_a_timestamp_of_infinity_fails_naming_the_column_and_minus_infinity_loads(erp, type):
-    """The driver reads infinity as a number it cannot write again; -infinity and a date's infinity it can."""
-    erp.source(f"create table inf (id int primary key, ts {type}, d date)")
+@pytest.mark.parametrize("type", ["timestamp", "timestamptz", "timestamp(3)[]"])
+@pytest.mark.parametrize("key", ['{ key = ["id"] }', "{}"])
+def test_a_timestamp_of_infinity_and_minus_infinity_arrives_and_a_change_to_it_is_seen(erp, type, key):
+    """The driver reads infinity as a number it cannot write again: the run sets it back in the target."""
+    erp.source(f"create table inf (id int, ts {type}, d date)")
     value = "'{{{}}}'" if type.endswith("[]") else "'{}'"
     erp.source(f"insert into inf values (1, {value.format('-infinity')}, 'infinity'), "
-               f"(2, {value.format('-infinity')}, '-infinity')")
-    apply(erp, definition(erp, '"public.inf" = { key = ["id"] }\n'))
+               f"(2, {value.format('infinity')}, '-infinity'), (3, {value.format('2024-01-01 10:00+02')}, null)")
+    apply(erp, definition(erp, f'"public.inf" = {key}\n'))
     ok(erp)
     text = "select id, ts::text, d::text from {} order by 1"
     assert erp.target(text.format("raw_erp.inf")) == erp.source(text.format("inf"))
-    erp.source(f"update inf set ts = {value.format('infinity')} where id = 2")
-    erp.target("update _rowvioli.tables set requested_at = now()")
-    assert failed(erp) == ("public.inf: column ts has infinity, which the driver cannot write into a "
-                           f"{type.removesuffix('[]')} of the target; cast it in a view of the source")
+    erp.source(f"update inf set ts = {value.format('infinity')} where id = 1")
+    erp.source(f"update inf set ts = {value.format('2024-01-01')} where id = 2")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.inf"]["status"] == "ok"
+    assert erp.target(text.format("raw_erp.inf")) == erp.source(text.format("inf"))
+    assert run(erp, "erp")[1]["tables"]["raw_erp.inf"] == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
+
+
+@pytest.mark.parametrize("type", ["timestamp", "timestamptz"])
+@pytest.mark.parametrize("moment", ["294247-01-10 04:00:54.775807", "294247-01-10 04:00:54.775808", "294276-12-31"])
+def test_a_timestamp_at_or_after_the_moment_that_stands_for_infinity_fails_naming_the_column(erp, type, moment):
+    erp.source(f"create table inf (id int primary key, ts {type})")
+    erp.source(f"insert into inf values (1, 'infinity'), (2, '{moment}{'+00' if type.endswith('tz') else ''}')")
+    apply(erp, definition(erp, '"public.inf" = { key = ["id"] }\n'))
+    assert failed(erp) == ("public.inf: column ts has a moment of 294247-01-10 04:00:54.775807"
+                           f"{' UTC' if type.endswith('tz') else ''} or later, which the driver cannot read; cast it "
+                           "in a view of the source")
 
 
 def test_a_numeric_whose_values_fit_loads_whatever_its_digits_before_the_point(erp):
@@ -76,6 +82,39 @@ def test_a_value_the_source_cannot_convert_stays_out_of_the_reason(erp, value, t
     assert why == (f"a statement raised an error (SQLSTATE {state}) in the source, reading public.cast_view; its message "
                    "may hold a row's values, so it is left out here: the source's server log or a trace has it")
     assert value not in r.stdout + r.stderr
+
+
+def test_a_connector_s_text_typed_with_rowvioli_type_arrives_in_that_type(erp):
+    lab(erp, 'rows = ["{1,2}", "{{3}}", "[0:0]={4}"]\nmeta = { "rowvioli:type" = "integer[]" }')
+    ok(erp, "lab")
+    assert erp.target("select n::text from raw_lab.numbers order by 1") == [("[0:0]={4}",), ("{1,2}",), ("{{3}}",)]
+    assert erp.target("select pg_typeof(n)::text from raw_lab.numbers limit 1") == [("integer[]",)]
+
+
+def test_a_text_that_does_not_cast_to_its_rowvioli_type_fails_naming_the_column_and_not_the_value(erp):
+    lab(erp, 'rows = ["1", "4000000000"]\nmeta = { "rowvioli:type" = "integer" }')
+    r = erp.run("run", "lab")
+    assert r.returncode == 1
+    assert erp.target("select reason from _rowvioli.runs") == [
+        ("numbers: column n has a value that does not cast to integer, the type the connector gives it (SQLSTATE "
+         "22003); cast it to text in a view of the source",)]
+    assert "4000000000" not in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("meta, said", [
+    ('"rowvioli:type" = "nonsense"', "rowvioli:type"), ('"rowvioli:type" = "integer; drop table x"', "rowvioli:type"),
+    ('"rowvioli:type" = "varchar(0)"', "rowvioli:type"), ('"rowvioli:type" = "integer"', "rowvioli:type"),
+    # a modifier but numeric's would cut or round a text without an error
+    ('"rowvioli:type" = "varchar(5)"', "rowvioli:type"), ('"rowvioli:type" = "bit(3)"', "rowvioli:type"),
+    ('"rowvioli:type" = "timestamp(0)"', "rowvioli:type"), ('"rowvioli:type" = "varchar(5)[]"', "rowvioli:type"),
+    ('"rowvioli:infinity" = "true"', "rowvioli:infinity")])
+def test_contract_metadata_a_column_cannot_take_fails_the_run_naming_connector_and_column(erp, meta, said):
+    rows = "[1, 2]" if meta.endswith('= "integer"') or "infinity" in meta else '["1", "2"]'  # integer: no text
+    lab(erp, f"rows = {rows}\nmeta = {{ {meta} }}")
+    assert failed(erp, "lab") == (
+        'connector "testing" gives column n a rowvioli:type that the contract does not allow: the name of a type of '
+        'the target, such as "numeric(10,2)" or "inet[]", for a column of text' if said == "rowvioli:type" else
+        'connector "testing" marks column n with rowvioli:infinity, which the contract allows for a timestamp only')
 
 
 def test_a_table_the_source_does_not_have_is_said_in_the_programs_own_words(erp):  # ticket 17, L2, G2

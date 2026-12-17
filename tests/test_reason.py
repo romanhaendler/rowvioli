@@ -1,7 +1,7 @@
 """The reason line from real driver messages, without a database."""
 import pytest
 
-from rowvioli.load import reason_line
+from rowvioli.reason import missing_value, reason_line
 from test_checks import MISSING
 
 TRACEBACK = ('. Detail: Python exception: Traceback (most recent call last):\n'
@@ -153,6 +153,57 @@ def test_an_odbc_drivers_message_is_shown_by_its_sqlstate_or_with_it_a_native_er
     "IO: Failed to prepare query: server closed the connection unexpectedly",
     "IO: Failed to prepare query: no connection to the server\n\nQuery was: select 2"])
 def test_a_connection_the_target_ended_is_known_without_a_sqlstate(message):
-    from rowvioli.load import lost
+    from rowvioli.reason import lost
     assert lost(RuntimeError(message))
     assert not lost(RuntimeError("IO: Failed to prepare query: ERROR:  relation \"x\" does not exist"))
+
+
+def test_a_source_ended_while_it_is_read_says_so_without_the_severity():
+    assert reason("IO: [libpq] Execution error [PGRES_FATAL_ERROR]: FATAL:  terminating connection due to "
+                  "administrator command\n. SQLSTATE: 57P01") == "terminating connection due to administrator command"
+
+
+class Grpc(Exception):  # grpc's RpcError: details is a method
+    def details(self):
+        return "Anna"
+
+
+class ApiCore(Exception):  # google.api_core's GoogleAPICallError: a list of objects
+    details = [{"reason": "bad", "value": "Anna"}]
+
+
+@pytest.mark.parametrize("error", [Grpc, ApiCore])
+def test_an_exception_of_a_connector_of_ones_own_with_details_of_another_shape_gives_its_message(error):
+    assert reason_line([], error("permission denied"), "reading the source") == "permission denied"
+
+
+def test_a_long_message_is_cut_after_its_secrets_are_scrubbed_and_in_linear_time():
+    import json
+    import time
+    body = json.dumps({"error": "bad request", "items": [{"name": f"n{i}", "city": "Berlin"} for i in range(4000)]})
+    started = time.perf_counter()
+    said = reason(f"the API answered 400: {body}")
+    assert time.perf_counter() - started < 0.5 and said.startswith("the API answered 400: {") and len(said) <= 1000
+    said = reason("x" * 990 + "Geheim-Passwort" + "y" * 200, ["Geheim-Passwort"])
+    assert "Geh" not in said and said.startswith("x" * 990 + "***")
+
+
+@pytest.mark.parametrize("message", ['invalid input syntax for type integer: "{}"', 'value "{}" is out of range for '
+                                     'type integer', 'cannot parse row: "{}"'])
+def test_a_quoted_value_longer_than_the_cut_is_hidden_whole_though_the_cut_took_its_closing_quote(message):
+    said = reason(message.format("Anna Example, IBAN DE02120300000000202051 " * 40))
+    assert said == message.format("***").partition(" is out")[0], said
+
+
+def test_a_key_error_is_a_value_the_connection_lacks_only_where_the_connection_lacks_that_key():
+    assert missing_value(KeyError("url"), {"host": "x"}, "erp") == (
+        "the connection of source erp has no url: it belongs in the source's connection block, which apply stores")
+    # a connector's own row["url"], a key that is no text, none: an ordinary error
+    for error, connection in [(KeyError("url"), {"url": "x"}), (KeyError(1), {}), (KeyError(), {}),
+                              (ValueError("url"), {})]:
+        assert missing_value(error, connection, "erp") is None
+    assert reason_line([], KeyError("city"), "reading the source", "public.t", "erp") == "'city'"
+
+
+def test_a_drivers_message_shows_a_control_or_format_character_as_a_question_mark():  # psql and a dashboard read it
+    assert reason("cannot read t\x1b]0;owned\x07: no\u202eway") == "cannot read t?]0;owned?: no?way"

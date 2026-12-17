@@ -39,7 +39,7 @@ What follows from it:
 |---|---|---|---|
 | `type` | source | | Connector: `postgres`, `odbc`, `file`, `rest`, or the name of an installed connector package. |
 | `connection` | source | | Everything the connector needs to reach the source. The fields are defined by the connector. Values may contain `$NAME` placeholders. See [Connections](connections.md). |
-| `max_age` | source or table | | How old the mirror may get, counted from the moment its read began, for example `5m`, `1h`, `1d`. Required at source level. |
+| `max_age` | source or table | | How old the mirror may get, counted from the moment its read began, for example `5m`, `1h`, `1d`, at most 6 digits. Required at source level. |
 | `at` | source or table | none | Load times: times of day at which the table is due whatever its age, for example `["06:00", "14:00"]`. A table's list replaces the source's, and `[]` switches it off. A load after an event in the source is a request, not a load time: see [Loading now](loading.md#loading-now). Give such a table a `max_age` above the gap between its load times, or it is read once more before each: early by its usual run time for the `max_age`, then at the load time (decision 60). |
 | `timezone` | source or table | | The time zone the load times are meant in, for example `"Europe/Berlin"`. Required where `at` is not empty. There is no default. |
 | `tables` | source | | The tables to load, by name. |
