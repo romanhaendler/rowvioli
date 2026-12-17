@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.10.1 (2026-12-17)
+
+What 0.10.0 left open, and what two reviews of that found. Nothing changes in the target's schema: no `rowvioli init` is needed after 0.10.0.
+
+Changed (a working set-up can notice these):
+
+- **A range of dates or timestamps takes its type in place.** A `text` column of a mirror that holds a `daterange`, `tsrange`, `tstzrange`, one of their multiranges or an array of these becomes the source's type without a column that goes and comes, and a table without a change log no longer stops for it, where every value stands in the ISO form (a `tstzrange` with its offset). That is every mirror loaded by 0.9.1 or later. A column that still holds text in another `DateStyle`, from 0.9.0 or before, follows the old rule, since the target would read `03/04/2020` by its own setting.
+- **A domain arrives as its base type**, with the domain's precision and scale, single and as an array, also a domain over a domain and a domain over an array. A domain over `inet` was `text` and becomes `inet` in place. An array of a domain over `numeric` arrived as `text[]`, and one of two dimensions flattened in a run that ended `ok`, as did a domain over `int[]`: they are written again once in their shape. An array of a domain over `money` failed the run and loads. A domain over an enum or over a type of an extension stays `text`; an array of a domain over an array arrives as `text[]` of the inner arrays' texts.
+- **A table without a change log names every column in one stop.** Columns missing in the source and columns that changed to a type of another family stand in the one reason with one `ALTER TABLE … DROP COLUMN …, DROP COLUMN …`, where each took a run of its own.
+- `apply` and `list` refuse a `postgres` source's `url` written as keywords and values, also one a variable gives; before, `apply` took it and every run refused it.
+- `run` that stops because a run process could not start, or died before its claim, answers every table it did not try as `failed` with that cause, in its lines and its JSON.
+
+Fixed:
+
+- A consumer's unique index on a `text` column whose values the source's type makes one (`10.0.0.1` and `10.0.0.1/32` as `inet`) failed every run with `could not create unique index`. Where the index holds the column unique by itself, the column follows the old rule (it goes and comes, or the run stops with the statement to run); a unique index over an expression, an exclusion constraint or an index with an operator class of text stops the run with the object's name and the way out.
+- A worker under a limit that fails only some starts of its run processes said `a run process could not start` after nearly every claim. It says it once, and again after a round in which every start succeeded; one limit is one cause whether or not the system names a file with it, and a run process that died before its claim in the same round is said as well.
+- A line of a run process behind a library's text that holds a brace was lost, and a line missing a field the worker reads ended the worker with a traceback. A claim whose `max_seconds` the worker cannot read is bounded by the default.
+- `key new` that could not write one of its two files whole left the other, or a part, behind, and the next call said the key exists.
+- A definition file that is not UTF-8 says `<file>: cannot be read: it is not UTF-8; save it as UTF-8`.
+- A reason withheld from a consumer's function that did not find a table, a function or a type now says that the run's session has `search_path = pg_catalog, pg_temp`, and how to give the function a path of its own.
+- docs/connectors.md says what a single `regproc`, `regclass`, `regtype`, `xid`, `cid` and `tid` arrive as; docs/operation.md says that `no worker is free to take it` also stands while a worker cannot start its run processes.
+
 ## 0.10.0 (2026-12-17)
 
 The types of a Postgres source arrive as they are, and what a review of the whole code found is fixed. The rule for a value: the mirror has the source's type and value, or the run fails and says why. Found by loading arrays of 28 types and 46 single types through the driver and back, under opposed settings of source and target and between Postgres 14, 16 and 19, and by six readings of the code with an experiment for each finding.

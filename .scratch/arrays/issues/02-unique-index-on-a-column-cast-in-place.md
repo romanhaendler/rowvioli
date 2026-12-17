@@ -1,6 +1,6 @@
 # A consumer's unique index on a column whose values become one
 
-Status: needs-triage
+Status: resolved (in 0.10.1)
 
 A consumer's unique index or constraint on a text column that is no key, whose values the cast in place makes
 one (`10.0.0.1` and `10.0.0.1/32` as `inet`), fails every run with Postgres's `could not create unique index`,
