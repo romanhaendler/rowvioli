@@ -92,10 +92,12 @@ def read(connection, table, options):
         state, schema, rest = getattr(e, "sqlstate", None), *table.partition(".")[::2]
         if '"' in table or (state, table.count(".") > 1) not in (("0A000", True), ("3F000", False)):
             raise
-        way = "a name that holds a dot is written in double quotes, as rowvioli list writes it: "
-        raise Exception(f'{table} names another database; {way}{schema}."{rest}"' if state == "0A000" else
-                        f'{table}: the schema {schema} does not exist in the source; {way}public."{table}", or '
-                        f'"{table}" alone, which the source looks up on its search_path') from None
+        # the source's name is not known here: a typo of the schema is the likelier cause, and comes first
+        raise Exception(f'{table} names another database; a name that holds a dot is written in double quotes, as '
+                        f'rowvioli list writes it: {schema}."{rest}"' if state == "0A000" else
+                        f"{table}: the schema {schema} does not exist in the source; rowvioli list with the source's "
+                        "name shows its tables, and a table whose name holds a dot in double quotes, as the "
+                        "definition takes it") from None
     catalogue = {n: rest for n, *rest in cur.fetchall()}
     # the schema without running the query; each column is read as the type that arrives faithfully. An array of a
     # type the driver cannot name is read as text all the same (_read_as): asked as itself, it gave the name of a domain

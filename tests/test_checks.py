@@ -835,8 +835,8 @@ def test_a_trigger_that_keeps_a_row_of_the_mirror_from_changing_stops_the_run_an
     assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")
 
 
-RULE = ("raw_erp.{table} has the rule keep, which does something instead of what a run writes into the mirror, so the "
-        "mirror would differ from the source: drop it, and the next run goes on: DROP RULE \"keep\" ON "
+RULE = ("raw_erp.{table} has the rule keep, which does something instead of what a run writes into it, so the mirror "
+        "would differ from the source: drop it, and the next run goes on: DROP RULE \"keep\" ON "
         "\"raw_erp\".\"{table}\"")
 
 
@@ -913,3 +913,74 @@ def test_a_trigger_that_gives_an_updated_row_its_old_values_back_is_not_stopped_
         assert run(erp, "erp")[1]["tables"]["raw_erp.customers"] == {"status": "ok", "inserted": 0, "updated": 1,
                                                                      "deleted": 0}
     assert erp.target("select count(*) from raw_erp.customers__log where customer_no = 1 and _op = 'U'") == [(2,)]
+
+
+LOG_RULE = ("raw_erp.customers__log has the rule keep, which does something instead of what a run writes into it, so "
+            "the change log would lose the rows of every run: drop it, and the next run goes on: DROP RULE \"keep\" "
+            "ON \"raw_erp\".\"customers__log\"")
+
+
+@pytest.mark.parametrize("made, said", [
+    ("create rule keep as on insert to raw_erp.customers__log do instead nothing", LOG_RULE),
+    ("create table public.aud (n int);\ncreate rule keep as on insert to raw_erp.customers__log do instead insert into "
+     "public.aud values (1)", LOG_RULE),
+    (NULL + "create trigger keep before insert on raw_erp.customers__log for each row execute function nothing()",
+     "a trigger on the change log raw_erp.customers__log kept 3 of 3 rows from being inserted, so the change log "
+     "would lose them; nothing was published: drop it or disable it, and the next run goes on"),
+    # a rule or trigger on the change log's delete only keeps old rows that log_keep would forget: no stop
+    ("create rule keep as on delete to raw_erp.customers__log do instead nothing", None),
+    # a rule that does not fire, and a rule of the history view, which is a view's _RETURN and a run's no business
+    ("create rule keep as on update to raw_erp.customers do instead nothing;\n"
+     "alter table raw_erp.customers disable rule keep", None),
+    ("create rule keep as on update to raw_erp.customers do instead nothing;\n"
+     "alter table raw_erp.customers enable replica rule keep", None),
+    ("create rule keep as on insert to raw_erp.customers__history do instead nothing", None)])
+def test_a_rule_or_trigger_that_keeps_the_runs_rows_from_the_change_log_stops_the_run(erp, made, said):
+    # a review's: the run said ok, the mirror was right, and the run's rows were not in the change log
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"] }\n'))
+    ok(erp)
+    for statement in made.split(";\n"):
+        erp.target(statement)
+    erp.source("update customers set city = 'Köln' where customer_no = 1; "
+               "delete from customers where customer_no = 2; insert into customers values (4, 'Dora', 'Ulm')")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    log = rows(erp.target, "select * from raw_erp.customers__log")
+    if said is None:
+        ok(erp)
+        assert erp.target("select count(*) from raw_erp.customers__log where _run = (select max(run) from "
+                          "_rowvioli.runs)") == [(3,)]
+        return
+    assert failed(erp) == said
+    assert rows(erp.target, "select * from raw_erp.customers__log") == log
+    erp.target("drop rule if exists keep on raw_erp.customers__log; drop trigger if exists keep on "
+               "raw_erp.customers__log")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    from test_columns_go_and_come import log_replays  # here: that module imports this one
+    log_replays(erp)
+
+
+def test_a_rule_whose_name_holds_a_line_break_is_dropped_by_a_statement_that_pastes(erp):
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"] }\n'))
+    ok(erp)
+    erp.target('create rule "r\nx" as on update to raw_erp.customers do instead nothing')
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert failed(erp).endswith('DROP RULE U&"r\\000Ax" ON "raw_erp"."customers"')
+
+
+@pytest.mark.parametrize("trigger", [
+    "begin update raw_erp.things set name = upper(name) where id = new.id; exception when others then null; end;",
+    "begin update raw_erp.things set name = name where id = new.id; exception when others then null; end;"])
+def test_a_consumers_trigger_that_writes_the_mirror_in_a_subtransaction_stops_no_run(erp, trigger):
+    # a review's: a row the run wrote, written again in the trigger's EXCEPTION block, was taken for one kept
+    erp.source("create table things (id int primary key, name text, extra text); insert into things "
+               "select i, 'n' || i, 'e' from generate_series(1, 6) i")
+    apply(erp, definition(erp, '"public.things" = { key = ["id"] }\n'))
+    ok(erp)
+    erp.target(f"create function again() returns trigger language plpgsql as $$ begin {trigger} return null; end $$")
+    erp.target("create trigger again after update on raw_erp.things for each row when (pg_trigger_depth() < 1) "
+               "execute function again()")
+    erp.source("update things set extra = 'z' where id = 3; update things set name = 'x' where id = 2")
+    erp.source("alter table things drop column extra")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)

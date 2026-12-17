@@ -258,8 +258,8 @@ def test_a_postgres_table_with_a_dot_in_the_default_schema_written_unquoted_is_t
     file.write_text(file.read_text() + '"my.dot" = {}\n')
     assert ready.run("apply", "sources", env=env).returncode == 0
     assert json.loads(ready.run("run").stdout)["tables"]["raw_erp.dot"]["reason"] == (
-        'my.dot: the schema my does not exist in the source; a name that holds a dot is written in double quotes, as '
-        'rowvioli list writes it: public."my.dot", or "my.dot" alone, which the source looks up on its search_path')
+        "my.dot: the schema my does not exist in the source; rowvioli list with the source's name shows its tables, "
+        "and a table whose name holds a dot in double quotes, as the definition takes it")
     file.write_text(file.read_text().replace('"my.dot" = {}', '"\\"my.dot\\"" = {}'))  # the second way
     assert ready.run("apply", "sources", env=env).returncode == 0
     assert json.loads(ready.run("run").stdout)["tables"]["raw_erp.my.dot"]["status"] == "ok"

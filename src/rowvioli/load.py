@@ -36,12 +36,14 @@ TABLE = """SELECT t.id, s.name AS source, s.type, s.connection, s.key_id, t.sour
                                WHEN 'i' THEN 'an index' WHEN 'I' THEN 'an index' END
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace  -- no right on the schema needed
                     WHERE n.nspname = t.target_schema AND c.relname = t.target_table) AS kind,
-                  -- a rule that does something instead of the run's INSERT, UPDATE or DELETE, also on a condition
-                  (SELECT array_agg(r.rulename::text ORDER BY r.rulename)
+                  -- a rule that fires instead of the run's INSERT, UPDATE or DELETE, also on a condition, or of
+                  -- the INSERT into the change log (its DELETE, log_keep's, at worst keeps old rows)
+                  (SELECT json_agg(json_build_array(c.relname, r.rulename) ORDER BY c.relname, r.rulename)::text
                      FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class
                           JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = t.target_schema AND c.relname = t.target_table AND r.is_instead
-                      AND r.ev_type IN ('2', '3', '4')) AS instead
+                    WHERE n.nspname = t.target_schema AND r.is_instead AND r.ev_enabled IN ('O', 'A')
+                      AND (c.relname = t.target_table AND r.ev_type IN ('2', '3', '4')
+                           OR c.relname = t.target_table || '__log' AND r.ev_type = '3')) AS instead
              FROM _rowvioli.tables t JOIN _rowvioli.sources s ON s.name = t.source WHERE t.id = $1"""
 
 # the columns of a table by name and type as Postgres shows them; none for a table that does not exist
@@ -107,11 +109,16 @@ def load(conn, t):
     if t["kind"]:  # what the claim found at the mirror's name, which no statement of a run fits
         raise Exception(f"{t['name']} is {t['kind']}, where the mirror is to be a table of its own, which rowvioli "
                         "creates or takes over: give the table another target_table")
-    if rules := t["instead"]:  # Postgres counts what the rule did, so no count of the run could tell
-        raise Exception(f"{t['name']} has the rule{'s' if rules[1:] else ''} {' and '.join(rules)}, which "
-                        f"do{'' if rules[1:] else 'es'} something instead of what a run writes into the mirror, so the "
-                        "mirror would differ from the source: drop it, and the next run goes on: "
-                        + "; ".join(f"DROP RULE {quote(r)} ON {t['mirror']}" for r in rules))
+    if t["instead"]:  # Postgres counts what the rule did, so no count of the run could tell
+        rules, said = json.loads(t["instead"]), []
+        for table in dict.fromkeys(table for table, _ in rules):
+            names = [r for d, r in rules if d == table]
+            said.append(f"{t['schema']}.{table} has the rule{'s' if names[1:] else ''} {' and '.join(names)}, which "
+                        f"do{'' if names[1:] else 'es'} something instead of what a run writes into it, so "
+                        + ("the mirror would differ from the source" if table == t["table"] else
+                           "the change log would lose the rows of every run"))
+        raise Exception("; ".join(said) + f": drop {'them' if rules[1:] else 'it'}, and the next run goes on: "
+                        + "; ".join(f"DROP RULE {pasted(r)} ON {quote(t['schema'])}.{quote(d)}" for d, r in rules))
     t["step"] = "reading the source"
     try:
         rows_read = stage(conn, t)
@@ -193,13 +200,16 @@ def load(conn, t):
             time.sleep(0.1)
 
 
-def held(t, short):
-    """Fails the run where a consumer's trigger on the mirror kept rows of it from changing, which Postgres does
-    without a word (a BEFORE trigger that returns NULL; a rule DO INSTEAD stops the run before, in load()): `short`,
-    (what, rows kept, rows the run changed). Before COMMIT, so nothing is published."""
+def held(t, short, log=False):
+    """Fails the run where a consumer's trigger on the mirror, or with `log` on the change log, kept rows of it from
+    changing, which Postgres does without a word (a BEFORE trigger that returns NULL; a rule DO INSTEAD stops the run
+    before, in load()): `short`, (what, rows kept, rows the run changed). Before COMMIT, so nothing is published."""
     if said := [f"{n} of {of} rows from being {what}" for what, n, of in short if n]:
-        raise Exception(f"a trigger on the mirror {t['name']} kept {' and '.join(said)}, so the mirror would differ "
-                        "from the source; nothing was published: drop it or disable it, and the next run goes on")
+        raise Exception((f"a trigger on the change log {t['name']}__log kept {' and '.join(said)}, so the change log "
+                         "would lose them" if log else
+                         f"a trigger on the mirror {t['name']} kept {' and '.join(said)}, so the mirror would differ "
+                         "from the source") + "; nothing was published: drop it or disable it, and the next run goes "
+                        "on")
 
 
 def acting(stated, had, delivered, logged):
@@ -1149,7 +1159,7 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         say(long=t["long"])
     # a statement goes to the mirror or the change log only with rows, with a key and without, so that a consumer's
     # statement trigger fires for a change alone (docs/target.md)
-    differs = bool(counts and any(counts.values()))
+    differs = sum(counts.values()) if counts else 0  # the rows of _diff, each a row of the change log
     logs = log_columns
     if t.get("taken") and differs and t["key"] and t["log"]:  # decision 54, item 11: before the mirror's rows change,
         # at the claim's moment, which the source's rows are of; before this transaction's, also under a clock set back
@@ -1186,12 +1196,14 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         # that went, or a consumer's trigger or rule that kept it, which the diff's rows the mirror does not show tell
         if deleted < counts["deleted"] or updated + inserted < counts["updated"] + counts["inserted"]:
             first = quote(t["key"][0])
-            # a row this run wrote is its, whatever a trigger made of its values: the statements run in the
-            # transaction itself (alter() lets go of its savepoints), whose id is the row's xmin
+            # a row this run wrote is its, whatever a trigger made of its values: its xmin is the run's transaction
+            # or a subtransaction of it (a trigger's EXCEPTION block), both no older than the transaction's id, so
+            # age() <= 0. So is a row another transaction committed since, or a frozen one of 2^31 transactions ago:
+            # taken for the run's, it misses a stop, never makes one
             missed = dict(sql(conn, f"""SELECT d._op, count(*) FROM _diff d LEFT JOIN ONLY {t['mirror']} m ON {on}
                                          WHERE CASE d._op WHEN 'D' THEN m.{first} IS NOT NULL
                                                           WHEN 'I' THEN m.{first} IS NULL
-                                               ELSE m.{first} IS NULL OR m.xmin <> pg_current_xact_id()::xid
+                                               ELSE m.{first} IS NULL OR age(m.xmin) > 0
                                                     AND ROW({diffs}) IS DISTINCT FROM ROW({mirrors}) END
                                          GROUP BY 1"""))
             held(t, [("deleted", missed.get("D"), counts["deleted"]), ("updated", missed.get("U"), counts["updated"]),
@@ -1713,6 +1725,7 @@ def write_log(conn, t, staged, log_columns, names, differs, closed, view):
     """After the mirror is published, in the same transaction: a log that exists gets the diff where it `differs`, a
     new one begins with the whole mirror, so that replaying a log from the last change of key always gives the mirror;
     `closed`, the columns a person dropped from the mirror, get a U for every row whose latest version differs in one.
+    `differs`: the rows of _diff, each of which the log gets, or a consumer's trigger kept it from it (held()).
     The history view is created when missing and replaced when the log got a column; otherwise it is not touched, so
     takes no lock. `view`: what carry_out found on it before it dropped it, or None."""
     if log_columns:
@@ -1722,8 +1735,9 @@ def write_log(conn, t, staged, log_columns, names, differs, closed, view):
         begin_log(conn, t, names, "now()")
         rows = None
     if rows:  # now() is the transaction's moment, the one that goes into tables.loaded_at
-        sql(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {names}) SELECT $1, now(), * FROM ({rows}) r",
-            [t["run"]])
+        logged = rowcount(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {names}) SELECT "
+                                f"{int(t['run'])}, now(), * FROM ({rows}) r")  # with a parameter, no count
+        held(t, [("inserted", differs - logged, differs)], log=True)
     if closed:  # after this run's rows, in one pass over the change log (tickets 17, M3, and 18)
         key, mine, mirrored, gone = (", ".join(f"{a}{quote(c)}" for c in cs) for a, cs in (
             ("", t["key"]), ("", dict(staged)), ("m.", dict(staged)), ("", closed)))
@@ -1735,9 +1749,10 @@ def write_log(conn, t, staged, log_columns, names, differs, closed, view):
                             ORDER BY {key}, _loaded_at DESC, _op = 'D') l USING ({key})
                     WHERE {current}"""
         # as above, only with rows, which one read of the change log keeps aside
-        if rowcount(conn, f"CREATE TEMP TABLE _closed (_op, {mine}) AS {rows}"):
-            sql(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {mine}) SELECT $1, now(), * "
-                      "FROM _closed", [t["run"]])
+        if closing := rowcount(conn, f"CREATE TEMP TABLE _closed (_op, {mine}) AS {rows}"):
+            logged = rowcount(conn, f"INSERT INTO {t['log_table']} (_run, _loaded_at, _op, {mine}) SELECT "
+                                    f"{int(t['run'])}, now(), * FROM _closed")
+            held(t, [("inserted", closing - logged, closing)], log=True)
     if log_columns and not added and sql(conn, "SELECT to_regclass($1) IS NOT NULL", [t["history"]])[0][0]:
         return
     columns = ", ".join(quote(c) for c, _ in sql(conn, COLUMNS, [t["log_table"]])
@@ -1765,9 +1780,9 @@ def write_log(conn, t, staged, log_columns, names, differs, closed, view):
         # run's role's own
         grant = (f"GRANT {privilege}{f' ({quote(column)})' if column else ''} ON {t['history']} TO {grantee}"
                  + (" WITH GRANT OPTION" if option else ""))
-        held = (f"has_column_privilege($1::regrole, $2, {literal(column)}, $3)" if column else
+        holds = (f"has_column_privilege($1::regrole, $2, {literal(column)}, $3)" if column else
                 "has_table_privilege($1::regrole, $2, $3)")
-        if grantor and sql(conn, f"SELECT {held}", [grantor, t["history"], f"{privilege} WITH GRANT OPTION"])[0][0]:
+        if grantor and sql(conn, f"SELECT {holds}", [grantor, t["history"], f"{privilege} WITH GRANT OPTION"])[0][0]:
             sql(conn, "SAVEPOINT grantor")
             try:
                 sql(conn, f"SET LOCAL ROLE {grantor}")
