@@ -457,7 +457,19 @@ def test_a_target_that_does_not_answer_for_the_bound_is_unreachable_and_reachabl
     worker = ready.start("work", env={"ROWVIOLI_TARGET_URL": gate.url})
     until(lambda: ready.target("select status from _rowvioli.status") == [("ok",)])
     gate.open.clear()
+    # every other command that asks the target waits for its answer as long, in the same wait
+    (ready.dir / "elsewhere").mkdir()  # `list` without a definition here reads the source's connection in the target
+    env = ready._env({"ROWVIOLI_TARGET_URL": gate.url})
+    others = [subprocess.Popen([ROWVIOLI, *command], cwd=ready.dir / where, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, env=env)
+              for command, where in ((["status"], "."), (["status", "--check"], "."), (["apply"], "."),
+                                     (["list", "erp"], "elsewhere"))]
+    ready.started.extend(others)
     time.sleep(2 + 60 + 2)  # the next question, the bound of a minute, and a try to connect again
+    for other in others:
+        assert other.wait(timeout=10) == 1
+        err = other.stderr.read()
+        assert err.strip() == "the target gave no answer for 60 seconds" and not other.stdout.read(), err
     gate.open.set()
     ready.target("update _rowvioli.tables set requested_at = now()")
     until(lambda: ready.target("select count(*) from _rowvioli.runs where status = 'ok'") == [(2,)], timeout=20)
@@ -540,6 +552,52 @@ def test_a_run_process_ended_by_a_signal_before_its_claim_gives_a_line_with_the_
     apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
     r = ready.run("run", env=site(ready, "import os; os.abort()"), timeout=20)  # as a library under a limit of threads
     assert r.returncode == 1 and "✘ a run process ended by SIGABRT before it claimed anything" in r.stderr, r.stderr
+
+
+def test_a_run_process_a_signal_ends_after_its_claim_fails_its_table_naming_the_signal(ready):
+    slow(ready, "hanging", 30, 1)
+    apply(ready, source(ready, "erp", "", '"public.hanging" = { key = ["id"] }'))
+    # killed a second after its claim, while it reads, as the system does when memory runs out
+    env = site(ready, "import json, os, threading; d = json.dumps; json.dumps = lambda o, **k: (threading.Timer(1, "
+                      "os.kill, (os.getpid(), 9)).start() if 'claimed' in o else None, d(o, **k))[1]")
+    r = ready.run("run", env=env, timeout=40)
+    cause = ("the run process was ended by SIGKILL; the system ends a process so when memory runs out: give the worker "
+             "more memory, or fewer slots")
+    assert r.returncode == 1 and json.loads(r.stdout)["tables"] == {
+        "raw_erp.hanging": {"status": "failed", "reason": cause}}, r.stdout + r.stderr
+    assert re.search(rf"✘ raw_erp\.hanging +failed +\d+\.\ds  {re.escape(cause)}", r.stderr), r.stderr
+    assert ready.target("select status, reason from _rowvioli.status") == [("failed", cause)]
+    assert ready.target("select status, reason from _rowvioli.runs") == [("failed", cause)]
+
+
+ABORTS = ("a run process ended by SIGABRT before it claimed anything; likely a limit of processes or threads stopped "
+          "the run process; raise it (a container's pids limit, TasksMax of a systemd unit, ulimit -u)")
+
+
+@pytest.mark.parametrize("first, line", [
+    (0, ABORTS), (1, "a run process could not start: [Errno 11] Resource temporarily unavailable: a limit of processes "
+                     "or threads stopped the run process; raise it (a container's pids limit, TasksMax of a systemd "
+                     "unit, ulimit -u)")])
+def test_python_aborting_run_processes_before_their_claim_and_starts_that_fail_are_one_limit_said_once(
+        ready, first, line):
+    ready.source("create table customers (id int primary key)")  # one start a round, in the order of the calls
+    apply(ready, source(ready, "erp", "", '"public.customers" = { key = ["id"] }'))
+    # under a pids limit some starts fail and some run processes abort, as Python does when it cannot start a thread
+    env = failing_starts(ready, "work", f"""
+def popen(*args, **kwargs):
+    started.append(1)
+    if len(started) % 2 == {first}:
+        raise OSError(11, 'Resource temporarily unavailable')
+    return real([sys.executable, '-c', 'import os; os.abort()'], **kwargs)
+subprocess.Popen = popen""")
+    worker = ready.start("work", env=env)
+    lines = said(worker)
+    until(lambda: any("✘" in line for line in lines))
+    time.sleep(8)  # shortcut: a time, not a condition: rounds of both, and the later must say nothing
+    worker.send_signal(signal.SIGTERM)
+    assert worker.wait(timeout=20) == 0
+    crashes = [line for line in lines if "✘" in line]
+    assert len(crashes) == 1 and f"✘ {line}\033" in crashes[0], lines
 
 
 def test_work_says_a_failure_before_the_claim_once_with_its_cause_and_not_four_times_a_second(ready):  # ticket 15, I1
@@ -647,7 +705,8 @@ def test_a_run_process_that_cannot_start_is_said_once_as_a_crash(ready):
     two_tables(ready)
     r = ready.run("run", "--slots", "4", open_files=10, timeout=20)  # it starts no more and exits 1
     assert r.returncode == 1 and "Traceback" not in r.stderr, r.stderr
-    cause = "a run process could not start: [Errno 24] Too many open files"
+    cause = ("a run process could not start: [Errno 24] Too many open files: a limit of open files stopped the run "
+             "process; raise it (ulimit -n, LimitNOFILE of a systemd unit, a container's nofile ulimit)")
     assert r.stderr.count(f"✘ {cause}") == 1, r.stderr
     # the tables it never tried fail with the cause, in its lines and its answer
     assert json.loads(r.stdout)["tables"] == {t: {"status": "failed", "reason": cause}
@@ -705,6 +764,33 @@ subprocess.Popen = popen""")
     assert worker.wait(timeout=20) == 0
     crashes = [line for line in lines if "could not start" in line]
     assert len(crashes) == 1 and "[Errno 24] Too many open files" in crashes[0] and "/dev/null" not in crashes[0], lines
+
+
+def test_a_limit_that_fails_the_process_in_one_round_and_its_thread_in_the_next_is_one_cause(ready):
+    two_tables(ready)
+    tried = ready.dir / "tried"
+    env = failing_starts(ready, "work", f"""
+import threading
+thread, start = [], threading.Thread.start
+def popen(*args, **kwargs):
+    started.append(1)
+    open({str(tried)!r}, "a").write("x\\n")
+    if len(started) % 2:
+        raise OSError(11, 'Resource temporarily unavailable')
+    thread.append(1)  # the start of the thread that reads it fails
+    return real(*args, **kwargs)
+def no_thread(self):
+    if thread:
+        thread.clear()
+        raise RuntimeError("can't start new thread")
+    return start(self)
+subprocess.Popen, threading.Thread.start = popen, no_thread""")
+    worker = ready.start("work", env=env)
+    lines = said(worker)
+    until(lambda: tried.exists() and len(tried.read_text().split()) >= 4, timeout=20)  # two rounds of each
+    worker.send_signal(signal.SIGTERM)
+    assert worker.wait(timeout=20) == 0
+    assert sum("could not start" in line for line in lines) == 1, lines
 
 
 def test_a_start_that_fails_and_a_run_process_that_dies_before_its_claim_in_one_round_are_both_said(ready):
@@ -869,7 +955,7 @@ def test_a_claim_whose_max_seconds_the_worker_cannot_read_is_bounded_by_the_defa
     p, lines, runs = object(), queue.Queue(), {}
     runs[p] = None
     lines.put((p, json.dumps({"claimed": "raw_erp.t", "run": 1, "max_seconds": "60"})))
-    work.listen(runs, {}, [], 0.1, lines, [])
+    work.listen(runs, {}, [], 0.1, lines)
     bound = definition.DEFAULTS["max_seconds"]
     assert runs[p]["max_seconds"] == bound and 0 < runs[p]["deadline"] - time.monotonic() <= bound, runs[p]
 

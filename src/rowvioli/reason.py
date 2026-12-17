@@ -1,6 +1,7 @@
 """The reason of a failure as it is stored, shown and logged: without a secret of a connection, without a value of a row."""
 import os
 import re
+import sys
 import unicodedata
 from urllib.parse import unquote
 
@@ -14,9 +15,13 @@ ODBC_PASSWORD = re.compile(r"(?:^|;)\s*(?:PWD|Password)\s*=\s*(\{(?:[^}]|\}\})*\
 
 
 def url_password(url):
-    """The password of a URL; urlsplit refuses a `[` in the host part (Invalid IPv6 URL), so the user info is cut by hand."""
-    userinfo = re.split(r"[/?#]", url.partition("://")[2])[0].rpartition("@")[0]
-    return userinfo.partition(":")[2] or None
+    """The password of a URL; urlsplit refuses a `[` in the host part (Invalid IPv6 URL), so the user info is cut by
+    hand. Without an @host after it, what follows the last colon if it is no port: the driver reads user:password as
+    host:port and quotes the port it cannot read (a URL a version of before stored, check_address refuses it now)."""
+    authority = re.split(r"[/?#]", url.partition("://")[2])[0]
+    userinfo, at, _ = authority.rpartition("@")
+    _, colon, port = authority.rsplit("]", 1)[-1].rpartition(":") if not at and "," not in authority else ("", "", "")
+    return userinfo.partition(":")[2] or (port if colon and not port.isdigit() else None) or None
 
 
 # the values of a connection that stay readable in a reason: a file source's directory, region and endpoint are no
@@ -56,6 +61,9 @@ WRAPPER = re.compile(r"^(?:[A-Z_]+: )?(?:\[libpq\] )?(?:Execution error \[PGRES_
 # a value quoted in a message without a SQLSTATE, a connector's of one's own say: last, after a colon (`invalid input
 # syntax for type integer: "abc"`), or before `is out of range` (`value "…"`, bare for a float), as Postgres quotes them
 VALUE = re.compile(r'(?<=: )"[^\n]*"\r?$|(?:^|(?<=\s))"[^\n]*"(?= is out of range)')
+# and in single quotes, as a connector's own words may give it, but for the path of a system's error (`[Errno 2] No
+# such file or directory: '/data/in'`)
+SINGLE = re.compile(r"^(?!\[Errno \d+\] )(.*?: )'[^\n]*'\r?$")
 # and the forms of Arrow's casts and parsers and of Python's, which a connector of one's own may let through (pyarrow's
 # `Failed to parse string: '…' as a scalar of type int64`, Python's int(): `…base 10: '…'`), a group their words before
 # it; through ADBC a full stop follows. The value is taken up to its form's last words, a quote of its own inside it too
@@ -83,6 +91,31 @@ def unclosed(line, q):
     return None
 
 
+# what Python and Arrow raise for a value they were given (int(), fromisoformat, a cast, a key): whatever its words,
+# which no list of forms can know, every text it quotes is hidden, and the number it counts after `value` or `year`
+GIVEN = (ValueError, LookupError, ArithmeticError)
+
+
+def given(e, exception):
+    """Whether `e` is of GIVEN, or the traceback a driver relays ends in one (`exception`, its last line). One whose
+    type ADBC cut away, or that names a class of a module not loaded, counts as one."""
+    if isinstance(e, GIVEN) or not exception:
+        return isinstance(e, GIVEN)
+    module, _, name = re.match(r"[\w.]*", exception)[0].rpartition(".")
+    raised = getattr(sys.modules.get(module or "builtins"), name, None)
+    return not isinstance(raised, type) or issubclass(raised, GIVEN)
+
+
+def quoted(line):
+    """The line with every text in quotes hidden: it opens after a space or a sign and closes at the quote that is
+    followed by none of a word (`'O'Brien'`), or at the line's end."""
+    out, at, opening = "", 0, re.compile(r"""(?:^|(?<=[\s(\[{,=:<]))(['"])""")
+    while o := opening.search(line, at):
+        c = re.compile(rf"(?<!\\){o[1]}(?!\w)").search(line, o.end())
+        out, at = out + line[at:o.start()] + o[1] + "***" + (o[1] if c else ""), c.end() if c else len(line)
+    return out + line[at:]
+
+
 def masked(line, at):
     """The line with what follows `at` hidden, in the quotes that open it there."""
     q = line[at] if line[at] in "\"'" else ""
@@ -98,6 +131,16 @@ OWN = os.path.dirname(os.path.abspath(__file__)) + os.sep  # the program's code,
 # what a run process that may start no further thread or process says, Python's `can't start new thread` or EAGAIN
 LIMIT = ("a limit of processes or threads stopped the run process; raise it (a container's pids limit, TasksMax of a "
          "systemd unit, ulimit -u)")
+# the role of the program's sessions in the target, as target.connect read it: the role a GRANT to paste names
+ROLE = None
+# the rights of a worker's role in _rowvioli (docs/operation.md "The target"); those on columns and columns__log are
+# init's of version 4, said below
+RIGHTS = {"sources": "SELECT", "tables": "SELECT, UPDATE", "meta": "SELECT", "status": "SELECT",
+          "runs": "SELECT, INSERT, UPDATE", "freshness": "SELECT"}
+SEQUENCES = "(?:sources_id|tables_id|runs_run)_seq"  # the identities of _rowvioli
+# what one that may open no further file says, EMFILE
+NOFILE = ("a limit of open files stopped the run process; raise it (ulimit -n, LimitNOFILE of a systemd unit, a "
+          "container's nofile ulimit)")
 
 
 def unseen(c):
@@ -134,7 +177,7 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     table, `name` the source's; `keyless`: the table has no key."""
     if reason := withheld(e, step, source, name):
         return plain(scrub(values, reason))
-    text = str(e)
+    text = f"{type(e).__name__}: {e}" if isinstance(e, LookupError) and str(e) else str(e)  # alone `'city'`
     # first only a value with a line break or another control character, which the cut and the ? would break up
     text = scrub([v for v in values if v and any(map(unseen, v))], text).strip()
     raised = e.__traceback__
@@ -161,19 +204,24 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
     line = scrub(values, line)
     if cut := not own and (len(line) > 1000 or after.strip()):
         # the part kept ends inside a value of a known form that opens in it and whose last words follow only after it:
-        # hidden from where it opens, since a quote of its own (doubled, \", one of a pair) breaks a count of them
+        # hidden from where it opens, since a quote of its own (doubled, \", one of a pair) breaks a count of them, and
+        # the words of the form after it kept (`… is out of range for type integer`)
         whole, kept = f"{line}\n{after}", min(len(line), 1000)
         line = line[:kept]
-        if opened := [o.start() for opens, ends in OPENS if (o := opens.search(line))
-                      and max((e.start() for e in ends.finditer(whole)), default=-1) >= kept]:
-            line = masked(line, min(opened))
+        if opened := [(o.start(), end) for opens, ends in OPENS if (o := opens.search(line))
+                      and (end := max((e.start() for e in ends.finditer(whole)), default=-1)) >= kept]:
+            at, end = min(opened)
+            line = masked(line, at) + whole[end:].partition("\n")[0][whole[end] in "\"'":].rstrip("\r")
     line = ARROW.sub(lambda m: (lead := next(filter(None, m.groups()))) + (
         "'***'" if (v := m[0][len(lead):])[:1] == v[-1:] == "'" != v else "***" if v else ""), VALUE.sub('"***"', line))
+    line = SINGLE.sub(r"\1'***'", line)
     # else, the values the line closes hidden, inside a text in quotes it does not close, or after an odd count of ",
     # whose last opens a value
     if cut and (opened := [o for o in (unclosed(line, '"'), unclosed(line, "'"),
                                        line.rindex('"') if line.count('"') % 2 else None) if o is not None]):
         line = masked(line, min(opened))
+    if not own and given(e, exception and exception[0]):
+        line = re.sub(r"(?i)\b((?:value|year) )-?\d[\w.+-]*", r"\1***", quoted(line))
     line = line.strip()
     where = "source" if step == "reading the source" else "target"
     line = re.sub(r"canceling statement due to statement timeout$", rf"\g<0>: the statement_timeout of the role in the "
@@ -183,6 +231,7 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
                   "and the next run tries again", line)
     # Python's and the system's words when a run process may start no further thread or process
     line = re.sub(r"can't start new thread$", rf"\g<0>: {LIMIT}", line)
+    line = re.sub(r"Too many open files(: '[^\n]*')?$", rf"\g<0>: {NOFILE}", line)
     # a failed connection to a source, through ADBC or ODBC: a variable changed since apply is not in it (ticket 17); a
     # network that is down or a name that does not resolve apply does not cure
     if step == "reading the source" and (re.search(r"\bFailed to connect\b|\bcalling 'SQLDriverConnect'", str(e))
@@ -211,12 +260,18 @@ def reason_line(values, e, step, source=None, name=None, keyless=False):
                       "Postgres checks it at the end of the statement: ALTER TABLE <the mirror> ADD EXCLUDE (<its "
                       "elements>) DEFERRABLE", line)
     if step != "reading the source":  # a source may have a table of that name
-        line = re.sub(r"must be owner of table \S+$", r"\g<0>: the worker's role must own it, or be a member of the "
-                      r"role that owns it, to change its columns with the mirror's (ALTER TABLE <it> OWNER TO <the "
-                      r"worker's role>)", line)
-        # a target schema: without USAGE even the look for the mirror is refused (_rowvioli's rights are init's)
-        line = re.sub(r"permission denied for schema (?!_rowvioli$)(\S+)$", r"\g<0>: the worker's role needs USAGE "
-                      r"and CREATE on it (GRANT USAGE, CREATE ON SCHEMA \1 TO <the worker's role>)", line)
+        to = pasted(ROLE) if ROLE else "<the worker's role>"
+        line = re.sub(r"must be owner of table \S+$", lambda m: f"{m[0]}: the worker's role must own it, or be a "
+                      f"member of the role that owns it, to change its columns with the mirror's (ALTER TABLE <it> "
+                      f"OWNER TO {to})", line)
+        # a target schema: without USAGE even the look for the mirror is refused
+        line = re.sub(r"permission denied for schema (?!_rowvioli$)(\S+)$", lambda m: f"{m[0]}: the worker's role "
+                      f"needs USAGE and CREATE on it (GRANT USAGE, CREATE ON SCHEMA {pasted(m[1])} TO {to})", line)
+        line = re.sub(rf"permission denied for (schema _rowvioli|table ({'|'.join(RIGHTS)})|sequence {SEQUENCES})$",
+                      lambda m: f"{m[0]}: the worker's role lacks a right in _rowvioli, as docs/operation.md \"The "
+                      "target\" lists them: GRANT " + (f"{RIGHTS[m[2]]} ON _rowvioli.{m[2]}" if m[2] else
+                      "USAGE ON SCHEMA _rowvioli" if m[1].startswith("schema") else
+                      "USAGE ON ALL SEQUENCES IN SCHEMA _rowvioli") + f" TO {to}", line)
         line = re.sub(r"permission denied for table (columns(?:__log)?)$", r"\g<0>: the worker's role lacks a right on "
                       r"_rowvioli.\1, which rowvioli init printed with the upgrade to version 4 "
                       '(docs/operation.md "The target")', line)
@@ -336,11 +391,12 @@ def withheld(e, step, source, name=None):
 
 def scrub(values, text):
     """`text` with each of `values` replaced by `***`: as written, stripped, and as repr writes it in quotes. One of
-    up to three letters or digits only where it is a word of its own, so that it leaves the words it is part of."""
+    up to three letters or digits only where it is a word of its own, so that it leaves the words it is part of; a
+    percent escape before it (`%3A` of an encoded URL) is none."""
     values = [w for v in values if v for w in (v, v.strip(), repr(v)[1:-1], repr(v.strip())[1:-1])]
     for value in sorted(filter(None, values), key=len, reverse=True):  # a whole URL before its parts
-        text = re.sub(rf"(?<!\w){value}(?!\w)", "***", text) if re.fullmatch(r"\w{1,3}", value) else \
-            text.replace(value, "***")
+        text = re.sub(rf"(?:(?<!\w)|(?<=%[0-9A-Fa-f]{{2}})){value}(?!\w)", "***", text) \
+            if re.fullmatch(r"\w{1,3}", value) else text.replace(value, "***")
     return text
 
 

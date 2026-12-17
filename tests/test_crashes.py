@@ -60,21 +60,26 @@ def waiting_on(rv, table, mode="AccessShareLock"):
     return pids[0][0] if pids else None
 
 
+# what the worker records for a run process that SIGKILL ended after its claim (kill -9, or the system out of memory)
+KILLED = ("the run process was ended by SIGKILL; the system ends a process so when memory runs out: give the worker "
+          "more memory, or fewer slots")
+
+
 def kill_and_check(rv, worker):
-    """Kills the run while it is held; then: lock released, failed with `worker lost`, in its pause."""
+    """Kills the run while it is held; then: lock released, failed with the signal its worker saw, in its pause."""
     assert status(rv) == ("loading", None) and held_table_locks(rv) == 1
     assert len(rv.kill_runs(worker)) == 1
-    until(lambda: status(rv) != ("loading", None))
-    assert held_table_locks(rv) == 0
-    assert status(rv) == ("failed", "worker lost")
+    until(lambda: status(rv) == ("failed", KILLED))  # the worker writes it as soon as it sees the end
+    until(lambda: held_table_locks(rv) == 0)  # its server process notices within client_connection_check_interval
     assert rv.target("select due_at - attempted_at, attempts from _rowvioli.status") == [(timedelta(minutes=1), 1)]
-    assert rv.target("select status, finished_at from _rowvioli.runs order by run desc limit 1") == [("running", None)]
     out, _ = worker.communicate(timeout=10)  # `run` ends: nothing is due or loading any more
     assert worker.returncode == 1
-    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": "worker lost"}}
+    assert json.loads(out)["tables"] == {"raw_erp.slow": {"status": "failed", "reason": KILLED}}
+    assert rv.target("select status, reason, finished_at is not null from _rowvioli.runs order by run desc limit 1") \
+        == [("failed", KILLED, True)]
 
 
-def test_the_next_run_closes_the_row_of_a_dead_run(slow):
+def test_a_run_process_killed_hard_is_closed_by_its_worker_and_the_next_run_loads(slow):
     with psycopg.connect(slow.target_url) as holder:
         holder.execute("lock table raw_erp.slow in access exclusive mode")
         worker = slow.start("run")
@@ -84,7 +89,7 @@ def test_the_next_run_closes_the_row_of_a_dead_run(slow):
     slow.target("update _rowvioli.tables set requested_at = now()")
     ok(slow)
     assert slow.target("""select status, reason, finished_at is not null from _rowvioli.runs
-                           order by run desc offset 1 limit 1""") == [("failed", "worker lost", True)]
+                           order by run desc offset 1 limit 1""") == [("failed", KILLED, True)]
     assert slow.target("select count(*) from _rowvioli.runs where status = 'running'") == [(0,)]
 
 
@@ -147,6 +152,10 @@ def test_a_worker_killed_hard_takes_its_runs_with_it(slow):
     assert status(slow) == ("failed", "worker lost")
     assert held_table_locks(slow) == 0
     assert mirror(slow) == before
+    slow.target("update _rowvioli.tables set requested_at = now()")
+    ok(slow)  # the next run's claim closes the row of the dead run, which no worker saw end
+    assert slow.target("""select status, reason, finished_at is not null from _rowvioli.runs
+                           order by run desc offset 1 limit 1""") == [("failed", "worker lost", True)]
 
 
 def alive(pid):
@@ -368,7 +377,7 @@ def test_a_run_that_publishes_as_it_is_ended_keeps_its_ok(slow):  # story 14
     assert "failed" not in err, err
 
 
-def test_a_run_killed_after_its_claim_gives_a_worker_lost_line(slow):
+def test_a_run_killed_after_its_claim_gives_a_line_naming_the_signal(slow):
     with psycopg.connect(slow.target_url) as holder:
         holder.execute("lock table raw_erp.slow in access exclusive mode")
         worker = slow.start("run")
@@ -377,12 +386,13 @@ def test_a_run_killed_after_its_claim_gives_a_worker_lost_line(slow):
         _, err = worker.communicate(timeout=20)
         holder.rollback()
     assert re.search(r"▶ raw_erp\.slow +started", err)
-    assert re.search(r"✘ raw_erp\.slow +failed +\d+\.\ds  worker lost(\033\[0m)?\n$", err), err  # the last line
+    # the last line
+    assert re.search(rf"✘ raw_erp\.slow +failed +\d+\.\ds  {re.escape(KILLED)}(\033\[0m)?\n$", err), err
 
 
-def test_a_run_killed_hard_before_the_worker_reads_its_end_stays_worker_lost(slow):
+def test_a_run_killed_hard_before_the_worker_reads_its_end_is_closed_by_the_worker_with_the_signal(slow):
     """Its lock went with its connection, so the target counts it lost before the worker reads its end: the worker
-    is held in a question on _rowvioli.meta while the run dies."""
+    is held in a question on _rowvioli.meta while the run dies, and records what it saw after."""
     with psycopg.connect(slow.target_url) as holder, psycopg.connect(slow.target_url) as meta:
         holder.execute("lock table raw_erp.slow in access exclusive mode")
         worker = slow.start("run")
@@ -394,9 +404,9 @@ def test_a_run_killed_hard_before_the_worker_reads_its_end_stays_worker_lost(slo
         meta.commit()
         _, err = worker.communicate(timeout=20)
         holder.rollback()
-    assert re.search(r"✘ raw_erp\.slow +failed +\d+\.\ds  worker lost(\033\[0m)?\n$", err), err
-    assert status(slow) == ("failed", "worker lost")
-    assert slow.target("select status, reason from _rowvioli.runs order by run desc limit 1") == [("running", None)]
+    assert re.search(rf"✘ raw_erp\.slow +failed +\d+\.\ds  {re.escape(KILLED)}(\033\[0m)?\n$", err), err
+    assert status(slow) == ("failed", KILLED)
+    assert slow.target("select status, reason from _rowvioli.runs order by run desc limit 1") == [("failed", KILLED)]
 
 
 def test_a_stopping_work_that_lost_its_target_connects_again_to_say_a_run_that_ended(slow):
@@ -418,7 +428,7 @@ def test_a_stopping_work_that_lost_its_target_connects_again_to_say_a_run_that_e
         _, err = worker.communicate(timeout=20)
         holder.rollback()
     assert worker.returncode == 0, err
-    assert re.search(r"✘ raw_erp\.slow +failed +\d+\.\ds  worker lost", err), err
+    assert re.search(rf"✘ raw_erp\.slow +failed +\d+\.\ds  {re.escape(KILLED)}", err), err
 
 
 def test_a_connectors_exception_whose_text_cannot_be_read_fails_the_run_with_a_reason_not_as_worker_lost(rv):

@@ -17,6 +17,8 @@ Every command, what it needs, and what it says and returns.
 
 `rowvioli apply --init` saves the extra `init` on a fresh target, and does nothing more when the schema exists. It needs what `init` needs, `CREATE` on the database, so a pipeline role with only the GRANT lines in [The target](operation.md#the-target) applies without the flag to a target that an admin has initialised, after `rowvioli init`. It creates no key pair: a private key must not appear as a side effect where the definition is deployed, so `apply` without `worker.pub` stops and says that `rowvioli key new` creates it (decision 44).
 
+A target that accepts the connection and does not answer, behind a paused host or a firewall that drops packets, is given up after 60 seconds by `status`, `apply` and `list` from the target as by `run`: `the target gave no answer for 60 seconds`, exit code 1. `init` waits, as it may wait for another `init`.
+
 `rowvioli --version` prints the version of the installed package.
 
 `list` takes the source from the definition when `--definition` is given or a `sources/` directory is here (an empty one too), and from the target otherwise. From a definition, this machine needs the connector, the source's secrets in the environment and a route to the source; where one is missing, run `list` on a worker's machine. From the target the connection is the one `apply` stored, decrypted with the private key, so the machine needs the connector and a route to the source but no checkout and no source secrets (the target address is there). A source is there once it has been applied, even with an empty `tables` block. A source removed from the definition keeps its row but not its connection, so `list` says that it is not in the definition any more.
@@ -35,7 +37,7 @@ Every command that needs the target finds it in `ROWVIOLI_TARGET_URL`. A passwor
 the key file /srv/etl/worker.key: No such file or directory; copy worker.key from where `rowvioli key new` was run (only for a new target does `rowvioli key new` create it)
 ```
 
-A key file that its group or others may read is used all the same, with one line on stderr (not on Windows): `the key file /srv/etl/worker.key may be read by others than its owner (mode 644): chmod 600 /srv/etl/worker.key`. `rowvioli --help` names both variables.
+A key file that its group or others may read is used all the same, with one line on stderr at each start of `run` and `work`, and of `list` that reads the target (not on Windows): `the key file /srv/etl/worker.key may be read by its group or others (mode 644): chmod 600 /srv/etl/worker.key, or for a mounted secret, which chmod cannot change, give the mount that mode (Kubernetes: defaultMode: 0400)`. A Kubernetes secret is mounted read-only with mode 644 unless its volume says `defaultMode: 0400`. `rowvioli --help` names both variables.
 
 `apply` in detail:
 
@@ -70,5 +72,5 @@ Answer of `run` on stdout:
 | Exit code | Meaning |
 |---|---|
 | 0 | No table failed. |
-| 1 | At least one table failed. The other tables are published. A target lost while `run` waits for its runs answers each table in flight as failed with `connection to the target lost`. A run process that could not start or ended before it claimed a table stops `run` from starting more: each table it did not try is answered as failed with the first such cause as its reason. |
+| 1 | At least one table failed. The other tables are published. A target lost while `run` waits for its runs answers each table in flight as failed with `connection to the target lost`, or, where the target stopped answering, with `the target gave no answer for 60 seconds`. A run process that could not start or ended before it claimed a table stops `run` from starting more: each table it did not try is answered as failed with the first such cause as its reason. |
 | 130 | Ctrl+C: the run processes are ended, one line on stderr says so, nothing is on stdout. |

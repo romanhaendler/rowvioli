@@ -123,9 +123,12 @@ def read(directory, env=None, only=None):
                 if reserved := [n for n in renamed if n in RESERVED]:
                     raise SystemExit(f"{spot}: renamed {reserved[0]}: the program keeps this name for the change log "
                                      "and the history view")
-                # a file's extension is not a name part: `customers.csv` becomes `customers`
+                # a file's extension is not a name part: `customers.csv` becomes `customers`; a last part in double
+                # quotes may hold a dot: `hv."v1.2"` becomes `v1.2`
+                last = re.search(r'"((?:[^"]|"")*)"$|[^.]*$', table)
                 target = t["target_table"] if "target_table" in t else (
-                    Path(table).stem if s["type"] == "file" else table.rsplit(".", 1)[-1]).lower()
+                    Path(table).stem if s["type"] == "file" else
+                    last[0] if last[1] is None else last[1].replace('""', '"')).lower()
                 schema = t.get("target_schema", s.get("target_schema", f"raw_{name}"))
                 clean(spot, "target_schema", schema, invisible=True)
                 clean(spot, "target_table", target, invisible=True)

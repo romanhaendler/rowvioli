@@ -1,5 +1,6 @@
 """The worker loop of `run` and `work`: ask what is claimable, start a fresh process per run."""
 import contextlib
+import errno
 import json
 import math
 import os
@@ -143,8 +144,9 @@ def loop(slots, source="", table="", once=False):
     global WIDTH
     worker = f"{socket.gethostname()}:{os.getpid()}"
     answers, runs, crashed = {}, {}, None  # runs: process -> what it said after its claim, None until then
-    said = []  # the cause of a crash before the claim last said: a cause that stays is said once, until a claim
-    unstarted = None  # the cause of a start that failed: said once, until a round in which every start succeeded
+    # the causes said of starts that failed and of run processes that died before their claim: each said once, until
+    # a round without either in which no run process waits for its claim, after a start since the last
+    spell, proven = set(), False
     ended = []  # runs that ended without an answer the worker takes: their row is read, the worker's reason recorded
     signal.signal(signal.SIGINT, lambda *_: HEARD.append(("Ctrl+C", 130)))
     lines = queue.Queue()  # what the run processes say, from one reader thread each
@@ -269,18 +271,24 @@ def loop(slots, source="", table="", once=False):
                 # EAGAIN (its words alike on Linux and macOS, its number not), or a thread of its pump
                 if re.search(r"Resource temporarily unavailable$|can't start new thread$", failed):
                     failed += ": " + reason.LIMIT
+                elif getattr(e, "errno", None) == errno.EMFILE:
+                    failed += ": " + reason.NOFILE
                 break
             runs[p] = None
         # always: while a run process cannot start, those that run still speak, end and reach max_seconds
-        heard = listen(runs, answers, ended, 2, lines, said)
+        heard = listen(runs, answers, ended, 2, lines)
         # a cause that stays is said once, not with every run process. A limit that fails only some starts lets claims
-        # through: they do not end its spell, a round in which every start succeeded does
-        if failed and failed != unstarted:
-            say(failed, "✘")
-        if heard and heard not in said:
-            say(heard, "✘")
-            said[:] = [heard]
-        unstarted = failed or (None if starts else unstarted)
+        # through: they do not end its spell. One limit is one cause, in the words of the process's start, of its
+        # thread's, or of a run process a signal ended before its claim while the limit holds (SIGABRT is said so)
+        for text, died in ((failed, False), (heard, True)):
+            cause = text and (reason.LIMIT if text.endswith(reason.LIMIT) or died and reason.LIMIT in spell
+                              and text.startswith("a run process ended by SIG") else text)
+            if cause and cause not in spell:
+                say(text, "✘")
+                spell.add(cause)
+        proven = not (failed or heard) and (proven or bool(starts))
+        if proven and None not in runs.values():
+            spell.clear()
         crashed = crashed or failed or heard  # the first: `run` starts no more from there
         if (failed or heard) and not once:  # and the next run process starts after the usual two seconds
             time.sleep(2)
@@ -312,11 +320,12 @@ def say_answer(claim, answer):
         say_run(claim, "failed", answer["reason"])
 
 
-def listen(runs, answers, ended, seconds, lines, said):
+def listen(runs, answers, ended, seconds, lines):
     """Reads what the run processes say, for `seconds` or until one ends, and asks a run that exceeds its
     `max_seconds` to end; one that has answered gets 5 seconds to end, then it is killed. A run that ended without an
-    answer the worker takes (it was asked, lost its target connection, or died) goes to `ended`, whose row tells.
-    Returns the line to say if one died before it claimed anything, with the cause it said; a claim empties `said`."""
+    answer the worker takes (it was asked, lost its target connection, or died) goes to `ended`, whose row tells; one
+    a signal ended, with the signal as its reason. Returns the line to say if one died before it claimed anything,
+    with the cause it said."""
     end = time.monotonic() + seconds
     while (now := time.monotonic()) < end:
         for p, claim in runs.items():
@@ -355,7 +364,6 @@ def listen(runs, answers, ended, seconds, lines, said):
                                     "started": time.monotonic()}
                     say_run(claim, "started", f"run {says['run']}")
                     runs[p] = claim
-                    said.clear()  # a cause before the claim that comes back is said again
                 elif "long" in says:  # a step of a change that may outlast max_seconds, or its end (decision 54)
                     runs[p]["long"] = says["long"]
                 else:  # its answer: 5 seconds to end
@@ -374,13 +382,20 @@ def listen(runs, answers, ended, seconds, lines, said):
             continue
         p.wait()  # end of its output: the process has ended
         claim = runs.pop(p)
+        # a negative code is the signal that ended it: SIGABRT of Python that cannot start a thread, SIGKILL of the
+        # system out of memory. Only the worker sees it: a claim that finds the run's lock free says `worker lost`
+        how = next((f"by {s.name}" for s in signal.Signals if s == -p.returncode), f"with exit code {p.returncode}")
+        why = ("; the system ends a process so when memory runs out: give the worker more memory, or fewer slots"
+               if -p.returncode == getattr(signal, "SIGKILL", None) else "")  # none on Windows
         if claim and "answer" not in claim:  # asked, lost, or died after its claim (kill -9)
+            if p.returncode < 0:  # the worker's own kill after the grace comes with its reason, which stays
+                claim.setdefault("reason", f"the run process was ended {how}{why}")
             ended.append(claim)
         if claim is None and p.returncode != 0:
-            # a negative code is the signal that ended it, as SIGABRT of a library under a limit of threads
-            how = next((f"by {s.name}" for s in signal.Signals if s == -p.returncode), f"with exit code {p.returncode}")
-            return f"a run process ended {how} before it claimed anything" + (
-                f": {p.error}" if hasattr(p, "error") else "")
+            said = f"a run process ended {how} before it claimed anything" + (
+                f": {p.error}" if hasattr(p, "error") else "") + why
+            return said + (f"; likely {reason.LIMIT}" if p.returncode == -signal.SIGABRT
+                           and not said.endswith(reason.LIMIT) else "")
         return None
     return None
 

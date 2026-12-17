@@ -357,8 +357,8 @@ def test_a_text_column_of_ranges_over_dates_or_timestamps_in_iso_takes_the_sourc
     # the source role's offsets are now others than the text's, the moments the same
     erp.source(f"alter database {erp.source('select current_database()')[0][0]} set timezone = 'America/St_Johns'")
     erp.target("update _rowvioli.tables set requested_at = now()")
-    counts = {"inserted": 0, "deleted": 0} if "key" in table else {"inserted": 2, "deleted": 2}
-    assert run(erp, "erp")[1]["tables"]["raw_erp.spans"] == {"status": "ok", "updated": 0, **counts}
+    # without a key too: the rows stay where they are (an upgrade host's: up to 0.10.1 every one was written anew)
+    assert run(erp, "erp")[1]["tables"]["raw_erp.spans"] == {"status": "ok", "updated": 0, "inserted": 0, "deleted": 0}
     named = {t: erp.source("select format_type(%s::regtype, null)", [t])[0][0] for t, _ in SPANS.values()}
     for name in ["raw_erp.spans"] + ["raw_erp.spans__log"] * (table == '{ key = ["id"] }'):
         assert [t for c, t in column_types(erp, name) if c in SPANS] == [named[t] for t, _ in SPANS.values()]
@@ -1054,3 +1054,114 @@ def test_a_type_of_ones_own_named_as_one_of_postgres_arrives_as_its_text(erp):
     ok(erp)
     assert types(erp, "a") == ["text", "text"]
     assert erp.target("select a from raw_erp.amounts") == [("(5)",)]
+
+
+class Refused(Exception):
+    def __init__(self, sqlstate):
+        super().__init__(f"SQLSTATE {sqlstate}")
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize("alter, probe, said", [("57014", None, "57014"), ("08006", None, "08006"),
+                                               ("22P02", "57014", "57014"), ("22P02", "22P02", "a value")])
+def test_staging_names_a_column_only_where_postgres_refused_a_value_of_it(monkeypatch, alter, probe, said):
+    # a review's: a cancel or a timeout while the staging table was typed, and another on the probe, read as a value
+    from rowvioli import load
+
+    def sql(conn, query, params=None):
+        if "server_version_num" in query:
+            return [(False,)]  # Postgres 14 or 15, which have no pg_input_is_valid
+        raise Refused(alter if query.startswith("ALTER") else probe)
+    monkeypatch.setattr(load, "sql", sql)
+    with pytest.raises(Exception) as e:
+        load.cast_staged(None, {"source_table": "public.amounts"}, ['ALTER "a" TYPE inet USING "a"::inet'],
+                         {"a": "inet"})
+    assert (str(e.value).startswith("public.amounts: column a has a value") if said == "a value"
+            else getattr(e.value, "sqlstate", None) == said), str(e.value)
+
+
+@pytest.mark.parametrize("stated", [True, False])
+def test_a_text_column_renamed_and_retyped_in_one_run_is_never_cast_in_place(erp, stated):
+    # a review's: with the guard on a rename's old name gone from the cast list, could such a column be cast in place?
+    erp.source("create table hosts (id int primary key, ip text); insert into hosts values (1, '10.0.0.1'), (2, '::1')")
+    apply(erp, definition(erp, '"public.hosts" = { key = ["id"] }\n'))
+    ok(erp)
+    first = erp.target("select loaded_at from _rowvioli.tables where target_table = 'hosts'")[0][0]
+    erp.source("alter table hosts rename ip to addr; alter table hosts alter addr type inet using addr::inet")
+    renamed = ', renamed = { addr = "ip" }' if stated else ""
+    apply(erp, definition(erp, f'"public.hosts" = {{ key = ["id"]{renamed} }}\n'))
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    if stated:
+        assert failed(erp) == ("column ip is renamed addr in the table's definition, but text and inet are types of "
+                               "two families, so their values are not the same: take addr out of renamed")
+        return
+    ok(erp)  # ip goes, addr comes
+    second = erp.target("select loaded_at from _rowvioli.tables where target_table = 'hosts'")[0][0]
+    assert erp.target("select id, addr::text from raw_erp.hosts order by id") == \
+        erp.source("select id, addr::text from hosts order by id")
+    assert erp.target("select id, ip, addr::text from raw_erp.hosts__history where _valid_from <= %s and "
+                      "(_valid_to > %s or _valid_to is null) order by id", [first + (second - first) / 2] * 2) == [
+        (1, "10.0.0.1", None), (2, "::1", None)]
+    log_replays(erp, "raw_erp.hosts")
+
+
+@pytest.mark.parametrize("type, value", [("tsvector", "a" * 2100), ("tsquery", "a & | !")])
+def test_a_value_whose_cast_raises_outside_class_22_goes_and_comes_on_every_version(erp, type, value):
+    # a word too long (54000), a syntax error (42601): Postgres 14 and 15 raise them in the cast, 16 tells them by
+    # pg_input_is_valid; neither fails the run with the server's words
+    erp.source("create table amounts (id int primary key, a text)")
+    erp.source("insert into amounts values (1, %s)", [value])
+    apply(erp, definition(erp, '"public.amounts" = { key = ["id"] }\n'))
+    ok(erp)
+    erp.source(f"alter table amounts alter a type {type} using 'b'::{type}")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert types(erp, "a") == [type, type]
+    assert erp.target(f"select a__{max_run(erp)} = %s from raw_erp.amounts__log where _run < {max_run(erp)}",
+                      [value]) == [(True,)]
+
+
+@pytest.mark.parametrize("before, after, value, widened", [
+    ("integer", "bigint", "3000000000", "bigint"), ("smallint", "integer", "-40000", "integer"),
+    ("numeric(5,2)", "numeric(12,2)", "123456.78", "numeric(12,2)"), ("numeric(5,2)", "numeric(12,2)", "NaN", None)])
+def test_a_value_out_of_the_range_of_the_kept_type_widens_it_and_writes_nothing_to_the_targets_server_log(
+        erp, before, after, value, widened):
+    # a host's: every run of a 0.9.3 mirror whose integer column got an oid above 2^31 wrote "integer out of range"
+    column = f"a_{uuid.uuid4().hex[:8]}"
+    erp.source(f"create table amounts (id int primary key, {column} {before})")
+    erp.source("insert into amounts values (1, 1)")
+    apply(erp, definition(erp, '"public.amounts" = { key = ["id"] }\n'))
+    ok(erp)
+    erp.source(f"alter table amounts alter {column} type {after}")
+    erp.source(f"update amounts set {column} = %s", [value])
+    again(erp)
+    again(erp)
+    assert types(erp, column) == [widened or before] * 2
+    assert erp.target(f"select {column}::text from raw_erp.amounts") == \
+        erp.source(f"select {column}::text from amounts")
+    log = subprocess.run(["docker", "logs", os.environ["ROWVIOLI_TEST_SERVERS"].split(",")[1]], capture_output=True,
+                         text=True).stderr
+    assert column not in log
+
+
+@pytest.mark.parametrize("log", [True, False])
+def test_a_text_column_of_a_table_without_a_key_takes_its_type_in_place_and_writes_no_row(erp, log):
+    # an upgrade host's: every row was deleted and inserted again in that run, though no value changed
+    erp.source("create table hosts (ip text, n int); insert into hosts values ('10.0.0.1', 1), ('::1', 2), "
+               "('::1', 2), (null, 3)")
+    apply(erp, definition(erp, f'"public.hosts" = {{{"" if log else " log = false "}}}\n'))
+    ok(erp)
+    erp.source("alter table hosts alter ip type inet using ip::inet")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.hosts"] == {"status": "ok", "inserted": 0, "updated": 0,
+                                                             "deleted": 0}
+    erp.source("insert into hosts values ('10.0.0.9', 4)")  # a widening with a row that comes keeps the others too
+    erp.source("alter table hosts alter n type bigint")
+    erp.source("insert into hosts values ('10.0.0.9', 5000000000)")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.hosts"] == {"status": "ok", "inserted": 2, "updated": 0,
+                                                             "deleted": 0}
+    assert erp.target("select format_type(atttypid, atttypmod) from pg_attribute where attname = 'ip' and attrelid "
+                      "= any(array[to_regclass('raw_erp.hosts'), to_regclass('raw_erp.hosts__log')])") \
+        == [("inet",)]  # a table without a key has no change log, also with log = true
+    assert erp.target("select ip::text, n from raw_erp.hosts order by 2, 1") == \
+        erp.source("select ip::text, n from hosts order by 2, 1")

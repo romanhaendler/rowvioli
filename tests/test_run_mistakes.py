@@ -1,4 +1,5 @@
 """Mistakes named at run: key columns, types, pause, names, variables, reasons, pooler, schema (shakedown ticket 05)."""
+import os
 import random
 import subprocess
 
@@ -103,10 +104,15 @@ def test_a_text_that_does_not_cast_to_its_rowvioli_type_fails_naming_the_column_
     lab(erp, f'rows = ["1", "{value}"]\nmeta = {{ "rowvioli:type" = "{type}" }}')  # the target casts, not the source
     r = erp.run("run", "lab")
     assert r.returncode == 1
+    # from Postgres 16 asked before the cast, which raises nothing, so the value stays out of the server log too
+    asked = erp.target("select current_setting('server_version_num')::int >= 160000")[0][0]
     assert erp.target("select reason from _rowvioli.runs") == [
-        (f"numbers: column n has a value that the target does not cast to {type}, the type the connector gives it "
-         f"(SQLSTATE {state}); cast it to text in a view of the source",)]
+        (f"numbers: column n has a value that the target does not cast to {type}, the type the connector gives it"
+         f"{'' if asked else f' (SQLSTATE {state})'}; cast it to text in a view of the source",)]
     assert value not in r.stdout + r.stderr
+    if asked:
+        assert value not in subprocess.run(["docker", "logs", os.environ["ROWVIOLI_TEST_SERVERS"].split(",")[1]],
+                                           capture_output=True, text=True).stderr
 
 
 @pytest.mark.parametrize("meta, said", [

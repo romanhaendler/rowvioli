@@ -70,13 +70,29 @@ def _connect(url):
     return unquoted(url)
 
 
+def _name(table):
+    """The table as a statement names it: each dotted part quoted, where a part in double quotes, as `list` writes one
+    that holds a dot, may hold dots ("" for a quote in it)."""
+    parts = [p[1:-1].replace('""', '"') if re.fullmatch(r'"(?:[^"]|"")*"', p) else p
+             for p in re.findall(r'(?:^|\.)("(?:[^"]|"")*"(?=\.|$)|[^.]*)', table)]
+    return ".".join(quote(p) for p in parts)
+
+
 def read(connection, table, options):
     known_options("postgres", table, options)
     conn = _connect(connection["url"])
     cur = conn.cursor()
     _pin(cur)
-    name = ".".join(quote(p) for p in table.split("."))
-    cur.execute(CATALOGUE, [name])
+    name = _name(table)
+    try:
+        cur.execute(CATALOGUE, [name])
+    except Exception as e:
+        # three parts read as database.schema.table, of another database: perhaps a dot of a name
+        if getattr(e, "sqlstate", None) != "0A000" or name.count('"."') < 2:
+            raise
+        schema, _, rest = table.partition(".")
+        raise Exception(f"{table} names another database; a part that holds a dot is written in double quotes, as "
+                        f'rowvioli list writes it: {schema}."{rest}"') from None
     catalogue = {n: rest for n, *rest in cur.fetchall()}
     # the schema without running the query; each column is read as the type that arrives faithfully. An array of a
     # type the driver cannot name is read as text all the same (_read_as): asked as itself, it gave the name of a domain
@@ -122,7 +138,9 @@ def tables(connection):
     with _connect(connection["url"]) as conn, conn.cursor() as cur:
         _pin(cur)
         cur.execute(r"""
-            SELECT n.nspname || '.' || c.relname,
+            SELECT (SELECT string_agg(CASE WHEN p ~ '^"|\.' THEN '"' || replace(p, '"', '""') || '"' ELSE p END, '.'
+                                      ORDER BY i)  -- a part with a dot in quotes, as read() takes it
+                      FROM unnest(ARRAY[n.nspname::text, c.relname::text]) WITH ORDINALITY u(p, i)),
                    (SELECT array_agg(a.attname::text ORDER BY k.ord)
                       FROM pg_index i, unnest(i.indkey) WITH ORDINALITY k(attnum, ord), pg_attribute a
                      WHERE i.indrelid = c.oid AND i.indisprimary AND a.attrelid = c.oid AND a.attnum = k.attnum)

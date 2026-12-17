@@ -2,7 +2,7 @@
 log keeps them."""
 import pytest
 
-from test_checks import MIRROR, failed
+from test_checks import MIRROR, UNPUBLISHED, failed
 from test_columns_go_and_come import log_replays
 from test_history import LOADED_AT, again, at
 from test_run import apply, definition, erp, ok, rows, run  # noqa: F401 (erp is a fixture)
@@ -98,3 +98,44 @@ def test_the_found_rows_come_before_the_runs_also_under_a_clock_set_back(erp):
     assert at(erp, first) == FOUND
     assert at(erp, loaded_at) == rows(erp.target, MIRROR)
     log_replays(erp)
+
+
+@pytest.mark.parametrize("made, kind", [
+    ("create view raw_erp.customers as select * from public.mine", "a view"),
+    ("create materialized view raw_erp.customers as select * from public.mine", "a materialized view"),
+    ("create table raw_erp.customers (customer_no int primary key, name text, city text) partition by range "
+     "(customer_no); create table raw_erp.low partition of raw_erp.customers for values from (0) to (100)",
+     "a partitioned table"),
+    ("create table raw_erp.all_customers (customer_no int primary key, name text, city text) partition by range "
+     "(customer_no); create table raw_erp.customers partition of raw_erp.all_customers for values from (0) to (100)",
+     "a partition of raw_erp.all_customers"),
+    ("create sequence raw_erp.customers", "a sequence")])
+def test_a_relation_at_the_mirrors_name_that_is_no_table_of_its_own_stops_every_run_saying_what_it_is(erp, made, kind):
+    # a shakedown's: a partitioned table failed with a duplicate key and advice that could not apply, a view stopped
+    # with "its primary key is none"
+    erp.target("create table public.mine (customer_no int primary key, name text, city text); "
+               "insert into public.mine values (1, 'Anna', 'Bonn'), (7, 'Mine', 'Ulm')")
+    erp.target("create schema raw_erp")
+    for statement in made.split("; "):
+        erp.target(statement)
+    assert failed(erp) == (f"raw_erp.customers is {kind}, where the mirror is to be a table of its own, which rowvioli "
+                           "creates or takes over: give the table another target_table")
+    if "partition" in kind:
+        assert erp.target("select count(*) from raw_erp.customers") == [(0,)]
+
+
+def test_a_found_table_that_another_inherits_from_is_not_taken_over(erp):
+    # a shakedown's: the child's rows showed in a read of the mirror and were in neither change log nor history. A
+    # mirror rowvioli published keeps a consumer's child (decision 55)
+    found(erp, FOUND)
+    erp.target("create table raw_erp.more () inherits (raw_erp.customers); "
+               "insert into raw_erp.more values (8, 'Child', 'Ulm')")
+    assert failed(erp) == UNPUBLISHED.format("raw_erp.more inherits from it")
+
+
+def test_a_share_stop_of_a_table_taken_over_says_first_that_rowvioli_has_not_published_it(erp):
+    # a mistyped target_table onto a colleague's table: the share stop told of a source replaced or emptied
+    found(erp, FOUND + [(n, "Mine", "Ulm") for n in range(8, 20)])
+    assert failed(erp) == ("raw_erp.customers exists, rowvioli has not published it and it holds 15 rows, of which "
+                           "87 % would be deleted, more than max_delete_share = 0.5 allows: check that target_table "
+                           "names the table meant; if so, max_delete_share = 1.0 on the table lets one run through")

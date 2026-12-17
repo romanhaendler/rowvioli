@@ -183,10 +183,19 @@ def test_a_column_that_goes_stops_the_table_as_before_and_leaves_the_mirror(bag)
     assert len(bag.target("select * from raw_erp.bag")) == 100
 
 
-def test_a_widened_column_replaces_the_mirror_as_a_whole_in_that_run_and_the_next_run_finds_nothing(bag):
+def test_a_widened_column_keeps_the_mirrors_rows_unless_that_run_deletes_one_and_the_next_run_finds_nothing(bag):
+    # an upgrade host's: every row was written anew, which fired a consumer's row triggers for each
+    before = places(bag)
     bag.source("alter table bag alter column a type bigint")
     bag.source("insert into bag values (5000000000, 'big')")
-    assert rerun(bag) == {"status": "ok", "inserted": 101, "updated": 0, "deleted": 100}
+    assert rerun(bag) == {"status": "ok", "inserted": 1, "updated": 0, "deleted": 0}
+    assert same(bag)
+    assert places(bag, "a < 5000000000") == before
+    assert rerun(bag) == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
+    # the rewrite moves the copies the comparison found by their place: a run that also deletes writes them all
+    bag.source("alter table bag alter column a type numeric")
+    bag.source("delete from bag where a = 1; insert into bag values (1.5, 'half')")
+    assert rerun(bag) == {"status": "ok", "inserted": 101, "updated": 0, "deleted": 101}
     assert same(bag)
     assert rerun(bag) == {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}
 

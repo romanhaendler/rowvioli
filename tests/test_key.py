@@ -100,4 +100,5 @@ def test_a_private_key_that_others_may_read_is_used_with_a_warning(rv, mode):
     key.chmod(mode)
     r = rv.run("run")
     assert r.returncode == 0 and r.stderr == (
-        f"the key file {key} may be read by others than its owner (mode {mode:o}): chmod 600 {key}\n"), r.stderr
+        f"the key file {key} may be read by its group or others (mode {mode:o}): chmod 600 {key}, or for a mounted "
+        "secret, which chmod cannot change, give the mount that mode (Kubernetes: defaultMode: 0400)\n"), r.stderr

@@ -62,6 +62,8 @@ def main():
             stop("init was interrupted; nothing was changed")
         stop("connection to the target lost" if reason.lost(e) else
              reason.reason_line(reason.target_secrets(), e, "asking the target"))
+    except work.Silent as e:  # the bound of `run` and `work` (work.ask)
+        stop(f"the target gave {e.args[0]}")
     except SystemExit as e:
         if not isinstance(e.code, str):
             raise
@@ -98,8 +100,9 @@ def command(a):
         except ValueError as e:
             raise SystemExit(str(e))
         if os.name != "nt" and (mode := os.stat(key).st_mode & 0o777) & 0o044:  # Windows has no such bits
-            work.out(shown(f"the key file {key} may be read by others than its owner (mode {mode:o}): chmod 600 {key}")
-                     + "\n")
+            work.out(shown(f"the key file {key} may be read by its group or others (mode {mode:o}): chmod 600 "
+                           f"{key}, or for a mounted secret, which chmod cannot change, give the mount that mode "
+                           "(Kubernetes: defaultMode: 0400)") + "\n")
         os.environ["ROWVIOLI_KEY_FILE"] = key
     if a.command == "init":
         target.connect(init=True)
@@ -113,11 +116,12 @@ def command(a):
         definition.read(a.directory)
         print("the definition is valid")
     elif a.command == "apply":
-        apply.apply(a.directory, a.key or str(Path(a.directory).resolve().parent / "worker.pub"), a.init)
+        # a target that accepts and never answers (a paused host) is given up as `run` gives it up
+        work.ask(apply.apply, a.directory, a.key or str(Path(a.directory).resolve().parent / "worker.pub"), a.init)
     elif a.command == "list":
         print_tables(None if from_target else a.definition or "sources", a.source)
     elif a.command == "status":
-        sys.exit(print_status(a.source or "", a.table or "", (a.grace or "5m") if a.check else None))
+        sys.exit(work.ask(print_status, a.source or "", a.table or "", (a.grace or "5m") if a.check else None))
     elif a.command in ("run", "work"):
         if a.command == "work":
             work.loop(a.slots)
@@ -199,8 +203,8 @@ def shown(text):
 def print_tables(directory, name):
     """The tables of a source from its connector's `tables`, as lines for the source's tables block."""
     if directory is None:  # no definition here: the connection `apply` stored in the target, opened with the worker key
-        row = target.sql(target.connect(), "SELECT type, connection, key_id FROM _rowvioli.sources "
-                         "WHERE name = $1", [name])
+        row = work.ask(target.sql, work.ask(target.connect), "SELECT type, connection, key_id FROM _rowvioli.sources "
+                       "WHERE name = $1", [name])
         if not row:
             raise SystemExit(f"the target has no source {name}; `rowvioli apply` puts it there "
                              "(a source may be applied with an empty tables block first)")

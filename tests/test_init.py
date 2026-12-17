@@ -7,7 +7,7 @@ import psycopg
 import pytest
 
 from conftest import until
-from rowvioli.target import SCHEMA_VERSION
+from rowvioli.target import SCHEMA_VERSION, literal
 from test_checks import failed
 from test_columns_go_and_come import log_replays
 from test_history import LOADED_AT, LOG_FALSE, MIRROR, again, at
@@ -520,3 +520,13 @@ def test_init_interrupted_says_that_nothing_was_changed(rv):
     assert p.returncode == 1
     assert err == "init was interrupted; nothing was changed\n", err
     assert rv.target("select schema_version from _rowvioli.meta") == [(3,)]
+
+
+@pytest.mark.parametrize("setting", ["on", "off"])
+def test_a_literal_of_a_statement_to_paste_reads_as_written_whatever_standard_conforming_strings(rv, setting):
+    # a reason's `COMMENT ON COLUMN … IS '[{"key": ["b\\"]}]'` for a column b\, pasted into a session of the server's
+    # setting: the program's own sessions set it on
+    text = json.dumps([{"key": ["b\\"]}]) + " it's"
+    with psycopg.connect(rv.target_url, autocommit=True) as c:
+        c.execute(f"set standard_conforming_strings = {setting}")
+        assert c.execute(f"select {literal(text)}").fetchone()[0] == text

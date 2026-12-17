@@ -194,6 +194,20 @@ def test_a_source_url_whose_password_breaks_it_fails_apply_and_shows_no_part_of_
         assert password not in r.stderr and "nowhere" not in r.stderr
 
 
+@pytest.mark.parametrize("url", ["postgresql://reader:$ERP_PASSWORD", "postgresql://reader:Secr3tPassX/erp",
+                                 "postgres://reader:$ERP_PASSWORD?sslmode=require"])
+def test_a_source_url_without_a_host_after_its_password_fails_apply_and_list_and_shows_no_part_of_it(rv, url):
+    # libpq reads user:password as host:port, and its refusal quoted the password as the port
+    rv.definition({"erp.toml": ERP.replace("postgresql://reader:$ERP_PASSWORD@nowhere.invalid:1/erp", url)})
+    for command in (["apply", "sources"], ["list", "erp"]):
+        r = rv.run(*command, env={**NO_TARGET, **ENV})
+        assert r.returncode == 1 and r.stderr.strip() == (
+            "erp.toml: erp: connection.url: its port is not a number, as where user:password has no @host after it: "
+            "postgresql://user:password@host:port/database, or come from a variable ($NAME), which apply encodes"), \
+            r.stderr
+        assert "s3cret" not in r.stderr and "Secr3t" not in r.stderr
+
+
 @pytest.mark.parametrize("url, env", [
     ("host=nowhere.invalid dbname=erp password=$ERP_PASSWORD", ENV),
     ("$ERP_URL", {"ERP_URL": "host=nowhere.invalid dbname=erp password=s3cret-pw"})])

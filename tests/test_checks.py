@@ -153,14 +153,14 @@ def test_a_table_or_view_of_the_team_named_like_the_change_log_or_history_view_i
 
 
 UNPUBLISHED = ("raw_erp.customers exists and rowvioli has not published it, which takes such a table over only where its "
-         "columns, their types and its primary key are those of the source, and changes none of them; here {}: make "
-         "them the source's, or give the table another target_table")
+               "columns, their types and its primary key are those of the source and no table inherits from it, and "
+               "changes none of them; here {}: make them the source's, or give the table another target_table")
 
 
 @pytest.mark.parametrize("source, table, options, differ", [
     ("", "customer_no int primary key, name text, city text, balance numeric, customer text", "",
      "column balance is not in the source, column customer is not in the source"),
-    ("", "customer_no int primary key, name text", "", "column city of the source is not in it"),
+    ("", "customer_no int primary key, name text", "", "column city of the source, text, is not in it"),
     ("", "customer_no int primary key, name int, city text", "", "column name is integer there and text in the source"),
     ("alter table customers add column ip inet", "customer_no int primary key, name text, city text, ip text", "",
      "column ip is text there and inet in the source"),
@@ -171,7 +171,7 @@ UNPUBLISHED = ("raw_erp.customers exists and rowvioli has not published it, whic
     ("", "customer_no int, name text, city text default 'x', primary key (customer_no, city)", "",
      "its primary key is (customer_no, city), the table's key (customer_no)"),
     ("", "customer_no int primary key, name text, town text", ', renamed = { city = "town" }',
-     "column town is not in the source, column city of the source is not in it")])
+     "column town is not in the source, column city of the source, text, is not in it")])
 def test_a_table_rowvioli_has_not_published_whose_columns_differ_stops_and_is_not_changed(
         erp, source, table, options, differ):  # a target_table that names a consumer's table by mistake
     for statement in filter(None, source.split("; ")):
@@ -792,3 +792,51 @@ def test_a_message_a_function_in_pl_perl_or_pl_python_in_a_source_view_raises_is
     apply(erp, definition(erp, '"public.checked" = { key = ["customer_no"] }\n'))
     assert withheld(erp) == ('function "check_name" raised an error in the source; its message may hold a row\'s '
                              "values, so it is left out here: the source's server log or a trace has it")
+
+
+KEPT = ("a trigger or rule on the mirror raw_erp.{table} kept {kept}, so the mirror would differ from the source; "
+        "nothing was published: drop it or disable it, and the next run goes on")
+NULL = "create function nothing() returns trigger language plpgsql as $$ begin return null; end $$;\n"
+
+
+@pytest.mark.parametrize("table, mirror, change, kept", [
+    ("customers", NULL + "create trigger keep before delete on raw_erp.customers for each row execute function "
+     "nothing()", "delete from customers where customer_no = 2", "1 of 1 rows from being deleted"),
+    ("customers", "create rule keep as on delete to raw_erp.customers do instead nothing",
+     "delete from customers where customer_no = 2", "1 of 1 rows from being deleted"),
+    ("customers", NULL + "create trigger keep before update on raw_erp.customers for each row execute function "
+     "nothing()", "update customers set city = 'Köln' where customer_no < 3", "2 of 2 rows from being updated"),
+    ("customers", "create rule keep as on update to raw_erp.customers do instead nothing",
+     "update customers set city = 'Köln' where customer_no = 1", "1 of 1 rows from being updated"),
+    ("customers", NULL + "create trigger keep before insert on raw_erp.customers for each row execute function "
+     "nothing()", "insert into customers values (4, 'Dora', 'Ulm')", "1 of 1 rows from being inserted"),
+    ("customers", "create rule keep as on insert to raw_erp.customers do instead nothing",
+     "delete from customers where customer_no = 2; insert into customers values (4, 'Dora', 'Ulm')",
+     "1 of 1 rows from being inserted"),
+    ("notes", NULL + "create trigger keep before delete on raw_erp.notes for each row execute function nothing()",
+     "delete from notes where txt = 'b'", "1 of 1 rows from being deleted"),
+    ("notes", "create rule keep as on insert to raw_erp.notes do instead nothing",
+     "insert into notes values ('c', 3)", "1 of 1 rows from being inserted"),
+    ("notes", NULL + "create trigger keep before delete on raw_erp.notes for each row execute function nothing()",
+     "delete from notes where txt = 'a'; insert into notes values ('c', 3), ('d', 4)",  # replaced as a whole
+     "3 of 3 rows from being deleted")])
+def test_a_trigger_or_rule_that_keeps_a_row_of_the_mirror_from_changing_stops_the_run_and_nothing_is_published(
+        erp, table, mirror, change, kept):
+    # a shakedown's: the run said ok -1 and the change log got its D, while the row stayed in the mirror
+    key = ' key = ["customer_no"] ' if table == "customers" else ""
+    apply(erp, definition(erp, f'"public.{table}" = {{{key}}}\n'))
+    ok(erp)
+    for statement in mirror.split(";\n"):
+        erp.target(statement)
+    for statement in change.split("; "):
+        erp.source(statement)
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    state = [f"select * from raw_erp.{table}", "select count(*) from _rowvioli.columns__log"] + \
+        ([f"select * from raw_erp.{table}__log"] if table == "customers" else [])
+    before = [rows(erp.target, q) for q in state]
+    assert failed(erp) == KEPT.format(table=table, kept=kept)
+    assert [rows(erp.target, q) for q in state] == before
+    erp.target(f"drop trigger if exists keep on raw_erp.{table}; drop rule if exists keep on raw_erp.{table}")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)
+    assert rows(erp.target, f"select * from raw_erp.{table}") == rows(erp.source, f"select * from {table}")

@@ -1,4 +1,12 @@
 """The reason line from real driver messages, without a database."""
+import datetime
+import decimal
+import ipaddress
+import json
+import uuid
+import zoneinfo
+
+import pyarrow as pa
 import pytest
 
 from rowvioli.reason import missing_value, reason_line
@@ -61,6 +69,20 @@ def test_a_password_of_up_to_three_letters_is_hidden_as_a_word_of_its_own_and_le
         "max_delete_share: *** at '***' and ***@h with xx, permission denied")
     assert reason("no access for de: denied", ["de"]) == "no access for ***: denied"
     assert reason("as ab+, ++ and ++c", ["ab+", "++"]) == "as ***, *** and ***c"  # not only letters: everywhere
+    # a percent escape before it is no part of a word: a URL in a URL, a query string
+    assert reason("url=postgresql%3A%2F%2Fu%3Aab1%40h%2Fdb, next=%2Fx%3Fpw%3Dab1", ["ab1"]) == (
+        "url=postgresql%3A%2F%2Fu%3A***%40h%2Fdb, next=%2Fx%3Fpw%3D***")
+    assert reason("as u%3Aa%2F1%40h", ["a/1", "a%2F1"]) == "as u%3A***%40h"  # encoded, as a longer one
+
+
+def test_a_password_without_a_host_after_it_is_hidden_where_the_driver_quotes_it_as_the_port():
+    from rowvioli.reason import connection_values  # stored by a version that let such a url through
+    values = connection_values({"url": "postgresql://postgres:Secr3tPassX/erp"})
+    assert reason('invalid integer value "Secr3tPassX" for connection option "port"', values) == (
+        'invalid integer value "***" for connection option "port"')
+    for url in ("postgresql://h1:5432,h2:5433/erp", "postgresql://localhost/erp", "postgresql://[::1]:5432/erp",
+                "postgresql://h:/erp"):
+        assert connection_values({"url": url}) == [url]
 
 
 def test_a_password_with_a_line_break_is_scrubbed_before_the_reason_is_cut_there():
@@ -201,6 +223,9 @@ def test_a_long_message_is_cut_after_its_secrets_are_scrubbed_and_in_linear_time
     ('invalid input syntax for type integer: "Anna Example"', 'invalid input syntax for type integer: "***"'),
     ('invalid input syntax for type integer: "Anna Example"\r\nCONTEXT:  COPY t, line 1',  # a driver on Windows
      'invalid input syntax for type integer: "***"'),
+    # a connector's own words in single quotes; a system's path stays (OSError)
+    ("invalid input syntax for type integer: 'Anna Example'", "invalid input syntax for type integer: '***'"),
+    ("[Errno 2] No such file or directory: '/data/in'", "[Errno 2] No such file or directory: '/data/in'"),
     ('permission denied: "pg_class" is a system catalog', 'permission denied: "pg_class" is a system catalog')])
 def test_a_short_message_hides_the_value_it_quotes_and_keeps_a_name(message, said):
     assert reason(message) == said
@@ -218,7 +243,7 @@ VALUES = ['Anna "the boss" Example, ', 'Anna"s ', 'table ""Anna"" ', 'Anna\\"s '
 def test_a_value_whose_closing_quote_is_the_first_character_cut_away_is_hidden(value):
     head = 'value "'  # the cut falls right before the quote that closes the value
     said = reason(head + (value * 1000)[:1000 - len(head)] + '" is out of range for type integer')
-    assert said == 'value "***"', said
+    assert said == 'value "***" is out of range for type integer', said
 
 
 @pytest.mark.parametrize("value", VALUES)
@@ -234,7 +259,7 @@ def test_a_quoted_value_longer_than_the_cut_is_hidden_whole_whatever_quotes_of_i
     # a count of quotes before the cut told whether the cut fell inside the value: a quote of its own broke it
     for pad in range(len(value)):  # the cut after each of its characters
         said = reason(message.format("x" * pad + (value + "IBAN DE02120300000000202051 ") * 40))
-        assert said == message.format("***").partition(" is out")[0], said
+        assert said == message.format("***"), said  # and the words after the value stay
 
 
 @pytest.mark.parametrize("message", ['invalid input syntax for type integer: "{}"', 'value "{}" is out of range for '
@@ -248,7 +273,9 @@ def test_a_quoted_value_longer_than_the_cut_is_hidden_whole_whatever_quotes_of_i
 def test_a_quoted_value_with_a_line_break_is_hidden_whole_though_the_line_kept_ends_inside_it(message, value, around):
     # the first line kept ended inside the value, which VALUE, ending at the line's last quote, did not take
     said = reason(around.replace("{}", message.replace("{}", value)))
-    assert said.removeprefix("ValueError: ") == message.format("***").partition(" is out")[0], said
+    # and the words after it, with the full stop ADBC puts after them
+    assert said.removeprefix("ValueError: ") == message.format("***") + (
+        "." if around.startswith(GET_NEXT) and " is out" in message else ""), said
 
 
 @pytest.mark.parametrize("message, said", [
@@ -283,16 +310,17 @@ ARROW = [("Failed to parse string: '{}' as a scalar of type int64",
 @pytest.mark.parametrize("value", ["SECRET VAL", "O'Brien", 'Anna "x', "' as a scalar of type x", "a: 'b'"])
 @pytest.mark.parametrize("around", ["{}", GET_NEXT + "Invalid: {}" + TRACEBACK + "pyarrow.lib.", "{}\nmore"])
 def test_a_value_in_a_message_of_arrow_or_python_is_hidden_wherever_it_stands(message, said, value, around):
-    # through ADBC a sentence ends in a full stop, which a value at the line's end takes with it
-    assert reason(around.format(message.replace("{}", value))) == said + (
-        "." if "pyarrow" in around and not said.endswith("***") else "")
+    # through ADBC a sentence ends in a full stop, which a value at the line's end takes with it; a type it cut away
+    # may be one of a value given, whose every quoted text is hidden
+    assert reason(around.format(message.replace("{}", value))) == (said.replace("'%Y-%m-%d'", "'***'") + (
+        "." if not said.endswith("***") else "") if "pyarrow" in around else said)
 
 
 @pytest.mark.parametrize("message, said", ARROW)
-def test_a_value_in_a_message_of_arrow_longer_than_the_cut_or_with_a_line_break_is_hidden_from_its_quote(message, said):
+def test_a_value_in_a_message_of_arrow_longer_than_the_cut_or_with_a_line_break_is_hidden_and_the_words_after_stay(
+        message, said):
     for value in ["Anna\nMeier", "Anna\r\nMeier", "O'Brien\nx", "Anna Example, IBAN DE02120300000000202051 " * 40]:
-        assert reason(message.replace("{}", value)) == said.partition("***")[0] + "***" + (
-            "'" if said.partition("***")[0].endswith("'") else ""), value
+        assert reason(message.replace("{}", value)) == said, value
 
 
 @pytest.mark.parametrize("message, said", [
@@ -313,6 +341,51 @@ def test_names_and_a_quoted_text_that_closes_on_the_line_kept_stay_readable(mess
     assert reason(message) == message.partition("\n")[0]
 
 
+# what Python and Arrow raise for a value they were given, which a connector of one's own may let through
+GIVEN = [int, float, decimal.Decimal, datetime.date.fromisoformat, datetime.datetime.fromisoformat,
+         datetime.time.fromisoformat, uuid.UUID, ipaddress.ip_address, ipaddress.IPv4Address, json.loads,
+         zoneinfo.ZoneInfo, {}.__getitem__, lambda v: (v + "\xff").encode("latin-1").decode(),
+         *(lambda v, t=t: pa.array([v]).cast(t) for t in (pa.int64(), pa.float64(), pa.date32(),
+                                                           pa.decimal128(10, 2), pa.timestamp("us")))]
+
+
+def raised(given, value):
+    try:
+        given(value)
+    except Exception as e:
+        return e
+
+
+def through_adbc(e):
+    """The exception as ADBC gives it when a connector raised it while the driver read its batches."""
+    name = type(e).__qualname__ if type(e).__module__ == "builtins" else f"{type(e).__module__}.{type(e).__qualname__}"
+    return RuntimeError(GET_NEXT + f"Unknown error: {e}" + TRACEBACK + f"{name}: {e}")
+
+
+@pytest.mark.parametrize("given", GIVEN)
+@pytest.mark.parametrize("value", [*VALUES, "Anna Secret", "Anna\nSecret", "Anna Secret " * 30])
+def test_no_message_of_python_or_arrow_about_a_value_it_was_given_holds_a_piece_of_it(given, value):
+    if (e := raised(given, value)) is None:
+        return
+    for said in (reason_line([], e, "reading the source"), reason_line([], through_adbc(e), "reading the source")):
+        assert not any(value[i:i + 6] in said for i in range(len(value) - 5)), said
+
+
+@pytest.mark.parametrize("error, said", [
+    (lambda: datetime.date.fromisoformat("Anna Secret"), "Invalid isoformat string: '***'"),
+    (lambda: int("x" * 300), "invalid literal for int() with base 10: '***"),  # Python cut its quote away
+    (lambda: pa.array([1234.5]).cast(pa.int64()), "Float value *** was truncated converting to int64"),
+    (lambda: pa.array([987654]).cast(pa.int16()), "Integer value *** not in range: -32768 to 32767"),
+    (lambda: pa.array([987654], type=pa.int16()), "Value *** too large to fit in C integer type"),
+    (lambda: {}["Anna Secret"], "KeyError: '***'"),
+    (lambda: ipaddress.ip_address("Anna Secret"), "'***' does not appear to be an IPv4 or IPv6 address"),
+    (lambda: zoneinfo.ZoneInfo("Anna Secret"), "ZoneInfoNotFoundError: '***'"),
+    (lambda: datetime.datetime(98765, 1, 1), "year *** is out of range"),
+    (lambda: "Ä".encode("ascii"), "'***' codec can't encode character '***' in position 0: ordinal not in range(128)")])
+def test_a_message_of_python_or_arrow_about_a_value_hides_every_quoted_text_and_the_value_it_counts(error, said):
+    assert reason_line([], raised(lambda _: error(), None), "reading the source") == said
+
+
 def test_a_key_error_is_a_value_the_connection_lacks_only_where_the_connection_lacks_that_key():
     assert missing_value(KeyError("url"), {"host": "x"}, "erp") == (
         "the connection of source erp has no url: it belongs in the source's connection block, which apply stores")
@@ -320,7 +393,8 @@ def test_a_key_error_is_a_value_the_connection_lacks_only_where_the_connection_l
     for error, connection in [(KeyError("url"), {"url": "x"}), (KeyError(1), {}), (KeyError(), {}),
                               (ValueError("url"), {})]:
         assert missing_value(error, connection, "erp") is None
-    assert reason_line([], KeyError("city"), "reading the source", "public.t", "erp") == "'city'"
+    # a value as much as a name: hidden
+    assert reason_line([], KeyError("city"), "reading the source", "public.t", "erp") == "KeyError: '***'"
 
 
 def test_a_drivers_message_shows_a_control_or_format_character_as_a_question_mark():  # psql and a dashboard read it
@@ -348,6 +422,13 @@ def test_a_full_disk_says_the_way_out_and_keeps_the_file_postgres_names():
                                         "disk space.\n"), "publishing")
     assert said == message + (": the target's disk is full: free space there or enlarge it, and the next run tries "
                               "again"), said
+
+
+@pytest.mark.parametrize("e", [OSError(24, "Too many open files"), OSError(24, "Too many open files", "/data/a.csv")])
+def test_a_limit_of_open_files_is_named_with_the_way_to_raise_it(e):
+    assert reason_line([], e, "reading the source").endswith(
+        "Too many open files" + (": '/data/a.csv'" if e.filename else "") + ": a limit of open files stopped the run "
+        "process; raise it (ulimit -n, LimitNOFILE of a systemd unit, a container's nofile ulimit)")
 
 
 def test_a_limit_of_processes_or_threads_is_named_with_the_way_to_raise_it():  # a run process under a pids limit

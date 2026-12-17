@@ -203,7 +203,7 @@ OWNED = ('the history view "raw_erp"."customers__history" is owned by {other}, w
     # C3: a table that inherits from the mirror, which a change of the mirror's columns reaches
     ("create table raw_erp.vip () inherits (raw_erp.customers); alter table raw_erp.vip owner to {other}",
      "must be owner of table vip: the worker's role must own it, or be a member of the role that owns it, to change "
-     "its columns with the mirror's (ALTER TABLE <it> OWNER TO <the worker's role>)"),
+     "its columns with the mirror's (ALTER TABLE <it> OWNER TO \"{worker}\")"),
     # B2: a role the worker's role is a member of that only reads: a lock of the view takes its owner's rights on the
     # change log, and the view would be given back to it
     ("grant {other} to {worker}; alter view raw_erp.customers__history owner to {other}", OWNED)])
@@ -279,7 +279,8 @@ def test_a_lock_the_run_is_refused_fails_at_once_with_its_own_reason_not_after_1
         started = time.monotonic()
         assert erp.run("run", env=env).returncode == 1
         assert time.monotonic() - started < 8
-        assert erp.target("select reason from _rowvioli.runs order by run desc limit 1") == [(OTHERS.format(
+        one = OTHERS.replace("belong to", "belongs to", 1).replace("of their owner", "of its owner")  # a shakedown's
+        assert erp.target("select reason from _rowvioli.runs order by run desc limit 1") == [(one.format(
             names="raw_erp.customers__log", owners=other, worker=worker, way='ALTER TABLE "raw_erp"."customers__log" '
             f'OWNER TO "{worker}"'),)]
     finally:
@@ -380,9 +381,32 @@ def test_a_worker_without_its_rights_on_a_schema_it_did_not_create_is_told_them_
         assert erp.run("run", env=env).returncode == 1
         reason = erp.target("select reason from _rowvioli.runs")[0][0]
         assert reason == ("permission denied for schema raw_erp: the worker's role needs USAGE and CREATE on it (GRANT "
-                          "USAGE, CREATE ON SCHEMA raw_erp TO <the worker's role>)")
-        erp.target(reason.rpartition("(")[2].rstrip(")").replace("<the worker's role>", worker))  # the way out
+                          f'USAGE, CREATE ON SCHEMA "raw_erp" TO "{worker}")')
+        erp.target(reason.rpartition("(")[2].rstrip(")"))  # the way out, as pasted
         erp.target("update _rowvioli.tables set requested_at = now()")
+        assert erp.run("run", env=env).returncode == 0
+    finally:
+        erp.target(f"drop owned by {worker} cascade; drop role {worker}")
+
+
+@pytest.mark.parametrize("lacking, said", [
+    ("GRANT USAGE ON SCHEMA _rowvioli TO {0}", "permission denied for schema _rowvioli: the worker's role lacks a "
+     'right in _rowvioli, as docs/operation.md "The target" lists them: GRANT USAGE ON SCHEMA _rowvioli TO "{0}"'),
+    ("GRANT SELECT, INSERT, UPDATE ON _rowvioli.runs TO {0}", "permission denied for table runs: the worker's role "
+     'lacks a right in _rowvioli, as docs/operation.md "The target" lists them: GRANT SELECT, INSERT, UPDATE ON '
+     '_rowvioli.runs TO "{0}"')])
+def test_a_worker_without_a_right_in_rowvioli_is_given_the_grant_to_paste_with_its_role(erp, lacking, said):
+    db = erp.target("select current_database()")[0][0]
+    worker = f"worker_{db}"
+    try:
+        erp.target(f"create role {worker} login password 'w'")
+        for statement in WORKER.format(worker, db).split(";\n"):
+            if statement != lacking.format(worker):
+                erp.target(statement)
+        env = {"ROWVIOLI_TARGET_URL": erp.target_url.replace("postgres:harness-pw-7@", f"{worker}:w@")}
+        r = erp.run("run", env=env)
+        assert r.returncode == 1 and said.format(worker) in r.stderr, r.stderr
+        erp.target(said.format(worker).rpartition(": ")[2])  # the way out, as pasted
         assert erp.run("run", env=env).returncode == 0
     finally:
         erp.target(f"drop owned by {worker} cascade; drop role {worker}")

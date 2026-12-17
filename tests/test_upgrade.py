@@ -2,6 +2,7 @@
 with this environment's Python and libraries, builds a target with tables that load and tables stuck on each reason
 it stops with; then `init` of this program, and every table loads or stops with its way out, the history before the
 upgrade stays what it was, and old and new program refuse each other's target."""
+import json
 import re
 import subprocess
 import sys
@@ -49,6 +50,11 @@ def released_0_7_0(tmp_path_factory):
 @pytest.fixture(scope="session")
 def released_0_9_3(tmp_path_factory):
     return release(tmp_path_factory, "v0.9.3")
+
+
+@pytest.fixture(scope="session")
+def released_0_10_0(tmp_path_factory):
+    return release(tmp_path_factory, "v0.10.0")
 
 
 def old(rv, released, *args, env=None):
@@ -501,3 +507,36 @@ def test_a_worker_of_0_9_3_left_running_beside_0_10_0_refuses_the_target_init_br
     assert "raw_erp.hosts" in old(rv, released_0_9_3, "status").stdout
     assert [rv.target(q) for q in (shape, "select * from raw_erp.hosts__log order by 1, 4",
                                    "select run, status from _rowvioli.runs order by 1")] == before
+
+
+def test_a_target_of_the_released_0_10_0_is_brought_up_by_init_keeps_its_types_and_view_options_and_0_10_0_refuses_it(
+        rv, released_0_10_0):
+    for args in (["init"], ["key", "new"]):
+        assert old(rv, released_0_10_0, *args).returncode == 0
+    rv.source("create table typed (id int primary key, ip inet, amounts numeric(10,2)[], during tstzrange); "
+              "insert into typed values (1, '10.0.0.1', '{1.50,2.25}', '[2026-01-01,2026-02-01)'), "
+              "(2, null, null, null)")
+    definition(rv, {"typed": '{ key = ["id"] }'})
+    for args in (["apply", "sources"], ["run"]):
+        assert old(rv, released_0_10_0, *args).returncode == 0
+    assert rv.target("select schema_version from _rowvioli.meta") == [(7,)]
+    rv.target("alter view _rowvioli.status set (security_barrier = true)")  # as for a consumer's row-level security
+    shape = """select attname, format_type(atttypid, atttypmod) from pg_attribute
+                where attrelid = 'raw_erp.typed'::regclass and attnum > 0 and not attisdropped order by attnum"""
+    typed = rv.target(shape)
+    assert ("ip", "inet") in typed and ("amounts", "numeric(10,2)[]") in typed, typed
+    r = rv.run("init")
+    assert r.returncode == 0 and r.stdout == (f"the schema _rowvioli is brought from version 7 to {SCHEMA_VERSION}\n"
+                                              "the schema _rowvioli is ready in the target\n"), r.stdout + r.stderr
+    assert rv.target("select schema_version from _rowvioli.meta") == [(SCHEMA_VERSION,)]
+    assert rv.target("select reloptions from pg_class where oid = '_rowvioli.status'::regclass") == [
+        (["security_barrier=true"],)]
+    rv.target("update _rowvioli.tables set requested_at = now()")
+    r = rv.run("run")
+    assert json.loads(r.stdout)["tables"] == {
+        "raw_erp.typed": {"status": "ok", "inserted": 0, "updated": 0, "deleted": 0}}, r.stderr
+    assert rv.target(shape) == typed
+    r = old(rv, released_0_10_0, "run")
+    assert r.returncode == 1 and r.stderr.strip().endswith(
+        f"the target has schema version {SCHEMA_VERSION}, this program works with version 7"), r.stdout + r.stderr
+    assert "raw_erp.typed" in old(rv, released_0_10_0, "status").stdout  # status reads it

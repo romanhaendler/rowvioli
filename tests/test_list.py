@@ -207,3 +207,25 @@ def test_a_postgres_source_written_as_keywords_and_values_fails_list_and_apply_w
     for command in (["list", "erp"], ["apply", "sources"]):  # apply took it, and every run refused it
         r = ready.run(*command, env={"PW": "se cret"})
         assert r.returncode == 1 and r.stderr == "erp.toml: erp: connection.url: " + URL_ONLY + "\n", r.stderr
+
+
+def test_list_for_postgres_writes_a_name_with_a_dot_in_double_quotes_and_it_loads(ready):
+    # a shakedown's: hv.v1.2, as list showed it, failed every run with "SQLSTATE 0A000 in the source"
+    ready.source('create schema hv; create table hv."v1.2" (id int primary key); insert into hv."v1.2" values (1)')
+    env = {"ERP_URL": ready.source_url}
+    file = source(ready, "erp", "postgres", 'url = "$ERP_URL"')
+    r = ready.run("list", "erp", env=env)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == '"hv.\\"v1.2\\"" = { key = ["id"] }\n'
+    assert paste_apply_run(ready, file, r.stdout, env) == {"raw_erp.v1.2": 1}
+    file.write_text(file.read_text().replace('\\"', ""))
+    assert ready.run("apply", "sources", env=env).returncode == 0
+    r = ready.run("run")
+    assert json.loads(r.stdout)["tables"]["raw_erp.2"]["reason"] == (
+        'hv.v1.2 names another database; a part that holds a dot is written in double quotes, as rowvioli list '
+        'writes it: hv."v1.2"')
+    # database.schema.table of the source's own database reads as ever
+    db = ready.source("select current_database()")[0][0]
+    file.write_text(file.read_text().replace('"hv.v1.2"', f'"{db}.hv.\\"v1.2\\""'))
+    assert ready.run("apply", "sources", env=env).returncode == 0, file.read_text()
+    assert json.loads(ready.run("run").stdout)["tables"]["raw_erp.v1.2"]["status"] == "ok"

@@ -29,7 +29,16 @@ from .target import CLAIMABLE, UNBOUNDED, literal, quote, sql
 
 TABLE = """SELECT t.id, s.name AS source, s.type, s.connection, s.key_id, t.source_table, t.target_schema AS schema,
                   t.target_table AS "table", t.key, t.log, t.max_seconds, (s.options || t.options)::text AS options,
-                  t.max_delete_share::float8 AS max_delete_share, t.loaded_at IS NOT NULL AS loaded
+                  t.max_delete_share::float8 AS max_delete_share, t.loaded_at IS NOT NULL AS loaded,
+                  (SELECT CASE WHEN c.relispartition
+                               THEN 'a partition of ' || (SELECT inhparent::regclass FROM pg_inherits
+                                                           WHERE inhrelid = c.oid)
+                               ELSE CASE c.relkind WHEN 'v' THEN 'a view' WHEN 'm' THEN 'a materialized view'
+                                    WHEN 'p' THEN 'a partitioned table' WHEN 'f' THEN 'a foreign table'
+                                    WHEN 'S' THEN 'a sequence' WHEN 'c' THEN 'a composite type'
+                                    WHEN 'i' THEN 'an index' WHEN 'I' THEN 'an index' END END
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace  -- no right on the schema needed
+                    WHERE n.nspname = t.target_schema AND c.relname = t.target_table) AS kind
              FROM _rowvioli.tables t JOIN _rowvioli.sources s ON s.name = t.source WHERE t.id = $1"""
 
 # the columns of a table by name and type as Postgres shows them; none for a table that does not exist
@@ -92,6 +101,9 @@ def claim(conn, worker, source, table, since=""):
 
 def load(conn, t):
     """Steps 2 to 6. Raises with the reason when the run fails."""
+    if t["kind"]:  # what the claim found at the mirror's name, which no statement of a run fits
+        raise Exception(f"{t['name']} is {t['kind']}, where the mirror is to be a table of its own, which rowvioli "
+                        "creates or takes over: give the table another target_table")
     t["step"] = "reading the source"
     try:
         rows_read = stage(conn, t)
@@ -128,10 +140,8 @@ def load(conn, t):
         t["long"] = (f"writing a row of the change log for every row of {t['name']} that had a value in "
                      f"{' and '.join(plan['gone'])}; raise max_seconds once, until a run has written them")
     with long(t["long"]):
-        # a first load has nothing to compare with. Without a key: compared by the copies of its rows, unless a widened
-        # column rewrites the mirror and moves them
-        counts = diff(conn, t, staged, mirror, plan) if mirror and (t["key"] or not plan["key"] and not plan["widen"]) \
-            else None
+        # a first load has nothing to compare with. Without a key: compared by the copies of its rows
+        counts = diff(conn, t, staged, mirror, plan) if mirror and (t["key"] or not plan["key"]) else None
     if t.get("taken") and not (t["key"] and t["log"]) and (counts["deleted"] or counts["updated"]) \
             and t["max_delete_share"] < 1:  # decision 54, item 11
         raise Exception(f"{t['name']} exists and rowvioli has not published it, and without a change log its first run "
@@ -142,13 +152,20 @@ def load(conn, t):
         # the mirror's rows, from a diff where one ran: under another key its D rows are all of them
         before = rows_read - counts["inserted"] + counts["deleted"] if counts else \
             sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']}")[0][0]
+        t["before"] = before
         # without a key or under another key the mirror may be replaced as a whole: only its shrinkage counts
         gone = counts["deleted"] if t["key"] and not replaced else before - rows_read
         if gone > 0 and gone / before > t["max_delete_share"]:
-            raise Exception(f"{round(100 * gone / before)} % of the rows would be deleted, more than max_delete_share "
-                            f"= {t['max_delete_share']} allows: the source table may have been replaced or emptied; if "
-                            "so, max_delete_share = 1.0 on the table lets one run through")
-        if not t["key"] and counts and counts["deleted"] * 2 > before:  # more than half goes: one delete is cheaper
+            share = f"{round(100 * gone / before)} % would be deleted, more than max_delete_share = " \
+                    f"{t['max_delete_share']} allows"
+            # a table taken over, perhaps by a mistyped target_table: said first, before the share is raised
+            raise Exception((f"{t['name']} exists, rowvioli has not published it and it holds {before} rows, of which "
+                             f"{share}: check that target_table names the table meant" if t.get("taken") else
+                             f"{share.replace(' %', ' % of the rows', 1)}: the source table may have been replaced or "
+                             "emptied") + "; if so, max_delete_share = 1.0 on the table lets one run through")
+        # more than half goes: one delete is cheaper; or a widened column rewrites the mirror, which moves the copies
+        # the diff found by their place, so that only a run that deletes none keeps its rows where they are
+        if not t["key"] and counts and (counts["deleted"] * 2 > before or plan["widen"] and counts["deleted"]):
             counts = None
     t["step"] = "publishing"
     t["tries"] = time.monotonic() + 10  # decision 54: lock() and every wait after it, for up to ten seconds
@@ -166,6 +183,16 @@ def load(conn, t):
                                 "_rowvioli.tables while apply ran), and it stayed in use for 10 s of tries, so the run "
                                 "did not wait for it: nothing was published, the next run tries again") from None
             time.sleep(0.1)
+
+
+def held(t, short):
+    """Fails the run where a consumer's trigger or rule on the mirror kept rows of it from changing, which Postgres
+    does without a word (a BEFORE trigger that returns NULL, a rule DO INSTEAD): `short`, (what, rows kept, rows the run
+    changed). Before COMMIT, so nothing is published."""
+    if said := [f"{n} of {of} rows from being {what}" for what, n, of in short if n]:
+        raise Exception(f"a trigger or rule on the mirror {t['name']} kept {' and '.join(said)}, so the mirror "
+                        "would differ from the source; nothing was published: drop it or disable it, and the next run "
+                        "goes on")
 
 
 def acting(stated, had, delivered, logged):
@@ -207,21 +234,25 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                 OR id = $3 AND to_regclass(format('%I.%I', target_schema, target_table)) IS NULL LIMIT 1""",
                                                                   [t["schema"], t["table"], t["id"]]):
         primary = [k for (k,) in sql(conn, PRIMARY_KEY, [t["mirror"]])]
+        # whose rows a read of the table shows, and the run, which reads ONLY the mirror, neither logs nor compares
+        [(children, count)] = sql(conn, "SELECT string_agg(inhrelid::regclass::text, ', ' ORDER BY 1), count(*) "
+                                        "FROM pg_inherits WHERE inhparent = $1::regclass", [t["mirror"]])
         narrow = misfits(conn, [(t["mirror"], n, had[n]) for n, type in staged if n in had and had[n] != type
                                 and family(had[n]) == family(type) and wider(had[n], type) != had[n]])
         differ = [f"column {n} is not in the source" for n in had if n not in types] \
-            + [f"column {n} of the source is not in it" for n in types if n not in had] \
+            + [f"column {n} of the source, {types[n]}, is not in it" for n in types if n not in had] \
             + [f"column {n} is {had[n]} there and {types[n]} in the source" for n in had
                if n in types and family(had[n]) != family(types[n])] \
             + [f"column {n} is {had[n]} there, which a value of the source's {types[n]} does not fit"
                for _, n, _ in narrow] \
             + ["its primary key is {}, the table's key {}".format(
-                *(f"({', '.join(k)})" if k else "none" for k in (primary, key)))] * (set(primary) != set(key))
+                *(f"({', '.join(k)})" if k else "none" for k in (primary, key)))] * (set(primary) != set(key)) \
+            + [f"{children} inherit{'s' if count == 1 else ''} from it"] * bool(count)
         if differ:
             raise Exception(f"{t['name']} exists and rowvioli has not published it, which takes such a table over "
-                            "only where its columns, their types and its primary key are those of the source, and "
-                            f"changes none of them; here {', '.join(differ)}: make them the source's, or give the "
-                            "table another target_table")
+                            "only where its columns, their types and its primary key are those of the source and no "
+                            "table inherits from it, and changes none of them; here "
+                            f"{', '.join(differ)}: make them the source's, or give the table another target_table")
         t["taken"] = True  # its rows change only where a change log keeps them (decision 54, item 11)
     if mirror:  # before the first statement on its rows
         owned(conn, t, False)
@@ -685,7 +716,7 @@ def casts(conn, table, columns, key=()):
         [row] = sql(conn, f"SELECT {', '.join(unchanged(n, type) for n, type in columns)} FROM ONLY {table}")
         return [c for c, same in zip(columns, row) if same]
     except Exception as e:  # data_exception, or a text search's syntax_error: a value that is none of it
-        if not ((state := getattr(e, "sqlstate", None) or "").startswith("22") or state == "42601"):
+        if not unfit(e):
             raise
         return [] if len(columns) == 1 else [c for column in columns for c in casts(conn, table, [column], key)]
 
@@ -694,10 +725,19 @@ def misfits(conn, columns):
     """The (table, column, type) of `columns` with a staged value that the type would change, in one scan."""
     if not columns:
         return []
-    changed = [f"bool_or({quote(name)}::{type} IS DISTINCT FROM {quote(name)})" for _, name, type in columns]
+    def differs(name, type):
+        # a value out of the range of an integer or a numeric(p,s) asked for first, without an error, which would go
+        # to the target's server log at every run until the column widened (an oid of 0.9.3's integer column)
+        n, bits, m = quote(name), {"smallint": 15, "integer": 31, "bigint": 63}.get(type), \
+            re.fullmatch(r"numeric\((\d+),(-?\d+)\)", type)
+        fits = f"round({n}::numeric) BETWEEN {-2 ** bits} AND {2 ** bits - 1}" if bits else \
+            f"({n}::numeric = 'NaN' OR abs(round({n}::numeric, {m[2]})) < 1e{int(m[1]) - int(m[2])})" if m else None
+        changes = f"{n}::{type} IS DISTINCT FROM {n}"
+        return f"bool_or(CASE WHEN ({fits}) IS FALSE THEN true ELSE {changes} END)" if fits else f"bool_or({changes})"
+    changed = [differs(name, type) for _, name, type in columns]
     try:
         [row] = sql(conn, f"SELECT {', '.join(changed)} FROM _stage")
-    except Exception as e:  # a value too large for the type raises instead; column by column finds which
+    except Exception as e:  # a value too large for another type raises instead; column by column finds which
         if getattr(e, "sqlstate", None) != "22003":  # numeric_value_out_of_range
             raise
         return columns if len(columns) == 1 else [c for column in columns for c in misfits(conn, [column])]
@@ -819,23 +859,7 @@ def stage(conn, t):
         [f"ALTER {quote(n)} TYPE {type} USING {quote(n)}::{type}" for n, type in typed.items()]
     t["step"] = "staging the rows"  # the target casts, not the source
     if altered:
-        try:
-            sql(conn, "ALTER TABLE _stage " + ", ".join(altered))
-        except Exception as e:
-            if lost(e):
-                raise
-            # Postgres names no column, and its message may hold the value; not only class 22: a cast to tsquery
-            # raises 42601, to regclass 42P01
-            for n, type in typed.items():
-                try:
-                    sql(conn, f"SELECT count({quote(n)}::{type}) FROM _stage")
-                except Exception as e:
-                    if lost(e):
-                        raise
-                    raise Exception(f"{t['source_table']}: column {n} has a value that the target does not cast to "
-                                    f"{type}, the type the connector gives it (SQLSTATE {getattr(e, 'sqlstate', None)})"
-                                    "; cast it to text in a view of the source") from None
-            raise
+        cast_staged(conn, t, altered, typed)
     if infinite:  # typed literals: the target's DateStyle and TimeZone cannot change them
         literal = {n: f"{type} '294247-01-10 04:00:54.775807+00'" for n, type in staged if n in infinite}
         sql(conn, "UPDATE _stage SET " + ", ".join(
@@ -857,6 +881,42 @@ def regtype(conn, type):
         if not getattr(e, "sqlstate", None):
             raise
         return False
+
+
+def unfit(e):
+    """Whether Postgres refused a value for its type: class 22, and a cast to tsquery's 42601, to tsvector's 54000 (a
+    word too long), to regclass's 42602 and 42P01. Not a cancel, a timeout or a lost connection, which say nothing of
+    a value."""
+    state = getattr(e, "sqlstate", None) or ""
+    return state.startswith("22") or state in ("42601", "54000", "42602", "42P01")
+
+
+def cast_staged(conn, t, altered, typed):
+    """The staging table's columns `altered` in one ALTER, so it is rewritten once. Where a value of a column the
+    connector types does not cast, Postgres names no column and its message may hold the value, which goes to the
+    target's server log too: from Postgres 16 every typed column is asked first, in one scan, so that nothing raises;
+    before, each is probed after the ALTER failed, and the first that fails is named."""
+    def refused(n, type, state=""):
+        return Exception(f"{t['source_table']}: column {n} has a value that the target does not cast to {type}, the "
+                         f"type the connector gives it{state}; cast it to text in a view of the source")
+    if typed and sql(conn, "SELECT current_setting('server_version_num')::int >= 160000")[0][0]:
+        valid = sql(conn, "SELECT " + ", ".join(f"bool_and(pg_input_is_valid({quote(n)}::text, {literal(type)})) "
+                                                "IS NOT FALSE" for n, type in typed.items()) + " FROM _stage")[0]
+        if bad := [(n, type) for (n, type), fits in zip(typed.items(), valid) if not fits]:
+            raise refused(*bad[0])
+    try:
+        sql(conn, "ALTER TABLE _stage " + ", ".join(altered))
+    except Exception as e:
+        if not unfit(e):
+            raise
+        for n, type in typed.items():
+            try:
+                sql(conn, f"SELECT count({quote(n)}::{type}) FROM _stage")
+            except Exception as e:
+                if not unfit(e):
+                    raise
+                raise refused(n, type, f" (SQLSTATE {getattr(e, 'sqlstate', None)})") from None
+        raise
 
 
 def comparable(conn, type):
@@ -1100,8 +1160,8 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         on = " AND ".join(f"d.{quote(k)} = m.{quote(k)}" for k in t["key"])
         # a row that differs only in a column that went keeps its place in the mirror (story 5)
         kept = f" AND ROW({diffs}) IS DISTINCT FROM ROW({mirrors})" if plan["gone"] else ""
-        if counts["deleted"]:
-            sql(conn, f"DELETE FROM ONLY {t['mirror']} m USING _diff d WHERE d._op = 'D' AND {on}")
+        deleted = rowcount(conn, f"DELETE FROM ONLY {t['mirror']} m USING _diff d WHERE d._op = 'D' AND {on}") \
+            if counts["deleted"] else 0
         # an update in place: as a delete and an insert, a consumer's foreign key onto the mirror refused it, or
         # cascaded the delete to its rows (ticket 17)
         values = ", ".join(f"{quote(c)} = d.{quote(c)}" for c, _ in staged)
@@ -1115,6 +1175,15 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
             f"m WHERE {on})"
         inserted = rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff d WHERE _op = 'I'"
                                   f"{lost}") if counts["inserted"] or lost else 0
+        # fewer rows than the diff's: a row a person deleted while the run compared, a U that differs only in a column
+        # that went, or a consumer's trigger or rule that kept it, which the diff's rows the mirror does not show tell
+        if deleted < counts["deleted"] or updated + inserted < counts["updated"] + counts["inserted"]:
+            first = quote(t["key"][0])
+            missed = dict(sql(conn, f"""SELECT d._op, count(*) FROM _diff d LEFT JOIN ONLY {t['mirror']} m ON {on}
+                                         WHERE CASE d._op WHEN 'D' THEN m.{first} IS NOT NULL ELSE m.{first} IS NULL
+                                               OR ROW({diffs}) IS DISTINCT FROM ROW({mirrors}) END GROUP BY 1"""))
+            held(t, [("deleted", missed.get("D"), counts["deleted"]), ("updated", missed.get("U"), counts["updated"]),
+                     ("inserted", missed.get("I"), counts["inserted"])])
         # the counts are the mirror's: a U only the change log gets, for a column that went, updates no row of it
         counts = {**counts, "updated": updated + inserted - counts["inserted"]}
     elif not t["key"] and counts:  # the copies the diff named, each by its place in the mirror, checked by its values
@@ -1125,25 +1194,30 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
             # database's large random_page_cost (the session has enable_tidscan and enable_nestloop on, target)
             for setting in ("enable_hashjoin = off", "enable_mergejoin = off", "random_page_cost = 4"):
                 sql(conn, f"SET LOCAL {setting}")
-            deleted = rowcount(conn, f"""DELETE FROM ONLY {t['mirror']} m USING
-                (SELECT {names}, unnest({ctids}[1:(-{n})::int]) AS {ctid} FROM _diff WHERE {n} < 0) d
-                 WHERE m.ctid = d.{ctid} AND ROW({mirrors}) IS NOT DISTINCT FROM ROW({diffs})""")
+            copies = f"""(SELECT {names}, unnest({ctids}[1:(-{n})::int]) AS {ctid} FROM _diff WHERE {n} < 0) d
+                 WHERE m.ctid = d.{ctid} AND ROW({mirrors}) IS NOT DISTINCT FROM ROW({diffs})"""
+            deleted = rowcount(conn, f"DELETE FROM ONLY {t['mirror']} m USING {copies}")
             # the insert, a consumer's trigger and the deferred checks plan as ever: with the session's pins (target),
             # which RESET would leave for the database's, and with the database's random_page_cost, a tuning
             sql(conn, "SET LOCAL enable_hashjoin = on")
             sql(conn, "SET LOCAL enable_mergejoin = on")
             sql(conn, "RESET random_page_cost")
-        if deleted != counts["deleted"]:
+        if deleted != counts["deleted"]:  # the copies still there a consumer's trigger or rule kept
+            held(t, [("deleted", sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']} m, {copies}")[0][0],
+                      counts["deleted"])])
             raise Exception(f"the mirror of {t['name']} was changed or rewritten while this run compared; nothing "
                             "was published, the next run compares again")
-        if counts["inserted"]:
-            sql(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series(1, {n}) AS "
-                      f"_g({i}) WHERE {n} > 0")
+        inserted = rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series("
+                                  f"1, {n}) AS _g({i}) WHERE {n} > 0") if counts["inserted"] else 0
+        held(t, [("inserted", counts["inserted"] - inserted, counts["inserted"])])
     else:  # replaced as a whole (decision 54): a first run, a widened column, more than half gone without a key, or
         # under another key
         deleted = 0 if new else rowcount(conn, f"DELETE FROM ONLY {t['mirror']}")
+        if not new and deleted < t["before"]:  # fewer than load() counted: a trigger or rule kept those still there
+            held(t, [("deleted", sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']}")[0][0], t["before"])])
         counts = {"inserted": rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _stage")
                   if rows_read else 0, "updated": 0, "deleted": deleted}
+        held(t, [("inserted", rows_read - counts["inserted"], rows_read)])
     # once the old rows are gone, which may hold the new key twice; a new mirror's after its rows, which is faster
     if t["key"] and (new or plan["key"]):
         primary = ", ".join(quote(k) for k in t["key"])
@@ -1219,9 +1293,11 @@ def owned(conn, t, change):
                                 bool(t["key"])])
     if any(kind == "TABLE" and (change or lacks) for kind, *_, lacks in others):
         names, me = [f"{schema}.{name}" for _, schema, name, *_ in others], others[0][4]
-        raise Exception(f"{' and '.join([', '.join(names[:-1]), names[-1]] if names[1:] else names)} belong to "
+        raise Exception(f"{' and '.join([', '.join(names[:-1]), names[-1]] if names[1:] else names)} "
+                        f"{'belong' if names[1:] else 'belongs'} to "
                         f"{' and '.join(dict.fromkeys(owner for *_, owner, _, _ in others))}, whose member the "
-                        f"worker's role {me} is not, and a run needs the rights of their owner: the mirror, its change "
+                        f"worker's role {me} is not, and a run needs the rights of {'their' if names[1:] else 'its'} "
+                        "owner: the mirror, its change "
                         "log and its history view must belong to the worker's role, or to one it is a member of: "
                         + "; ".join(f"ALTER {kind} {quote(schema)}.{quote(name)} OWNER TO {pasted(me)}"
                                     for kind, schema, name, *_ in others))
