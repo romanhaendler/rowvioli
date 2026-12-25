@@ -197,6 +197,11 @@ def read(directory, env=None, only=None):
                 times = {k: t.get(k, s.get(k)) for k in ("at", "timezone")}
                 if times["at"] and not times["timezone"]:
                     raise SystemExit(f"{spot}: at needs a timezone, from the table or the source")
+                if changed_at and times["at"] is None:  # decision 64: a deletion nobody will see is said, not found out
+                    raise SystemExit(f"{spot}: changed_at needs at, since a row the source deleted leaves the mirror only "
+                                     'when the whole table is read: at = ["02:00"] with a timezone reads it whole every '
+                                     "night; at = [] says that the source deletes none, or that somebody asks for the "
+                                     f"whole read (rowvioli run {name} {table})")
                 keep = t.get("log_keep", s.get("log_keep"))  # story 37: a setting without effect is a mistake
                 if keep is not None and not (key and t.get("log", s.get("log", DEFAULTS["log"]))):
                     raise SystemExit(f"{spot}: log_keep has no effect: the table keeps no change log, since "

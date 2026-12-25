@@ -994,6 +994,21 @@ What holds for the target as a whole has a file of its own, `rowvioli.toml` in t
 
 **Evidence.** `tests/test_status.py`, `tests/test_old_runs.py`, `tests/test_project_settings.py`, `tests/test_columns_go_and_come.py`. One worker, five tables of 2,000 rows, 55 s: with `5s`, `10s` and `20s` the oldest mirror was 3.2, 7.2 and 13.8 s old, in 20, 9 and 5 runs; with `1s` and `3s` below a second, in 192 and 161.
 
+## 64. `changed_at` says when the whole table is read
+
+**Decision.** `apply` refuses a table with `changed_at` where neither the table nor its source says `at`. A load time is one answer, `at = []` the other: the source deletes no rows, or somebody asks for the whole read.
+
+**Why.** Only a whole read finds a row the source deleted (decision 61). Without a load time the mirror kept such rows for good, with the status `ok`, and nothing but the documents said so. The shakedown's beginner fell for it: the test by hand, `rowvioli run erp`, is a whole read, so the deletions seemed to arrive.
+
+**Price.** One more word for a table that only grows. A definition of 0.11.0 with `changed_at` and no `at` is refused at its next `apply`; what is in the target already loads on.
+
+**Rejected.**
+- *A load time for every such table.* A table that only grows would be read whole every night for nothing, and one whose whole read another system asks for would be read twice.
+- *A load time by default.* It needs a time zone, which nobody may guess (decision 36), and a large read that nobody ordered.
+- *A warning.* `apply` runs in a pipeline, whose green output nobody reads.
+
+**Evidence.** `tests/test_changed_at.py`; `.scratch/shakedown/eighteenth-run.md`, host C.
+
 ## Corrections after the prototype
 
 | Point | Before | Now |
