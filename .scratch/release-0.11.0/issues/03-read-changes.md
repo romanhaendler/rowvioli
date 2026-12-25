@@ -1,6 +1,6 @@
 # A run reads what changed
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 02
 
 The run's side of the spec: when it reads the whole, from when it reads, the way back to the whole read when the

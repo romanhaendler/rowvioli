@@ -1,6 +1,7 @@
 """The odbc connector: expects `string`, an ODBC connection string, and knows no option; reads the whole table through arrow-odbc as a
 stream of batches whose schema follows the driver's column descriptions. The driver is installed by the operator."""
 import re
+from datetime import datetime
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -20,13 +21,23 @@ driver_version = version("arrow-odbc")
 PLAIN = re.compile(r"\w+(\.\w+)*")
 
 
-def read(connection, table, options):
+def read_changes(connection, table, options, column, since):
+    """`since` in ODBC's own notation, which every driver translates, cut to the second, which only reads more. A
+    moment with a zone in UTC, as arrow-odbc delivers one."""
+    if not re.fullmatch(r"\w+", column):
+        raise Exception(f"{table}: the odbc connector reads what changed by a column whose name is letters, digits and "
+                        f"underscores, not {column}: name it so in a view of the source")
+    moment = f"{{ts '{since:%Y-%m-%d %H:%M:%S}'}}" if isinstance(since, datetime) else f"{{d '{since}'}}"
+    return read(connection, table, options, f" WHERE {column} >= {moment} OR {column} IS NULL")
+
+
+def read(connection, table, options, where=""):
     known_options("odbc", table, options)
     if not PLAIN.fullmatch(table):
         raise Exception(f"{table}: an odbc table name is dotted parts of letters, digits and underscores")
     # shortcut: 1 MiB per text or binary value, a longer one fails the run; when sources hold more, add an option
     reader = arrow_odbc.read_arrow_batches_from_odbc(
-        "SELECT * FROM " + table, connection["string"], max_bytes_per_batch=16 * 2**20, max_text_size=2**20,
+        "SELECT * FROM " + table + where, connection["string"], max_bytes_per_batch=16 * 2**20, max_text_size=2**20,
         max_binary_size=2**20, map_schema=read_as).into_pyarrow_record_batch_reader()
     back = {i: pa.type_for_alias(f.metadata[AS].decode())
             for i, f in enumerate(reader.schema) if AS in (f.metadata or {})}

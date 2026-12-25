@@ -5,7 +5,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ..contract import INFINITY, TYPE, known_options, version
-from ..target import quote, sql, unquoted
+from ..target import literal, quote, sql, unquoted
 
 # the reader's version, so that columns another one delivers are recorded as by = reader (decision 54)
 driver_version = version("adbc-driver-postgresql")
@@ -75,7 +75,13 @@ def _name(table):
     return ".".join(quote(p) for p in parts)
 
 
-def read(connection, table, options):
+def read_changes(connection, table, options, column, since):
+    """`since` as ISO text with its offset, which the column's own type reads (a date, a timestamp or a timestamptz)."""
+    return read(connection, table, options, f" WHERE {quote(column)} >= {literal(since.isoformat())} "
+                                            f"OR {quote(column)} IS NULL")
+
+
+def read(connection, table, options, where=""):
     known_options("postgres", table, options)
     conn = _connect(connection["url"])
     name = _name(table)
@@ -101,7 +107,7 @@ def read(connection, table, options):
                                                            else quote(n) for n, (array, type, _) in catalogue.items())
                                      + " FROM " + name)
     read_as = [_read_as(f, *catalogue[f.name]) for f in fields]
-    cur.execute(f"SELECT {', '.join(column for column, _ in read_as)} FROM {name}")
+    cur.execute(f"SELECT {', '.join(column for column, _ in read_as)} FROM {name}{where}")
     # the driver manager's own reader: an error while rows arrive keeps Postgres's SQLSTATE and fields, which decide
     # what of its message a reason shows (decision 54, item 8); fetch_record_batch() gives Arrow's, with the text alone,
     # which a reason would show. A private attribute: pyproject.toml keeps the driver manager below 2

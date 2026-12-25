@@ -30,6 +30,14 @@ from .target import CLAIMABLE, UNBOUNDED, literal, quote, sql
 TABLE = """SELECT t.id, s.name AS source, s.type, s.connection, s.key_id, t.source_table, t.target_schema AS schema,
                   t.target_table AS "table", t.key, t.log, t.max_seconds, (s.options || t.options)::text AS options,
                   t.max_delete_share::float8 AS max_delete_share, t.loaded_at IS NOT NULL AS loaded,
+                  t.changed_at, t.read_at,
+                  -- decision 61: asked for since the last whole read began, by a request or a load time, of which the
+                  -- last is today's or yesterday's; or never read whole as the definition says now
+                  t.whole_at IS NULL OR coalesce(t.requested_at > t.whole_at, false) OR EXISTS (
+                      SELECT FROM unnest(t.at) a, generate_series(-1, 0) day,
+                             LATERAL (SELECT ((now() AT TIME ZONE t.timezone)::date + day + a)
+                                             AT TIME ZONE t.timezone AS instant) c
+                       WHERE c.instant > t.whole_at AND c.instant <= now()) AS whole,
                   (SELECT CASE c.relkind WHEN 'v' THEN 'a view' WHEN 'm' THEN 'a materialized view'
                                WHEN 'p' THEN 'a partitioned table' WHEN 'f' THEN 'a foreign table'
                                WHEN 'S' THEN 'a sequence' WHEN 'c' THEN 'a composite type'
@@ -138,6 +146,7 @@ def load(conn, t):
                            "the change log would lose the rows of every run"))
         raise Exception("; ".join(said) + f": drop {'them' if rules[1:] else 'it'}, and the next run goes on: "
                         + "; ".join(f"DROP RULE {pasted(r)} ON {quote(t['schema'])}.{quote(d)}" for d, r in rules))
+    t["since"] = since(conn, t)
     t["step"] = "reading the source"
     try:
         rows_read = stage(conn, t)
@@ -147,6 +156,10 @@ def load(conn, t):
         raise
     t["step"] = "checking the data"
     delivered = staged = sql(conn, COLUMNS, ["pg_temp._stage"])
+    if t["changed_at"] and not CHANGED_AT.fullmatch(type := dict(staged).get(t["changed_at"], "")):
+        raise Exception(f"changed_at names {t['changed_at']}, " + (
+            f"which has the type {type}: name a column of type date, timestamp or timestamptz" if type else
+            f"which table {t['source_table']} has not: name one of its columns: {', '.join(dict(staged))}"))
     mirror = sql(conn, COLUMNS, [t["mirror"]])  # empty before the first run
     log_columns = sql(conn, COLUMNS, [t["log_table"]])
     # decision 54: a connector whose catalog is its data (a file) has no column that goes; one its data lack this run
@@ -162,6 +175,12 @@ def load(conn, t):
         staged = sql(conn, COLUMNS, ["pg_temp._stage"])
     plan = check(conn, t, staged, mirror, log_columns, renamed)
     staged, plan["widen"], plan["followed"] = fit(conn, t, staged, mirror, log_columns, plan["renamed"], plan["cast"])
+    if t["since"] and (dict(staged).keys() != dict(mirror).keys()
+                       or any(v for k, v in plan.items() if k != "closed")):
+        # what this run would do to columns or key is of every row, and it has read some
+        sql(conn, "DROP TABLE _stage")
+        t["whole"] = True
+        return load(conn, t)
     t["step"] = "comparing with the mirror"
     # decision 54: the steps that write a row per row, named to the worker in case they outlast max_seconds
     replaced = plan["key"].get("by") == "definition"
@@ -182,7 +201,7 @@ def load(conn, t):
                         f"would lose rows it changes: {counts['deleted']} of its rows the source lacks and "
                         f"{counts['updated']} differ from the source's; max_delete_share = 1.0 on the table lets one "
                         "run through, or give the table another target_table")
-    if mirror:  # a broken source must not empty the mirror in a perfectly consistent way (decision 18)
+    if mirror and not t["since"]:  # a broken source must not empty the mirror in a perfectly consistent way (decision 18)
         # the mirror's rows, from a diff where one ran: under another key its D rows are all of them
         before = rows_read - counts["inserted"] + counts["deleted"] if counts else \
             sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']}")[0][0]
@@ -217,6 +236,26 @@ def load(conn, t):
                                 "_rowvioli.tables while apply ran), and it stayed in use for 10 s of tries, so the run "
                                 "did not wait for it: nothing was published, the next run tries again") from None
             time.sleep(0.1)
+
+
+# the types of a changed_at, as format_type writes them
+CHANGED_AT = re.compile(r"date|timestamp(\(\d\))? with(out)? time zone")
+
+
+def since(conn, t):
+    """Decision 61: the moment from which a run reads what changed: the newest changed_at of the mirror less one hour,
+    for a transaction of the source that stamped its rows before it committed, and for the hour a local time repeats in
+    autumn. None to read the whole table: asked for, or a mirror that says no such moment."""
+    if not t["changed_at"] or t["whole"]:
+        return None
+    column, type = quote(t["changed_at"]), dict(sql(conn, COLUMNS, [t["mirror"]])).get(t["changed_at"], "")
+    if not CHANGED_AT.fullmatch(type):
+        return None
+    # a moment after the last read is none the mirror can go by: one row dated 2099 would end the reading of changes. A
+    # local time may be 14 hours ahead of UTC. The first years are left to a whole read: Python and ODBC have none BC
+    last = "$1" if type.endswith("with time zone") else "($1 AT TIME ZONE 'UTC' + interval '14 hours')"
+    return sql(conn, f"SELECT (max({column}) - interval '1 hour')::{type} FROM ONLY {t['mirror']} "
+                     f"WHERE {column} BETWEEN '0002-01-01' AND {last}", [t["read_at"]])[0][0]
 
 
 def held(conn, t, short, log=False):
@@ -813,7 +852,11 @@ def stage(conn, t):
     if version is not None and not (isinstance(version, str) and len(version) <= 200 and not CONTROL.search(version)):
         raise Exception(f'connector "{t["type"]}" says a driver_version that is no text of one line and at most 200 '
                         'characters, which every run records: give it a short one, such as "mylib 2.3.1", or none')
-    sql(conn, "UPDATE _rowvioli.runs SET driver_version = $2 WHERE run = $1", [t["run"], version])
+    sql(conn, "UPDATE _rowvioli.runs SET driver_version = $2, read_from = $3 WHERE run = $1",
+        [t["run"], version, t["since"] and str(t["since"])])
+    if t["changed_at"] and not hasattr(connector, "read_changes"):  # a setting without effect looks like one that works
+        raise Exception(f'connector "{t["type"]}" cannot read what changed: take changed_at from the table, or give '
+                        "the connector a read_changes (docs/connector-guide.md)")
     try:
         connection = seal.unseal(os.environ["ROWVIOLI_KEY_FILE"], t["key_id"], t["source"], t["connection"])
     except Exception as e:
@@ -821,7 +864,8 @@ def stage(conn, t):
     t["values"] = connection_values(connection, READABLE.get(t["type"], ()))
     connection, options = reason.Connection(connection), reason.Options(t["options"])
     options.pop("renamed", None)  # the run's, not the connector's (decision 54)
-    batches = stream(connector.read(connection, t["source_table"], options), t["type"])
+    batches = stream(connector.read_changes(connection, t["source_table"], options, t["changed_at"], t["since"])
+                     if t["since"] else connector.read(connection, t["source_table"], options), t["type"])
     if batches is None:
         raise Exception("the connector delivered nothing, not even the columns")
     decimals = [f.name for f in batches.schema if pa.types.is_decimal256(f.type)]  # staged as text by whole()
@@ -898,7 +942,7 @@ def stage(conn, t):
                                 "or change it there") from None
             raise
     # zero rows protect a mirror that has rows; a first load or an empty mirror publishes them
-    if rows_read == 0 and t["max_delete_share"] < 1 and sql(conn, "SELECT to_regclass($1)", [t["mirror"]])[0][0] and \
+    if rows_read == 0 and not t["since"] and t["max_delete_share"] < 1 and sql(conn, "SELECT to_regclass($1)", [t["mirror"]])[0][0] and \
             sql(conn, f"SELECT 1 FROM ONLY {t['mirror']} LIMIT 1"):
         raise Exception("the source delivered zero rows; max_delete_share = 1.0 allows an empty table")
     # the driver writes Arrow's json only as json; a decimal256's text becomes numeric without the trailing zeros, as
@@ -1156,10 +1200,11 @@ def diff(conn, t, staged, mirror, plan):
         sql(conn, f"CREATE TEMP TABLE _diff (_op, {names}) AS "
                   f"SELECT 'D'::text, {m} FROM ONLY {t['mirror']} m UNION ALL SELECT 'I'::text, {s} FROM _stage s")
     else:
+        # of a read of what changed, a row that is not there says nothing about its deletion
+        gone = "" if t["since"] else f"""SELECT 'D'::text AS _op, {m} FROM ONLY {t['mirror']} m
+             WHERE NOT EXISTS (SELECT FROM _stage s WHERE {on}) UNION ALL """
         sql(conn, f"""CREATE TEMP TABLE _diff (_op, {names}) AS
-            SELECT 'D'::text AS _op, {m} FROM ONLY {t['mirror']} m WHERE NOT EXISTS (SELECT FROM _stage s WHERE {on})
-            UNION ALL
-            SELECT CASE WHEN m.{first} IS NULL THEN 'I' ELSE 'U' END, {s}
+            {gone}SELECT CASE WHEN m.{first} IS NULL THEN 'I' ELSE 'U' END, {s}
               FROM _stage s LEFT JOIN ONLY {t['mirror']} m ON {on}
              WHERE m.{first} IS NULL OR ROW({s}) IS DISTINCT FROM ROW({m})""")
     counts = dict(sql(conn, "SELECT _op, count(*) FROM _diff GROUP BY _op"))
@@ -1319,13 +1364,17 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     # (decision 53). Last, so the row lock that holds off an apply until COMMIT is taken after every wait on a mirror.
     # The rows are as of the claim, which precedes the read; the usual run time halves the weight of each older run and
     # ends now, not at the start of this transaction, so that it counts the publish and a wait for a consumer's lock;
-    # never below zero, as a clock set back since the claim would make it, which makes the table due late
+    # never below zero, as a clock set back since the claim would make it, which makes the table due late. A whole read
+    # of a table that reads what changed is not its usual run: the next read of changes would be due at once for good
     if not (claimed := sql(conn, """UPDATE _rowvioli.tables SET loaded_at = now(), attempts = 0, read_at = attempted_at,
-                                           usual_run = (greatest(coalesce(usual_run, clock_timestamp() - attempted_at),
-                                                                 interval '0')
-                                                        + greatest(clock_timestamp() - attempted_at, interval '0')) / 2
+                                           whole_at = CASE WHEN $4 THEN attempted_at ELSE whole_at END,
+                                           usual_run = CASE WHEN $4 AND $5 THEN usual_run ELSE
+                                               (greatest(coalesce(usual_run, clock_timestamp() - attempted_at),
+                                                         interval '0')
+                                                + greatest(clock_timestamp() - attempted_at, interval '0')) / 2 END
                                      WHERE id = $1 AND enabled AND target_schema = $2 AND target_table = $3
-                                 RETURNING (options -> 'renamed')::text""", [t["id"], t["schema"], t["table"]])):
+                                 RETURNING (options -> 'renamed')::text""", [t["id"], t["schema"], t["table"], not t["since"],
+                                                                   bool(t["changed_at"])])):
         [(name, enabled)] = sql(conn, "SELECT target_schema || '.' || target_table, enabled FROM _rowvioli.tables"
                                       " WHERE id = $1", [t["id"]])
         raise Exception(f"the target name changed to {name} while this run loaded {t['name']}; nothing was published, "

@@ -57,6 +57,24 @@ string = "{connection or odbc_string(rv.source_url)}"
 
 
 @needs_driver
+@pytest.mark.parametrize("type", ["timestamp", "timestamptz", "date"])
+def test_a_table_that_got_old_reads_what_changed(ready, type):
+    ready.source(f"create table orders (id int primary key, state text, updated_at {type})")
+    ready.source("insert into orders select g, 'new', now() - g * interval '1 day' from generate_series(0, 300) g")
+    erp(ready, '"public.orders" = { key = ["id"], changed_at = "updated_at", max_age = "1s" }')
+    assert run(ready)[0] == 0
+    ready.source("update orders set state = 'paid', updated_at = now() where id = 200")
+    ready.source("update orders set state = 'open', updated_at = null where id = 100")
+    assert run(ready)[0] == 0
+    assert ready.target("select rows_read < 6, updated, deleted, read_from is null from _rowvioli.runs "
+                        "order by run desc limit 1") == [(True, 2, 0, False)]  # and the one without a moment
+    assert run(ready, "erp", "public.orders")[0] == 0
+    assert ready.target("select rows_read, updated from _rowvioli.runs order by run desc limit 1") == [(301, 0)]
+    assert ready.target("select id, state from raw_erp.orders where state <> 'new' order by id") == [
+        (100, "open"), (200, "paid")]
+
+
+@needs_driver
 def test_a_table_is_mirrored_with_its_types_and_a_change_reaches_the_change_log(ready):
     ready.source("create table customers (customer_no int primary key, name text, balance numeric(10, 2),"
                  " born date, seen timestamp)")

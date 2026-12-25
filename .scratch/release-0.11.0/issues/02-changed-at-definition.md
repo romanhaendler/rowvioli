@@ -1,6 +1,6 @@
 # `changed_at` in the definition and schema version 9
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: -
 
 `changed_at` is a table's setting, a column name; refused without a key and at the source. Version 9 adds

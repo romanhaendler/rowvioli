@@ -17,7 +17,7 @@ UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 TABLE_SETTINGS = {"max_age": str, "log": bool, "max_delete_share": (int, float), "max_seconds": int, "at": list,
                   "timezone": str, "target_schema": str, "log_keep": str}
 # settings of a table only, not of the source and not a connector option; `renamed` travels with the options
-TABLE_ONLY = {"key": list, "target_table": str, "renamed": dict}
+TABLE_ONLY = {"key": list, "changed_at": str, "target_table": str, "renamed": dict}
 # the columns a change log and its history view carry beside the table's (decision 54)
 RESERVED = ["_op", "_run", "_loaded_at", "_valid_from", "_valid_to"]
 DEFAULTS = {"log": True, "max_delete_share": 0.5, "max_seconds": 3600}
@@ -114,6 +114,12 @@ def read(directory, env=None, only=None):
                     raise SystemExit(f"{spot}: key must name each column once")
                 for c in key or []:
                     clean(spot, "key", c)
+                if (changed_at := t.get("changed_at")) is not None:  # decision 61
+                    clean(spot, "changed_at", changed_at)
+                    if not changed_at or not key:
+                        raise SystemExit(f"{spot}: changed_at must name a column" if not changed_at else
+                                         f"{spot}: changed_at needs a key, by which a row that changed finds the one "
+                                         "it replaces in the mirror")
                 renamed = t.get("renamed", {})  # new name = "old name" (decision 54)
                 if not all(isinstance(old, str) and old and new for new, old in renamed.items()) \
                         or len(set(renamed.values())) < len(renamed):
@@ -162,7 +168,7 @@ def read(directory, env=None, only=None):
                     raise SystemExit(f"{spot}: log_keep has no effect: the table keeps no change log, since "
                                      + ("it has no key" if not key else "log = false"))
                 tables.append({"source": name, "source_table": table, "target_schema": schema,
-                               "target_table": target, "key": key,
+                               "target_table": target, "key": key, "changed_at": changed_at,
                                "max_age": interval(t.get("max_age", s["max_age"]), spot),
                                **{k: t.get(k, s.get(k, DEFAULTS[k])) for k in DEFAULTS},
                                **times, "log_keep": keep if keep is None else interval(keep, spot, "log_keep"),

@@ -1,6 +1,7 @@
 """The connector contract (decision 27): a module with `read(connection, table, options)` that returns an iterator
-of Arrow batches, and optionally `tables(connection)` for `rowvioli list`, `driver_version`, a string recorded with
-every run, and `catalog` for a source without one of its own (decision 54): "data" where the columns are what the
+of Arrow batches, and optionally `read_changes(connection, table, options, column, since)`, the same for the rows whose
+`column` is `since` or later or null (decision 61), `tables(connection)` for `rowvioli list`, `driver_version`, a string
+recorded with every run, and `catalog` for a source without one of its own (decision 54): "data" where the columns are what the
 data of one run hold, so that a column they lack is empty and never goes (file), or "definition" where they are what
 the table names under `columns`, so that every change of them is the definition's (rest). Nothing is proven a rename
 for either; without the entry the source has a catalog, as a database has. Connectors register as modules in the
