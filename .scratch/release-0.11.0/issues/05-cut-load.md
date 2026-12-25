@@ -1,6 +1,6 @@
 # `load.py` cut where its steps are
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 01, 03
 
 A move without a change of behaviour, in a commit of its own: reading (stage), planning (check, fit, diff), publishing.

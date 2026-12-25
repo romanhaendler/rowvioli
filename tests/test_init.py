@@ -48,8 +48,20 @@ def test_init_keeps_what_is_there(rv):
     assert rv.target("select name from _rowvioli.sources") == [("erp",)]
 
 
+def version_8(rv):
+    """A target as version 8 left it: without what reading changes keeps, its status view as before it."""
+    view = "CREATE OR REPLACE VIEW _rowvioli.status"
+    [(owner,)] = rv.target("select relowner::regrole::text from pg_class where oid = '_rowvioli.runs'::regclass")
+    rv.target("alter table _rowvioli.runs drop column read_from cascade")  # and the status view
+    rv.target("alter table _rowvioli.tables drop column changed_at, drop column whole_at")
+    rv.target(view + files("rowvioli").joinpath("sql", "migrate_7_8.sql").read_text().split(view)[1])
+    rv.target(f"alter view _rowvioli.status owner to {owner}")
+    rv.target("update _rowvioli.meta set schema_version = 8")
+
+
 def version_7(rv):
     """A target as version 7 left it: its status view as version 6 made it."""
+    version_8(rv)
     view = "CREATE OR REPLACE VIEW _rowvioli.status"
     rv.target(view + files("rowvioli").joinpath("sql", "migrate_5_6.sql").read_text().split(view)[1])
     rv.target("update _rowvioli.meta set schema_version = 7")
@@ -57,6 +69,7 @@ def version_7(rv):
 
 def version_5(rv):
     """A target as version 5 left it: without the two facts of tables, its status and freshness views as before them."""
+    version_8(rv)
     rv.target("alter table _rowvioli.tables drop column read_at cascade, drop column usual_run cascade")  # and the status view
     sql = files("rowvioli").joinpath("sql")
     rv.target("CREATE VIEW _rowvioli.status" + sql.joinpath("schema.sql").read_text().split("CREATE VIEW _rowvioli.status")[1])

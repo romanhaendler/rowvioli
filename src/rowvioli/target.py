@@ -274,6 +274,15 @@ def sql(conn, query, params=()):
         return c.fetchall() if c.description else None
 
 
+# the columns of a table by name and type as Postgres shows them; none for a table that does not exist
+COLUMNS = """SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+              WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped ORDER BY attnum"""
+
+PRIMARY_KEY = """SELECT a.attname FROM pg_index i, unnest(i.indkey) WITH ORDINALITY k(attnum, n), pg_attribute a
+                  WHERE i.indrelid = $1::regclass AND i.indisprimary AND a.attrelid = i.indrelid
+                    AND a.attnum = k.attnum ORDER BY k.n"""
+
+
 def transaction(conn, script, params=None):
     """Runs the statements of a script (separated by `;` at a line end) in one transaction, each with params."""
     sql(conn, "BEGIN")

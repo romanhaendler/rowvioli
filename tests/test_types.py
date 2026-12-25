@@ -14,6 +14,7 @@ from test_checks import failed
 from test_columns_go_and_come import log_replays
 from test_file import files, load  # noqa: F401 (files is a fixture)
 from test_history import MIRROR, again, at
+from test_init import version_7
 from test_run import apply, column_types, definition, erp, ok, rows, run  # noqa: F401 (erp is a fixture)
 from test_upgrade import old, released_0_9_3  # noqa: F401 (released_0_9_3 is a fixture)
 
@@ -167,6 +168,7 @@ def test_a_column_0_9_3_loaded_as_text_for_a_type_that_now_arrives_as_itself_tak
     erp.source("insert into amounts values (1, '{1.50,NaN}', '{2.00}', '10.0.0.1/8', '[1,5)', '{10.0.0.1,::1}'), "
                "(2, '{{1,2},{3,4}}', '{}', '::1', 'empty', '{}'), (3, null, null, null, null, null)")
     erp.definition({"erp.toml": definition(erp, f'"public.amounts" = {table}\n')})
+    version_7(erp)
     erp.target("update _rowvioli.meta set schema_version = 6")  # a target of 0.9.3: version 7 adds no object
     for args in (["apply", "sources"], ["run"]):
         assert old(erp, released_0_9_3, *args).returncode == 0
@@ -243,13 +245,14 @@ def test_a_value_that_does_not_cast_in_place_stays_out_of_the_targets_server_log
     erp.source(f"alter table amounts alter {column} type {type} using null")
     erp.target("update _rowvioli.tables set requested_at = now()")
     assert failed(erp).startswith(f"column {column} has changed its type from text to {type}, and no change log")
-    log = subprocess.run(["docker", "logs", os.environ["ROWVIOLI_TEST_SERVERS"].split(",")[1]], capture_output=True,
-                         text=True).stderr.splitlines()
+    lines = subprocess.run(["docker", "logs", os.environ["ROWVIOLI_TEST_SERVERS"].split(",")[1]], capture_output=True,
+                           text=True).stderr.splitlines()
+    log = [line for line in lines if re.search(r"\[\d+\]", line)]  # the first line of each entry
     run = {re.search(r"\[(\d+)\]", line)[1] for line in log if column in line}  # the run's session
     assert not [line for line in log if "there is no transaction in progress" in line
                 and re.search(r"\[(\d+)\]", line)[1] in run]
     if erp.target("select current_setting('server_version_num')::int >= 160000")[0][0]:
-        assert not [line for line in log if value.split()[1] in line]
+        assert not [line for line in lines if value.split()[1] in line]
 
 
 def test_every_object_of_a_consumer_in_the_way_of_a_cast_in_place_is_named_in_one_stop(erp):
@@ -494,6 +497,7 @@ def test_a_regproc_0_9_3_loaded_as_integer_changes_no_row_and_widens_to_bigint_f
     erp.source("create table procs (id int primary key, p regproc, ps regproc[]); "
                "insert into procs values (1, 'now', '{now,pg_backend_pid}'), (2, null, null)")
     erp.definition({"erp.toml": definition(erp, '"public.procs" = { key = ["id"] }\n')})
+    version_7(erp)
     erp.target("update _rowvioli.meta set schema_version = 6")  # a target of 0.9.3: version 7 adds no object
     for args in (["apply", "sources"], ["run"]):
         assert old(erp, released_0_9_3, *args).returncode == 0
@@ -955,7 +959,7 @@ def test_a_short_step_after_a_long_one_that_a_consumer_holds_up_names_no_step(er
     log_replays(erp)
 
 
-# a value in its own text for every type a text column takes in place (load.IN_PLACE), which the connector gives its
+# a value in its own text for every type a text column takes in place (plan.IN_PLACE), which the connector gives its
 # own type (connectors/postgres.py NAMED): the test below keeps the three lists one
 IN_PLACE = {
     "numeric": "1.50", "numeric(10,2)": "1.50", "inet": "10.0.0.1/8", "cidr": "10.0.0.0/8",
@@ -974,7 +978,7 @@ def test_the_types_a_text_column_takes_in_place_are_those_the_connector_names_an
     # a type taken out of one list, or added to one, fails here (the review of 0.10.1: pg_lsn out of IN_PLACE stayed
     # green)
     from rowvioli.connectors.postgres import NAMED
-    from rowvioli.load import IN_PLACE as admits
+    from rowvioli.plan import IN_PLACE as admits
     known = [t for (t,) in rv.target("select format_type(oid, null) from pg_type where typnamespace = "
                                      "'pg_catalog'::regnamespace and typtype in ('b', 'r', 'm') and typelem = 0")]
     named = [t for (t,) in rv.target("select format_type(t::regtype, null) from unnest(%s::text[]) t",
@@ -1032,7 +1036,7 @@ def test_a_text_column_whose_value_does_not_cast_does_not_take_another_that_cast
 
 def test_a_cancel_while_the_values_are_cast_fails_the_run_and_is_not_taken_for_a_value_that_does_not_cast(
         monkeypatch):
-    from rowvioli import load
+    from rowvioli import plan
 
     class Cancel(Exception):
         sqlstate = "57014"
@@ -1041,9 +1045,9 @@ def test_a_cancel_while_the_values_are_cast_fails_the_run_and_is_not_taken_for_a
         if "server_version_num" in query:
             return [(True,)]
         raise Cancel("canceling statement due to user request")
-    monkeypatch.setattr(load, "sql", sql)
+    monkeypatch.setattr(plan, "sql", sql)
     with pytest.raises(Cancel):
-        load.casts(None, '"raw_erp"."amounts"', [("a", "inet"), ("b", "inet")])
+        plan.casts(None, '"raw_erp"."amounts"', [("a", "inet"), ("b", "inet")])
 
 
 def test_a_type_of_ones_own_named_as_one_of_postgres_arrives_as_its_text(erp):
@@ -1066,14 +1070,14 @@ class Refused(Exception):
                                                ("22P02", "57014", "57014"), ("22P02", "22P02", "a value")])
 def test_staging_names_a_column_only_where_postgres_refused_a_value_of_it(monkeypatch, alter, probe, said):
     # a review's: a cancel or a timeout while the staging table was typed, and another on the probe, read as a value
-    from rowvioli import load
+    from rowvioli import stage
 
     def sql(conn, query, params=None):
         raise Refused(alter if query.startswith("ALTER") else probe)
-    monkeypatch.setattr(load, "sql", sql)
-    monkeypatch.setattr(load.target, "SERVER_VERSION", 140000)  # Postgres 14 or 15, which have no pg_input_is_valid
+    monkeypatch.setattr(stage, "sql", sql)
+    monkeypatch.setattr(stage.target, "SERVER_VERSION", 140000)  # Postgres 14 or 15, which have no pg_input_is_valid
     with pytest.raises(Exception) as e:
-        load.cast_staged(None, {"source_table": "public.amounts", "type": "lab"},
+        stage.cast_staged(None, {"source_table": "public.amounts", "type": "lab"},
                          ['ALTER "a" TYPE inet USING "a"::inet'], {"a": "inet"})
     assert (str(e.value).startswith("public.amounts: column a has a value") if said == "a value"
             else getattr(e.value, "sqlstate", None) == said), str(e.value)
@@ -1084,11 +1088,11 @@ def test_the_staged_values_are_asked_before_their_cast_only_of_a_connector_other
                                                                                               asked):
     # a review's: a scan of every run of every table with a numeric, an array or an inet column, for the postgres
     # connector, whose text is the source's own output of the type
-    from rowvioli import load
+    from rowvioli import stage
     sent = []
-    monkeypatch.setattr(load, "sql", lambda conn, query, params=None: sent.append(query) or [(True,)])
-    monkeypatch.setattr(load.target, "SERVER_VERSION", 160000)
-    load.cast_staged(None, {"source_table": "public.amounts", "type": connector},
+    monkeypatch.setattr(stage, "sql", lambda conn, query, params=None: sent.append(query) or [(True,)])
+    monkeypatch.setattr(stage.target, "SERVER_VERSION", 160000)
+    stage.cast_staged(None, {"source_table": "public.amounts", "type": connector},
                      ['ALTER "a" TYPE inet USING "a"::inet'], {"a": "inet"})
     assert [q.startswith("SELECT bool_and(pg_input_is_valid") for q in sent] == [True] * asked + [False]
 
@@ -1152,7 +1156,7 @@ def test_a_value_out_of_the_range_of_the_kept_type_widens_it_and_writes_nothing_
     assert types(erp, column) == [widened or before] * 2
     assert erp.target(f"select {column}::text from raw_erp.amounts") == \
         erp.source(f"select {column}::text from amounts")
-    log = subprocess.run(["docker", "logs", os.environ["ROWVIOLI_TEST_SERVERS"].split(",")[1]], capture_output=True,
+    lines = subprocess.run(["docker", "logs", os.environ["ROWVIOLI_TEST_SERVERS"].split(",")[1]], capture_output=True,
                          text=True).stderr
     assert column not in log
 

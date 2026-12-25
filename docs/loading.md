@@ -51,7 +51,9 @@ The target stores only facts per table. When a table is due is computed from the
 | `at`, `timezone` | load times and the time zone they are meant in | `apply` |
 | `loaded_at` | when the table was last published | the worker, inside the publishing transaction |
 | `read_at` | when the run whose rows are published began; the age counts from it | the worker, inside the publishing transaction |
-| `usual_run` | the usual run time: the mean of the last run's time and the value before, so each older run counts half as much | the worker, inside the publishing transaction |
+| `usual_run` | the usual run time: the mean of the last run's time and the value before, so each older run counts half as much; of a table with `changed_at`, of its reads of what changed | the worker, inside the publishing transaction |
+| `changed_at` | the column that says when a row last changed | `apply` |
+| `whole_at` | when the last published run that read the whole table began | the worker, inside the publishing transaction; `apply` empties it when it changes how the table is read |
 | `attempted_at` | when the last run began | the worker, when it claims the table |
 | `attempts` | runs since the last success | the worker: plus one when claiming, zero on success |
 | `requested_at` | when somebody asked for a load now | a person or another system |
@@ -127,6 +129,20 @@ flowchart TD
 Until the COMMIT in step 6, consumers see the old state. Any abort before that leaves the target table unchanged.
 
 Three things hang on the control connection inside Postgres: the table lock, the TEMP tables and the open transaction. If the process dies in the middle of a step, Postgres removes all three. Nothing has to be cleaned up, and the run shows as dead until the retry.
+
+### Reading what changed
+
+A table with `changed_at` (decision 61) takes the same path; only step 3 reads less, and step 5 finds no deletions.
+
+**The whole table is read** when somebody asked for it since the last whole read that was published began, by a request or a load time; at the first run; at the first run after `apply` changed the table's `key`, `changed_at`, options, target name or its source's type or options; when the mirror is empty, missing or lacks the column; and when the run would change the columns or the key of the mirror, since a new column would stay empty in every row not read. A whole read that fails is tried again as a whole read. `apply` cannot see that a connection now leads to another database, since it is sealed: ask for the source's tables then.
+
+**Otherwise the run reads the rows whose `changed_at` is at or after the newest one of the mirror less one hour**, and those without one. The hour is for a transaction of the source that set the time before it committed, and for the hour a local time repeats in autumn. What is read again and has not changed writes nothing.
+
+- **A time in the future** does not count as the newest: one row dated 2099 would end the reading of changes. For a `timestamptz` that is any time after the last read; a `timestamp` or a `date` has no zone, so up to 14 hours more pass.
+- **`max_delete_share` and the protection against zero rows** judge the whole reads only: a read of what changed deletes nothing, and finding nothing is its usual result.
+- **A row deleted from the mirror by hand** comes back with the next whole read.
+- `_rowvioli.runs.read_from` says from when a run read, and is empty for the whole table; `rows_read` counts what it read.
+- The newest time is asked of the mirror, which Postgres reads whole for it unless an index on the column answers (`CREATE INDEX ON raw_erp.orders (updated_at)`); in the source an index on the column is what makes the read fast.
 
 ### How the program works
 

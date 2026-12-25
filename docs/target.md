@@ -52,10 +52,10 @@ Bookkeeping in the schema `_rowvioli`:
 
 ```
 sources   id, name, type, parallel, options, connection (ciphertext), key_id, enabled
-tables    id, source, source_table, target_schema, target_table, key, max_age, at, timezone, log, max_delete_share, max_seconds,
-          options, enabled, loaded_at, read_at, usual_run, attempted_at, attempts, requested_at, reason
+tables    id, source, source_table, target_schema, target_table, key, changed_at, max_age, at, timezone, log, max_delete_share,
+          max_seconds, options, enabled, loaded_at, read_at, whole_at, usual_run, attempted_at, attempts, requested_at, reason
 runs      run, table, worker, started_at, finished_at, status,
-          rows_read, inserted, updated, deleted, reason, definition, program_version, driver_version
+          read_from, rows_read, inserted, updated, deleted, reason, definition, program_version, driver_version
 status    view over tables: age, late, due_at, status and warning, computed on every query
 freshness view over tables and runs: the share of the last 30 days each table was within max_age, see "Freshness"
 meta      schema_version, max_running, definition (hash of the definition last applied)
@@ -63,13 +63,13 @@ columns   the columns of every mirror and change log: see "The columns table"
 columns__log, columns__history   its change log and history view
 ```
 
-`schema_version` is 8. `rowvioli init` brings a target of version 3, 4, 5, 6 or 7 to 8, and every command of this program but `init` and `status` refuses another version; what each step changes, and how to upgrade while workers run, is in [operation](operation.md#deploying-while-loads-are-running).
+`schema_version` is 9. `rowvioli init` brings a target of version 3 to 8 to 9, and every command of this program but `init` and `status` refuses another version; what each step changes, and how to upgrade while workers run, is in [operation](operation.md#deploying-while-loads-are-running).
 
 - `sources` and the first line of `tables` are the definition. Only `apply` writes them. A table row carries the settings a table may override, with the source's filled in.
 - The second line of `tables` is what the workers experienced, plus `requested_at`.
-- `runs` is a log: one row per run. Nothing reads it to decide anything.
+- `runs` is a log: one row per run. Nothing reads it to decide anything, and nothing prunes it: about 250 bytes a run, so 100 tables every 15 minutes write some 70 MB a month ([how to delete old runs](operation.md#the-target)). `read_from` is the time from which a table with `changed_at` read what changed, empty where the run read the whole table.
 - `status` is what people look at. It shows a table as `new`, `loading`, `ok` or `failed`, with the `reason` of a failure in a column of its own. A reason is one line: the driver's own message without its wrapper (`IO:`, `NOT_FOUND:`), traceback or the paths of a traceback, and an error the connector raised while its rows were read as the connector raised it, not as the driver wraps it. The values of the connection are removed after the line is cut, so that a password such as `query` cannot keep the wrapper in it; a value with a line break is removed before. When the driver gave none, it says so and names the step. A table whose run died shows as `failed` with the reason `worker lost`: the view finds that nobody holds the table lock any more and no reason was written. The run that next claims the table sets the dead run's row in `runs` to `failed`, reason `worker lost`, with a `finished_at`. The `age` counts from `read_at`, the moment the run that published began; `loaded_at` stays the moment of publishing. The column `late` is the age above `max_age`, empty when the promise is kept, and is filled whatever the status. The column `warning` apart from `reason` says why a table is or will be late: `runs usually take 2m 28s, so the mirror gets 5m 6s old before the next run can publish: more than max_age 5m` when twice the usual run time and ten seconds no longer fit into `max_age`, shown whether the table is late at this moment or not; when it is late, due, not loading and not failed, `due for 24m, waiting for a free slot of its source: parallel = 1` if as many tables of its source are loading as `parallel` allows, else `due for 24m and no worker took it: none is running (start rowvioli work), every slot is busy, or a worker's output says why`. A query that does not select `warning` does not compute it. A reader that may read only the status view sees both.
-- Progress is computed there too, for example `loading, 485,000 of about 1,000,000 rows`: while a table is loading, `rows_written` shows its rows so far and `rows_last_run` the rows read by its last successful run. The holder of the table lock is in `pg_locks`, its rows so far are in Postgres' own `pg_stat_progress_copy`. A worker writes nothing for it. `rows_written` is empty for a role that is neither the workers' role nor a member of `pg_read_all_stats`.
+- Progress is computed there too, for example `loading, 485,000 of about 1,000,000 rows`: while a table is loading, `rows_written` shows its rows so far and `rows_last_run` the rows read by its last successful run of the same kind (of the whole table, or of what changed). The holder of the table lock is in `pg_locks`, its rows so far are in Postgres' own `pg_stat_progress_copy`. A worker writes nothing for it. `rows_written` is empty for a role that is neither the workers' role nor a member of `pg_read_all_stats`.
 
 ### Freshness
 
