@@ -75,6 +75,16 @@ def test_a_table_that_got_old_reads_what_changed(ready, type):
 
 
 @needs_driver
+@pytest.mark.parametrize("name", ["UpdatedAt", "user"])
+def test_a_changed_at_that_works_only_in_quotes_is_named_with_the_way_out(ready, name):
+    ready.source(f'create table orders (id int primary key, "{name}" timestamp); insert into orders values (1, now())')
+    erp(ready, f'"public.orders" = {{ key = ["id"], changed_at = "{name}", max_age = "1s" }}')
+    assert run(ready)[0] == 0
+    assert run(ready)[1]["tables"]["raw_erp.orders"]["reason"].startswith(
+        f"public.orders: the source refused to read what changed by {name}, the table's changed_at (SQLSTATE 42")
+
+
+@needs_driver
 def test_a_table_is_mirrored_with_its_types_and_a_change_reaches_the_change_log(ready):
     ready.source("create table customers (customer_no int primary key, name text, balance numeric(10, 2),"
                  " born date, seen timestamp)")

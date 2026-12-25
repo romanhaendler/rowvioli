@@ -951,7 +951,7 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 - *Storing the newest time.* The mirror has it, and a stored one could disagree with the mirror after a restore or a change by hand.
 - *A setting for the hour or for how often the whole is read.* `at` says the second, and nobody has asked for the first.
 - *Judging a read of what changed by `max_delete_share`.* It deletes nothing, and zero rows are its usual result.
-- *Letting a connector without `read_changes` read the whole.* A setting without effect looks like one that works (decision 47), so the run fails and says so.
+- *Letting a connector without `read_changes` read the whole.* A setting without effect looks like one that works (decision 47), so the run fails and says so, and `apply` refuses it for `file` and `rest`.
 
 **Evidence.** `tests/test_changed_at.py`, `tests/test_odbc.py`, `tests/test_upgrade.py`; `.scratch/release-0.11.0/spec.md`; measurement 22.
 

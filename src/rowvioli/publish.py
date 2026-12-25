@@ -276,7 +276,7 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
               " 'run', $3::bigint, 'inserted', $4::bigint, 'updated', $5::bigint, 'deleted', $6::bigint)::text)",
         [t["schema"], t["table"], t["run"], counts["inserted"], counts["updated"], counts["deleted"]])
     sql(conn, "COMMIT")
-    return {"status": "ok", **counts}
+    return {"status": "ok", **counts} | ({"read_from": str(t["since"])} if t["since"] else {})
 
 
 def lock(conn, t):

@@ -1,4 +1,6 @@
 """`changed_at`: a table that got old reads what changed, a table somebody asked for is read whole."""
+import json
+
 import psycopg
 import pytest
 
@@ -150,17 +152,37 @@ def test_a_changed_at_that_names_no_moment_fails_the_run_and_says_so(erp, names,
     assert run(erp)[1]["tables"]["raw_erp.orders"]["reason"] == said
 
 
+def test_the_line_and_the_answer_of_a_run_say_that_it_read_what_changed(erp):
+    r = erp.run("run")
+    assert " what changed since 20" in r.stderr and json.loads(r.stdout)["tables"]["raw_erp.orders"][
+        "read_from"] == erp.target("select max(read_from) from _rowvioli.runs")[0][0]
+    r = erp.run("run", "erp")
+    assert "what changed" not in r.stderr and "read_from" not in r.stdout
+
+
 def test_a_connector_that_cannot_read_what_changed_fails_the_run_and_says_so(erp):
-    (erp.dir / "in").mkdir()
-    (erp.dir / "in" / "t.csv").write_text("id,at\n1,2020-01-01\n")
-    apply(erp, f"""[erp]
-type = "file"
+    apply(erp, """[erp]
+type = "testing"
 max_age = "1h"
-connection = {{ path = "{erp.dir / 'in'}" }}
+connection = {}
+[erp.tables]
+numbers = { key = ["n"], changed_at = "n" }
+""")
+    assert run(erp)[1]["tables"]["raw_erp.numbers"]["reason"].startswith(
+        'connector "testing" cannot read what changed: take changed_at from the table')
+
+
+@pytest.mark.parametrize("type", ["file", "rest"])
+def test_apply_refuses_changed_at_for_a_shipped_connector_that_cannot_read_what_changed(erp, type):
+    erp.definition({"erp.toml": f"""[erp]
+type = "{type}"
+max_age = "1h"
+connection = {{ path = "in", url = "http://localhost" }}
 [erp.tables]
 "t.csv" = {{ key = ["id"], changed_at = "at" }}
-""")
-    assert 'connector "file" cannot read what changed' in run(erp)[1]["tables"]["raw_erp.t"]["reason"]
+"""})
+    r = erp.run("apply", "sources")
+    assert r.returncode == 1 and f"t.csv: changed_at has no effect: the {type} connector reads every row" in r.stderr
 
 
 @pytest.mark.parametrize("table, said", [

@@ -120,6 +120,9 @@ def read(directory, env=None, only=None):
                         raise SystemExit(f"{spot}: changed_at must name a column" if not changed_at else
                                          f"{spot}: changed_at needs a key, by which a row that changed finds the one "
                                          "it replaces in the mirror")
+                    if s["type"] in ("file", "rest"):
+                        raise SystemExit(f"{spot}: changed_at has no effect: the {s['type']} connector reads every row "
+                                         "on every run; postgres and odbc read what changed")
                 renamed = t.get("renamed", {})  # new name = "old name" (decision 54)
                 if not all(isinstance(old, str) and old and new for new, old in renamed.items()) \
                         or len(set(renamed.values())) < len(renamed):

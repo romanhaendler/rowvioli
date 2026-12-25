@@ -47,7 +47,7 @@ What follows from it:
 | `target_table` | table | last part of the name | Name of the target table. Refused at the source: it can belong to one table only. |
 | `parallel` | source | 2 | Maximum number of tables of this source loading at the same time. |
 | `key` | table | none | Columns that identify a row. Without a key the whole row is the key and a row may occur more than once; every column is compared on every run ([The target](target.md)). |
-| `changed_at` | table | none | The column of the source that says when a row last changed, of type `date`, `timestamp` or `timestamptz`. A run then reads only what changed, unless somebody asked for the table: see below. Needs a `key`, and a connector that can read changes (`postgres`, `odbc`). |
+| `changed_at` | table | none | The column of the source that says when a row last changed, of type `date`, `timestamp` or `timestamptz`. A run then reads only what changed, unless somebody asked for the table: see below. Needs a `key`, and a connector that can read changes (`postgres`, `odbc`; refused for `file` and `rest`). |
 | `log` | source or table | on | Keep a change log. `log = false` switches it off. Tables without a key never have one. |
 | `log_keep` | source or table | forever | How long the change log keeps what ended, for example `365d`, written as `max_age`. A row goes once the version it began ended longer ago, a `D` row once it is older; the history within that time stays the same ([History](target.md#history)). Refused for a table without a key or with `log = false`; on a source it holds for every table, so a source with such a table sets it per table. |
 | `renamed` | table | none | Columns the source renamed, as `{ new = "old" }`, for a rename the data cannot prove. See below. |

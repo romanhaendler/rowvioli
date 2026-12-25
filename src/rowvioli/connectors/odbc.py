@@ -28,7 +28,15 @@ def read_changes(connection, table, options, column, since):
         raise Exception(f"{table}: the odbc connector reads what changed by a column whose name is letters, digits and "
                         f"underscores, not {column}: name it so in a view of the source")
     moment = f"{{ts '{since:%Y-%m-%d %H:%M:%S}'}}" if isinstance(since, datetime) else f"{{d '{since}'}}"
-    return read(connection, table, options, f" WHERE {column} >= {moment} OR {column} IS NULL")
+    try:
+        return read(connection, table, options, f" WHERE {column} >= {moment} OR {column} IS NULL")
+    except arrow_odbc.Error as e:  # a name that works only in quotes: the whole read, which names none, takes it
+        state = re.search(r"\bState: (42\w{3}|HY000), Native error: ", str(e))
+        if not state:
+            raise
+        raise Exception(f"{table}: the source refused to read what changed by {column}, the table's changed_at "
+                        f"(SQLSTATE {state[1]}). Its name goes there without quotes: one that is a reserved word, or "
+                        "that needs quotes for its capitals, takes another name in a view of the source") from None
 
 
 def read(connection, table, options, where=""):
