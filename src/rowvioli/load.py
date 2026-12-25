@@ -92,7 +92,7 @@ def claim(conn, worker, source, table, since=""):
                                 SELECT $1, $2, definition, $3 FROM _rowvioli.meta RETURNING run""",
                        [id, worker, version])
         with conn.cursor() as c:
-            c.execute(TABLE, [id])
+            target.execute(c, TABLE, [id])
             t = dict(zip([d[0] for d in c.description], c.fetchone()), run=run, worker=worker)
         sql(conn, "COMMIT")
     except BaseException:
@@ -470,7 +470,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
             # the key the last run recorded is the definition's, so a person changed the primary key
             # without a record (a program that kept none), the comment on _op names the key the change log was
             # written under, which is the definition's where a person changed the primary key
-            keys = None if recorded or not log_columns else stretches(conn, t)
+            keys = None if recorded or not log_columns else stretches(said)
             hand = set(was) == set(key) if recorded else \
                 {renamed_to.get(c, c) for c in keys[-1]["key"]} == set(key) if keys else \
                 before_the_record(conn, t, primary_key, key, log_columns, renamed)
@@ -486,7 +486,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
         elif log_columns and not sql(conn, "SELECT 1 FROM _rowvioli.columns WHERE id = $1 LIMIT 1", [t["id"]]):
             # before the record (0.4.1, which wrote no comment on _op): the change log must fit the key, and the comment
             # a person wrote at its stop says the key it was written under, which the run changes (ticket 19)
-            if not (keys := stretches(conn, t)):
+            if not (keys := stretches(said)):
                 before_the_record(conn, t, primary_key, key, log_columns, renamed)
             elif {renamed_to.get(c, c) for c in keys[-1]["key"]} != set(key):
                 # a first fill writes every row at one moment: under a key a change log was written under, no value has
@@ -511,13 +511,13 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                             "its rows cannot be told apart: give the table another target_table, which begins a new "
                             "mirror")
     # decision 54: one branch over a change log written under two keys gives wrong rows, so the record says them
-    if log_columns and stretches(conn, t) is None and (text := noted(conn, t)):
+    if log_columns and stretches(said) is None and (text := noted(conn, t)):
         raise Exception(f"the comment on column _op of the change log {t['name']}__log, which says the keys it was "
                         "written under, is missing or unreadable, and the key has changed: put it back, "
                         f"COMMENT ON COLUMN {t['log_table']}._op IS {literal(text)}")
     # and one that names another key last than the one the change log is written under, before this run's renames
     last = [renamed.get(c, c) for c in (plan["key"]["was"] if plan["key"].get("by") == "definition" else key)]
-    if log_columns and last and (keys := stretches(conn, t)) and set(keys[-1]["key"]) != set(last):
+    if log_columns and last and (keys := stretches(said)) and set(keys[-1]["key"]) != set(last):
         text = (note := noted(conn, t)) or json.dumps([{"key": last}])
         way = f"put it back, COMMENT ON COLUMN {t['log_table']}._op IS {literal(text)}"
         # without a record under this target name (a mirror renamed by hand) a primary key changed by hand to the
@@ -529,7 +529,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
                     f"({', '.join(pasted(c) for c in keys[-1]['key'])})")
             way = (f"put the old primary key back, and the next run changes it as the definition says, {back}"
                    # without a note the text is built from the definition's key, never written under (ticket 19)
-                   if not note or text == comments(conn, t)["_op"] else
+                   if not note or text == said["_op"] else
                    f"put back what was changed, the comment, COMMENT ON COLUMN {t['log_table']}._op IS "
                    f"{literal(text)}, or the old primary key, {back}")
         raise Exception(f"the comment on column _op of the change log {t['name']}__log, which says the keys it was "
@@ -1523,7 +1523,7 @@ def carry_out(conn, t, plan):
         alter(conn, t, f"the columns of {t['name']} change", f"DROP VIEW IF EXISTS {t['history']}", t["history"])
     changes = {}
     logged = dict(sql(conn, COLUMNS, [t["log_table"]]))
-    keys = stretches(conn, t) if logged else None  # while the columns it names have those names
+    keys = stretches(comments(conn, t)) if logged else None  # while the columns it names have those names
     for new, old in plan["renamed"].items():  # decision 54: before the widening, which names the new column
         for table in (t["mirror"], t["log_table"]) if old in logged else (t["mirror"],):
             sql(conn, f"ALTER TABLE {table} RENAME COLUMN {quote(old)} TO {quote(new)}")
@@ -1568,7 +1568,7 @@ def carry_out(conn, t, plan):
         if by == "definition" and plan["key"]["log"]:  # a stretch of the change log begins under the new key
             [(now,)] = sql(conn, "SELECT to_json(now()) #>> '{}'")  # ISO 8601, whatever the DateStyle
             # without a comment (0.4.1) the one key before, a column retired in this run under its new name
-            keys = stretches(conn, t) or [{"key": [plan["retired"].get(c, c) for c in was]}]
+            keys = stretches(comments(conn, t)) or [{"key": [plan["retired"].get(c, c) for c in was]}]
             keys += [{"from": now, "key": key}]
             note = KEYS_NOTE + keys_of_log(conn, t, keys)
         changes.update({c: {**changes.get(c, {}), "by": by, "note": note} for c in {*was, *key}})  # a rename keeps was
@@ -1629,11 +1629,10 @@ def retirement(text):
         return None
 
 
-def stretches(conn, t):
+def stretches(said):
     """Decision 54: the keys the change log was written under, as the comment on its column _op says them, a list of
     {"key": [...]} with "from", the moment it began, on every one but the first. None without a readable comment, also
-    for one that names a column the change log lacks: such a change log has had one key."""
-    said = comments(conn, t)
+    for one that names a column the change log lacks: such a change log has had one key. `said`: comments()."""
     try:
         keys, names = json.loads(said.get("_op")), list(said)
         if keys and all(isinstance(k["key"], list) and k["key"] and all(c in names for c in k["key"])
@@ -1863,7 +1862,7 @@ def keys_and_cuts(conn, t):
     """Decision 54: the change log's stretches of one key, as (the key's columns, the WHERE clause that cuts the
     stretch out of the change log): from its I rows at the moment it began, up to the D rows at the moment the next
     began."""
-    keys = stretches(conn, t) or [{"key": t["key"]}]
+    keys = stretches(comments(conn, t)) or [{"key": t["key"]}]
     moments = [f"{literal(k['from'])}::timestamptz" for k in keys[1:]]
     for i, k in enumerate(keys):
         cut = ([f"(_loaded_at > {moments[i - 1]} OR _loaded_at = {moments[i - 1]} AND _op = 'I')"] if i else []) + \
@@ -2007,7 +2006,7 @@ def add_columns(conn, table, staged, existing):
 
 def rowcount(conn, query):
     with conn.cursor() as c:
-        c.execute(query)
+        target.execute(c, query)
         return c.rowcount
 
 

@@ -2,9 +2,11 @@
 import contextlib
 import os
 import re
+from datetime import datetime
 from importlib.resources import files
 
 import adbc_driver_postgresql.dbapi as adbc
+from adbc_driver_postgresql import StatementOptions
 
 SCHEMA_VERSION = 8
 # schema.sql is version 3; the step at index i brings version 3 + i to 3 + i + 1 (decision 54), with what a worker's
@@ -235,10 +237,38 @@ def literal(text):
         "'" + text.replace("'", "''") + "'"
 
 
-def sql(conn, query, params=None):
+# a $1 of a statement, or what may hold one that is none: a string, a quoted name, a comment
+PARAMETER = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\$(\d+)""")
+
+
+def typed(value):
+    """A parameter as a literal of the type the driver binds it with."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, int):
+        return f"({value})::bigint"
+    return literal(value.isoformat()) + "::timestamptz" if isinstance(value, datetime) else literal(value) + "::text"
+
+
+def execute(cursor, query, params=()):
+    """Sends a statement of the program in one round trip: the driver takes three for one it reads through COPY, its
+    default, and two for one with parameters, which a target far away makes seconds of a run (docs/measurements.md 22)."""
+    if params:
+        query = PARAMETER.sub(lambda m: typed(params[int(m[1]) - 1]) if m[1] else m[0], query)
+    cursor.adbc_statement.set_options(**{StatementOptions.USE_COPY.value: "false"})
+    try:
+        cursor.execute(query)
+    except adbc.Error as e:  # its message quotes the statement, and with it the values
+        e.args = (str(e).replace(f" '{query}'", "", 1),)
+        raise
+
+
+def sql(conn, query, params=()):
     """Runs one statement. Returns all rows, or None for a statement without a result."""
     with conn.cursor() as c:
-        c.execute(query, params)
+        execute(c, query, params)
         return c.fetchall() if c.description else None
 
 
@@ -248,7 +278,8 @@ def transaction(conn, script, params=None):
     try:
         for statement in script.split(";\n"):
             if statement.strip():
-                sql(conn, statement, params)
+                with conn.cursor() as c:  # the definition stays a parameter: as text a refused statement logs it whole
+                    c.execute(statement, params)
         sql(conn, "COMMIT")
     except BaseException:
         sql(conn, "ROLLBACK")
