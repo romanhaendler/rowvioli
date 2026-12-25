@@ -8,6 +8,8 @@ Changed:
 
 - **`changed_at` needs an `at`, of the table or its source.** A row the source deleted leaves the mirror only when the whole table is read, and without a load time that never came unless somebody asked, with the status `ok` all along. Write `at = ["02:00"]` with a `timezone` to read the table whole every night, or `at = []` where the source deletes no rows or somebody asks for the whole read (`rowvioli run erp public.orders`). The refusal names both.
 
+For who builds from source: the source archive on PyPI is a pax tar, which PyPI will require, built with `uv_build` 0.13 or later. `uv` 0.11.0 cannot unpack it, 0.12 and later can; the wheel, which every install takes by default, is as before.
+
 ## 0.11.0 (2026-12-25)
 
 A table can read only what changed, and a target that is far away no longer makes seconds of a small run.

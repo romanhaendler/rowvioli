@@ -14,7 +14,7 @@ few minors. Findings stand in `.scratch/shakedown/`.
 
 1. **Check the disk.** `df -h /` and `docker system df`; note the images and volumes that are there
    (`docker images`, `docker volume ls -q`). Tests once filled the disk.
-2. **Pack.** `uv build --out-dir <scratch>/dist` (never into the repo). Copy `brief.md` to `<scratch>` and
+2. **Pack.** `uv build --out-dir <scratch>/dist` (never into the repo; uv 0.12 or later). Copy `brief.md` to `<scratch>` and
    fill in `<scratch>` and `<version>`.
 3. **Pick.** Take the hosts and personas from `personas.md` that the change touches; a full run takes all.
    Each becomes one subagent with: the path to the brief, its entry from `personas.md`, its own directory
