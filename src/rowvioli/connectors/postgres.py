@@ -27,7 +27,7 @@ NAMED = {**{n: n for n in ("inet", "cidr", "macaddr", "macaddr8", "timetz", "tsv
          **{r + k: r + k for r in ("int4", "int8", "num", "ts", "tstz", "date") for k in ("range", "multirange")},
          "bit": "bit varying", "varbit": "bit varying"}
 # the type the driver's ingest makes of the item of a list, which an array's text is cast to in the target, so that a
-# mirror's array column keeps its type; json as jsonb, as staging makes it (load.JSONB)
+# mirror's array column keeps its type; json as jsonb, as staging makes it (stage.JSONB)
 ITEM = {"int16": "smallint", "int32": "integer", "int64": "bigint", "float": "real", "double": "double precision",
         "bool": "boolean", "date32[day]": "date", "time64[us]": "time", "timestamp[us]": "timestamp",
         "timestamp[us, tz=UTC]": "timestamptz", "month_day_nano_interval": "interval", "binary": "bytea",
@@ -76,12 +76,10 @@ def _name(table):
 
 
 def read_changes(connection, table, options, column, since):
-    """`since` as ISO text with its offset, which the column's own type reads (a date, a timestamp or a timestamptz)."""
-    return read(connection, table, options, f" WHERE {quote(column)} >= {literal(since.isoformat())} "
-                                            f"OR {quote(column)} IS NULL")
+    return read(connection, table, options, (column, since))
 
 
-def read(connection, table, options, where=""):
+def read(connection, table, options, changes=None):
     known_options("postgres", table, options)
     conn = _connect(connection["url"])
     name = _name(table)
@@ -106,6 +104,14 @@ def read(connection, table, options, where=""):
     fields = cur.adbc_execute_schema("SELECT " + ", ".join(f"{quote(n)}::text AS {quote(n)}" if array and type in NAMED
                                                            else quote(n) for n, (array, type, _) in catalogue.items())
                                      + " FROM " + name)
+    where = ""
+    if changes:  # `since` as ISO text with its offset, which the column's own type reads
+        column, since = changes
+        if column not in catalogue:
+            raise Exception(f"{table} has no column {column}, which changed_at names")
+        if not pa.types.is_temporal(type := fields.field(column).type) or pa.types.is_time(type):
+            raise Exception(f"{table}: changed_at names {column}, which is no date, timestamp or timestamptz")
+        where = f" WHERE {quote(column)} >= {literal(since.isoformat())} OR {quote(column)} IS NULL"
     read_as = [_read_as(f, *catalogue[f.name]) for f in fields]
     cur.execute(f"SELECT {', '.join(column for column, _ in read_as)} FROM {name}{where}")
     # the driver manager's own reader: an error while rows arrive keeps Postgres's SQLSTATE and fields, which decide

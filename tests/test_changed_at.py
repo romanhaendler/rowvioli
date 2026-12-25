@@ -1,6 +1,8 @@
 """`changed_at`: a table that got old reads what changed, a table somebody asked for is read whole."""
+import psycopg
 import pytest
 
+from conftest import until
 from test_run import apply, definition, ok, run
 
 # due at once again: its max_age is shorter than the lead of the due rule
@@ -176,3 +178,50 @@ def test_changed_at_belongs_to_a_table(erp):
     erp.definition({"erp.toml": definition(erp, TABLE).replace('max_age = "1h"', 'max_age = "1h"\nchanged_at = "a"')})
     r = erp.run("apply", "sources")
     assert r.returncode == 1 and "changed_at belongs to a table, not to the source" in r.stderr, r.stderr
+
+
+def test_a_value_that_moved_from_a_deleted_row_to_a_new_one_under_a_consumers_unique_index_is_read_whole(erp):
+    """A read of what changed leaves the deleted row, so the new one collided with it at every run."""
+    erp.source("update orders set state = 's' || id, updated_at = now()")
+    ok(erp, "erp", "public.orders")
+    erp.target("create unique index on raw_erp.orders (state)")
+    erp.source("delete from orders where id = 5; insert into orders values (900, 's5', now())")
+    ok(erp)
+    assert last(erp) == (300, 1, 0, 1, True)
+    assert same(erp)
+    ok(erp)
+    assert last(erp)[1:] == (0, 0, 0, False)
+
+
+def test_a_read_that_took_longer_than_an_hour_is_followed_by_one_from_before_it_began(erp):
+    """A source without one snapshot for a read, SQL Server's default, gives a row as it was hours before the last."""
+    erp.source("alter table orders alter updated_at type timestamp using updated_at at time zone 'UTC'")
+    ok(erp, "erp", "public.orders")
+    erp.source("update orders set state = 'paid' where id = 170")  # changed 170 minutes ago, after it was read
+    erp.target("update _rowvioli.tables set read_at = loaded_at - interval '3 hours'")
+    ok(erp)
+    assert last(erp)[1:] == (0, 1, 0, False)
+
+
+def test_a_definition_applied_while_the_whole_table_is_read_is_read_whole_by_the_next_run_too(erp):
+    with psycopg.connect(erp.source_url) as held:
+        held.execute("lock table orders")
+        erp.target("update _rowvioli.tables set requested_at = now()")
+        started = erp.start("run")
+        until(lambda: erp.target("select 1 from _rowvioli.runs where status = 'running'"))
+        apply(erp, definition(erp, TABLE.replace(" }", ", renamed = { a = \"b\" } }")))
+        held.commit()
+    assert started.wait(30) == 0
+    ok(erp)
+    assert last(erp)[4] is True
+    ok(erp)
+    assert last(erp)[4] is False
+
+
+@pytest.mark.parametrize("change, said", [
+    ("rename updated_at to touched_at", "public.orders has no column updated_at, which changed_at names"),
+    ("alter updated_at type int using 1", "public.orders: changed_at names updated_at, which is no date, timestamp or "
+                                          "timestamptz")])
+def test_a_changed_at_the_source_took_away_says_so_when_what_changed_is_read(erp, change, said):
+    erp.source(f"alter table orders {change}")
+    assert run(erp)[1]["tables"]["raw_erp.orders"]["reason"] == said

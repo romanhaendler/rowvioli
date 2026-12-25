@@ -17,7 +17,7 @@ import time
 
 from . import channel, reason, target
 from .channel import long, say
-from .plan import acting, check, fit
+from .plan import acting, check, fit, owned
 from .publish import diff, publish
 from .reason import lost, missing_value, pasted, plain, reason_line, target_secrets
 from .stage import stage
@@ -27,7 +27,7 @@ from .target import CLAIMABLE, COLUMNS, UNBOUNDED, quote, sql
 TABLE = """SELECT t.id, s.name AS source, s.type, s.connection, s.key_id, t.source_table, t.target_schema AS schema,
                   t.target_table AS "table", t.key, t.log, t.max_seconds, (s.options || t.options)::text AS options,
                   t.max_delete_share::float8 AS max_delete_share, t.loaded_at IS NOT NULL AS loaded,
-                  t.changed_at, t.read_at,
+                  t.changed_at, t.read_at, t.loaded_at,
                   -- decision 61: asked for since the last whole read began, by a request or a load time, of which the
                   -- last is today's or yesterday's; or never read whole as the definition says now
                   t.whole_at IS NULL OR coalesce(t.requested_at > t.whole_at, false) OR EXISTS (
@@ -216,7 +216,15 @@ def load(conn, t):
         try:
             return publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, plan)
         except Exception as e:  # lock() bounds every wait after it at 50 ms: the run lets go of all and tries again
-            if not (t["locked"] and getattr(e, "sqlstate", None) == "55P03"):  # lock_not_available
+            state = getattr(e, "sqlstate", None) or ""
+            if t["since"] and state.startswith("23"):
+                # a consumer's constraint, such as a unique index: a row the source deleted, still in the mirror, may
+                # hold what a new one brings
+                sql(conn, "ROLLBACK")
+                sql(conn, "DROP TABLE _stage, _diff")
+                t["whole"] = True
+                return load(conn, t)
+            if not (t["locked"] and state == "55P03"):  # lock_not_available
                 raise
             sql(conn, "ROLLBACK")
             if time.monotonic() > t["tries"]:
@@ -234,17 +242,19 @@ CHANGED_AT = re.compile(r"date|timestamp(\(\d\))? with(out)? time zone")
 def since(conn, t):
     """Decision 61: the moment from which a run reads what changed: the newest changed_at of the mirror less one hour,
     for a transaction of the source that stamped its rows before it committed, and for the hour a local time repeats in
-    autumn. None to read the whole table: asked for, or a mirror that says no such moment."""
+    autumn; or less the time the last run took, if longer, since a source that gives no snapshot of the table (SQL
+    Server's default) gave a row as it was when the read passed it. None to read the whole table: asked for, or a mirror that says no such moment."""
     if not t["changed_at"] or t["whole"]:
         return None
     column, type = quote(t["changed_at"]), dict(sql(conn, COLUMNS, [t["mirror"]])).get(t["changed_at"], "")
     if not CHANGED_AT.fullmatch(type):
         return None
+    owned(conn, t, False)  # else the mirror of another role stops here in Postgres's words, without the way out
     # a moment after the last read is none the mirror can go by: one row dated 2099 would end the reading of changes. A
     # local time may be 14 hours ahead of UTC. The first years are left to a whole read: Python and ODBC have none BC
     last = "$1" if type.endswith("with time zone") else "($1 AT TIME ZONE 'UTC' + interval '14 hours')"
-    return sql(conn, f"SELECT (max({column}) - interval '1 hour')::{type} FROM ONLY {t['mirror']} "
-                     f"WHERE {column} BETWEEN '0002-01-01' AND {last}", [t["read_at"]])[0][0]
+    return sql(conn, f"SELECT (max({column}) - greatest($2 - $1, interval '1 hour'))::{type} FROM ONLY "
+                     f"{t['mirror']} WHERE {column} BETWEEN '0002-01-01' AND {last}", [t["read_at"], t["loaded_at"]])[0][0]
 
 
 def fail(conn, t, reason):

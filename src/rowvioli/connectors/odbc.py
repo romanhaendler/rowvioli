@@ -23,7 +23,7 @@ PLAIN = re.compile(r"\w+(\.\w+)*")
 
 def read_changes(connection, table, options, column, since):
     """`since` in ODBC's own notation, which every driver translates, cut to the second, which only reads more. A
-    moment with a zone in UTC, as arrow-odbc delivers one."""
+    moment with a zone in UTC, as arrow-odbc delivers one. The name is not quoted, as the table's is not."""
     if not re.fullmatch(r"\w+", column):
         raise Exception(f"{table}: the odbc connector reads what changed by a column whose name is letters, digits and "
                         f"underscores, not {column}: name it so in a view of the source")

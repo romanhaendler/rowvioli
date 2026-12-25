@@ -3,7 +3,7 @@ ALTER TABLE _rowvioli.runs ADD COLUMN program_version text, ADD COLUMN driver_ve
 UPDATE _rowvioli.meta SET schema_version = 4;
 
 -- The columns of every mirror and its change log (decision 54): a table, and its log and history view as for a
--- mirror (load.write_log). Written by the publishing transaction only.
+-- mirror (publish.write_log). Written by the publishing transaction only.
 CREATE TABLE _rowvioli.columns (
     target_schema text NOT NULL,
     target_table  text NOT NULL,
@@ -17,11 +17,11 @@ CREATE TABLE _rowvioli.columns (
     note          text,
     id            int NOT NULL,
     PRIMARY KEY (target_schema, target_table, "column"));
--- every run reads the rows of its table (load.check, load.record_columns)
+-- every run reads the rows of its table (plan.check, publish.record_columns)
 CREATE INDEX ON _rowvioli.columns (id);
 
 CREATE TABLE _rowvioli.columns__log (_run bigint, _op text, _loaded_at timestamptz, LIKE _rowvioli.columns);
--- a run whose change log lost its comment on _op looks here for the last change of key (load.check)
+-- a run whose change log lost its comment on _op looks here for the last change of key (plan.check)
 CREATE INDEX ON _rowvioli.columns__log (id);
 
 -- with the run and the _op of each version, and the run that ended it with that run's "by" and note, so that who may

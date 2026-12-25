@@ -1158,7 +1158,7 @@ def test_a_value_out_of_the_range_of_the_kept_type_widens_it_and_writes_nothing_
         erp.source(f"select {column}::text from amounts")
     lines = subprocess.run(["docker", "logs", os.environ["ROWVIOLI_TEST_SERVERS"].split(",")[1]], capture_output=True,
                          text=True).stderr
-    assert column not in log
+    assert column not in lines
 
 
 @pytest.mark.parametrize("log", [True, False])

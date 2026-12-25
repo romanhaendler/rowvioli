@@ -243,16 +243,20 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
     # The rows are as of the claim, which precedes the read; the usual run time halves the weight of each older run and
     # ends now, not at the start of this transaction, so that it counts the publish and a wait for a consumer's lock;
     # never below zero, as a clock set back since the claim would make it, which makes the table due late. A whole read
-    # of a table that reads what changed is not its usual run: the next read of changes would be due at once for good
+    # of a table that reads what changed is not its usual run: the next read of changes would be due at once for good.
+    # Nor does it count as one where an apply since the claim may have changed how the table is read (decision 61)
     if not (claimed := sql(conn, """UPDATE _rowvioli.tables SET loaded_at = now(), attempts = 0, read_at = attempted_at,
-                                           whole_at = CASE WHEN $4 THEN attempted_at ELSE whole_at END,
+                                           whole_at = CASE WHEN $4 AND (
+                                               SELECT r.definition IS NOT DISTINCT FROM m.definition
+                                                 FROM _rowvioli.runs r, _rowvioli.meta m WHERE r.run = $6)
+                                               THEN attempted_at ELSE whole_at END,
                                            usual_run = CASE WHEN $4 AND $5 THEN usual_run ELSE
                                                (greatest(coalesce(usual_run, clock_timestamp() - attempted_at),
                                                          interval '0')
                                                 + greatest(clock_timestamp() - attempted_at, interval '0')) / 2 END
                                      WHERE id = $1 AND enabled AND target_schema = $2 AND target_table = $3
                                  RETURNING (options -> 'renamed')::text""", [t["id"], t["schema"], t["table"], not t["since"],
-                                                                   bool(t["changed_at"])])):
+                                                                   bool(t["changed_at"]), t["run"]])):
         [(name, enabled)] = sql(conn, "SELECT target_schema || '.' || target_table, enabled FROM _rowvioli.tables"
                                       " WHERE id = $1", [t["id"]])
         raise Exception(f"the target name changed to {name} while this run loaded {t['name']}; nothing was published, "
