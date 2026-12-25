@@ -61,7 +61,7 @@ string = "{connection or odbc_string(rv.source_url)}"
 def test_a_table_that_got_old_reads_what_changed(ready, type):
     ready.source(f"create table orders (id int primary key, state text, updated_at {type})")
     ready.source("insert into orders select g, 'new', now() - g * interval '1 day' from generate_series(0, 300) g")
-    erp(ready, '"public.orders" = { key = ["id"], changed_at = "updated_at", max_age = "1s" }')
+    erp(ready, '"public.orders" = { key = ["id"], changed_at = "updated_at", max_age = "1s", at = [] }')
     assert run(ready)[0] == 0
     ready.source("update orders set state = 'paid', updated_at = now() where id = 200")
     ready.source("update orders set state = 'open', updated_at = null where id = 100")
@@ -78,7 +78,7 @@ def test_a_table_that_got_old_reads_what_changed(ready, type):
 @pytest.mark.parametrize("name", ["UpdatedAt", "user"])
 def test_a_changed_at_that_works_only_in_quotes_is_named_with_the_way_out(ready, name):
     ready.source(f'create table orders (id int primary key, "{name}" timestamp); insert into orders values (1, now())')
-    erp(ready, f'"public.orders" = {{ key = ["id"], changed_at = "{name}", max_age = "1s" }}')
+    erp(ready, f'"public.orders" = {{ key = ["id"], changed_at = "{name}", max_age = "1s", at = [] }}')
     assert run(ready)[0] == 0
     assert run(ready)[1]["tables"]["raw_erp.orders"]["reason"].startswith(
         f"public.orders: the source refused to read what changed by {name}, the table's changed_at (SQLSTATE 42")

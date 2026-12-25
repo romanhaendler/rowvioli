@@ -8,7 +8,7 @@ from conftest import until
 from test_run import apply, definition, ok, run
 
 # due at once again: its max_age is shorter than the lead of the due rule
-TABLE = '"public.orders" = { key = ["id"], changed_at = "updated_at", max_age = "1s" }\n'
+TABLE = '"public.orders" = { key = ["id"], changed_at = "updated_at", max_age = "1s", at = [] }\n'
 
 
 @pytest.fixture
@@ -68,7 +68,7 @@ def test_a_row_dated_in_the_future_does_not_end_the_reading_of_changes_and_one_w
 
 def test_a_load_time_since_the_last_whole_read_makes_the_next_one_whole(erp):
     # the last load time was today's or yesterday's, whatever the hour of the test
-    apply(erp, definition(erp, TABLE.replace(" }", ', at = ["00:00", "12:00"], timezone = "Asia/Tokyo" }')))
+    apply(erp, definition(erp, TABLE.replace("at = [] }", 'at = ["00:00", "12:00"], timezone = "Asia/Tokyo" }')))
     erp.source("delete from orders where id = 7")
     erp.target("update _rowvioli.tables set whole_at = now() - interval '13 hours'")
     ok(erp)
@@ -180,7 +180,7 @@ type = "testing"
 max_age = "1h"
 connection = {}
 [erp.tables]
-numbers = { key = ["n"], changed_at = "n" }
+numbers = { key = ["n"], changed_at = "n", at = [] }
 """)
     assert run(erp)[1]["tables"]["raw_erp.numbers"]["reason"].startswith(
         'connector "testing" cannot read what changed: take changed_at from the table')
@@ -201,6 +201,10 @@ connection = {{ path = "in", url = "http://localhost" }}
 
 @pytest.mark.parametrize("table, said", [
     ('"public.orders" = { changed_at = "updated_at" }', "public.orders: changed_at needs a key"),
+    ('"public.orders" = { key = ["id"], changed_at = "updated_at" }',
+     'public.orders: changed_at needs at, since a row the source deleted leaves the mirror only when the whole table is '
+     'read: at = ["02:00"] with a timezone reads it whole every night; at = [] says that the source deletes none, or '
+     'that somebody asks for the whole read (rowvioli run erp public.orders)'),
     ('"public.orders" = { key = ["id"], changed_at = "" }', "public.orders: changed_at must name a column"),
     ('"public.orders" = { key = ["id"], changed_at = true }', "public.orders: changed_at must be a string"),
     ('"public.orders" = { key = ["id"], change_at = "updated_at" }', "did you mean changed_at?")])
@@ -215,6 +219,12 @@ def test_a_changed_at_that_an_apply_of_before_0_11_stored_as_an_option_says_to_a
     assert run(erp, "erp")[1]["tables"]["raw_erp.orders"]["reason"] == (
         "public.orders: changed_at is a setting of rowvioli, which the apply of an older version stored as an option of "
         "the connector: run rowvioli apply with this version")
+
+
+def test_the_at_of_the_source_is_one_for_its_tables_with_changed_at(erp):
+    text = definition(erp, TABLE.replace(", at = []", ""))
+    erp.definition({"erp.toml": text.replace('max_age = "1h"', 'max_age = "1h"\nat = ["02:00"]\ntimezone = "UTC"')})
+    assert erp.run("apply", "--check", "sources").returncode == 0
 
 
 def test_changed_at_belongs_to_a_table(erp):

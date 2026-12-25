@@ -560,7 +560,7 @@ def test_a_target_of_the_released_0_10_1_is_brought_up_and_a_table_given_changed
     r = rv.run("init")
     assert r.returncode == 0 and r.stdout == (f"the schema _rowvioli is brought from version 8 to {SCHEMA_VERSION}{DELETE}"
                                               "the schema _rowvioli is ready in the target\n"), r.stdout + r.stderr
-    definition(rv, {"orders": '{ key = ["id"], max_age = "1s", changed_at = "updated_at" }'})
+    definition(rv, {"orders": '{ key = ["id"], max_age = "1s", changed_at = "updated_at", at = [] }'})
     assert rv.run("apply", "sources").returncode == 0
     rv.source("delete from orders where id = 9; update orders set updated_at = now() where id = 8")
     for _ in range(2):

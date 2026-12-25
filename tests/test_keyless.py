@@ -140,6 +140,35 @@ def test_the_delete_of_a_few_rows_of_a_large_mirror_does_not_read_the_whole_mirr
     assert until(lambda: bag.target(read)[0][0] > before and bag.target(read)[0][0]) - before < 2.5 * 200000
 
 
+# what an autovacuum's ANALYZE leaves that runs while a small mirror gets many rows: their pages, without the rows of a
+# transaction still open. The planner then took a large mirror for one of no rows and compared each row with each
+ANALYZED_DURING_A_LOAD = "update pg_class set relpages = 500, reltuples = 1 where oid = '{}'::regclass"
+
+
+def test_a_mirror_whose_statistics_know_no_rows_is_compared_and_changed_as_fast_as_ever(bag):
+    bag.source("insert into bag select i, 'v' || i from generate_series(101, 100000) i")
+    rerun(bag)
+    bag.target("alter table raw_erp.bag set (autovacuum_enabled = off)")
+    bag.target(ANALYZED_DURING_A_LOAD.format("raw_erp.bag"))
+    bag.source("delete from bag where a <= 10000")
+    assert rerun(bag)["deleted"] == 10000
+    assert same(bag)
+
+
+def test_a_mirror_with_a_key_whose_statistics_know_no_rows_is_compared_as_fast_as_ever(erp):  # noqa: F811
+    erp.source("create table keyed (a int primary key, b text)")
+    erp.source("insert into keyed select i, 'v' || i from generate_series(1, 100000) i")
+    apply(erp, definition(erp, '"public.keyed" = { key = ["a"] }\n'))
+    ok(erp)
+    erp.target("alter table raw_erp.keyed set (autovacuum_enabled = off)")
+    erp.target(ANALYZED_DURING_A_LOAD.format("raw_erp.keyed"))
+    erp.source("delete from keyed where a <= 10000")
+    erp.source("update keyed set b = 'new' where a % 10 = 0")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.keyed"] == {
+        "status": "ok", "inserted": 0, "updated": 9000, "deleted": 10000}
+
+
 def test_a_table_that_changes_entirely_loads_and_one_that_shrinks_by_more_than_the_share_stops(bag):
     bag.source("update bag set b = 'w'")
     assert rerun(bag) == {"status": "ok", "inserted": 100, "updated": 0, "deleted": 100}

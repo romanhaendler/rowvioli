@@ -189,22 +189,25 @@ def publish(conn, t, staged, delivered, mirror, log_columns, rows_read, counts, 
         deleted = 0
         if counts["deleted"]:
             # a Tid Scan per copy: else the planner reads the whole mirror for a few rows, or once per row under a
-            # database's large random_page_cost (the session has enable_tidscan and enable_nestloop on, target)
-            for setting in ("enable_hashjoin = off", "enable_mergejoin = off", "random_page_cost = 4"):
+            # database's large random_page_cost (the session has enable_tidscan on, target), or per copy where its
+            # statistics know no rows of it (load() then has enable_nestloop off)
+            for setting in ("enable_hashjoin = off", "enable_mergejoin = off", "enable_nestloop = on",
+                            "enable_seqscan = off", "random_page_cost = 4"):
                 sql(conn, f"SET LOCAL {setting}")
             copies = f"""(SELECT {names}, unnest({ctids}[1:(-{n})::int]) AS {ctid} FROM _diff WHERE {n} < 0) d
                  WHERE m.ctid = d.{ctid} AND ROW({mirrors}) IS NOT DISTINCT FROM ROW({diffs})"""
             deleted = rowcount(conn, f"DELETE FROM ONLY {t['mirror']} m USING {copies}")
+            if deleted != counts["deleted"]:  # the copies still there a consumer's trigger kept
+                held(conn, t, [("deleted", sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']} m, {copies}")[0][0],
+                          counts["deleted"])])
+                raise Exception(f"the mirror of {t['name']} was changed or rewritten while this run compared; nothing "
+                                "was published, the next run compares again")
             # the insert, a consumer's trigger and the deferred checks plan as ever: with the session's pins (target),
             # which RESET would leave for the database's, and with the database's random_page_cost, a tuning
             sql(conn, "SET LOCAL enable_hashjoin = on")
             sql(conn, "SET LOCAL enable_mergejoin = on")
+            sql(conn, "SET LOCAL enable_seqscan = on")
             sql(conn, "RESET random_page_cost")
-        if deleted != counts["deleted"]:  # the copies still there a consumer's trigger kept
-            held(conn, t, [("deleted", sql(conn, f"SELECT count(*) FROM ONLY {t['mirror']} m, {copies}")[0][0],
-                      counts["deleted"])])
-            raise Exception(f"the mirror of {t['name']} was changed or rewritten while this run compared; nothing "
-                            "was published, the next run compares again")
         inserted = rowcount(conn, f"INSERT INTO {t['mirror']} ({names}) SELECT {names} FROM _diff, generate_series("
                                   f"1, {n}) AS _g({i}) WHERE {n} > 0") if counts["inserted"] else 0
         held(conn, t, [("inserted", counts["inserted"] - inserted, counts["inserted"])])

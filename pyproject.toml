@@ -1,6 +1,6 @@
 [project]
 name = "rowvioli"
-version = "0.11.0"
+version = "0.11.1"
 description = "Mirrors tables from source systems into PostgreSQL, as fresh as each table's maximum age"
 readme = "README.md"
 license = "MIT"
@@ -43,7 +43,7 @@ dev = ["pytest", "pytest-xdist", "psycopg[binary]", "rowvioli[file,odbc,rest]", 
 rowvioli-testing = { path = "tests/connector", editable = true }
 
 [build-system]
-requires = ["uv_build>=0.8,<0.12"]
+requires = ["uv_build>=0.13,<0.15"]  # from 0.13 on the source archive is a pax tar, which PyPI will require
 build-backend = "uv_build"
 
 [tool.pytest.ini_options]
