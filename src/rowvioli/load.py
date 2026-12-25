@@ -28,7 +28,7 @@ from .target import CLAIMABLE, COLUMNS, UNBOUNDED, quote, sql
 TABLE = """SELECT t.id, s.name AS source, s.type, s.connection, s.key_id, t.source_table, t.target_schema AS schema,
                   t.target_table AS "table", t.key, t.log, t.max_seconds, (s.options || t.options)::text AS options,
                   t.max_delete_share::float8 AS max_delete_share, t.loaded_at IS NOT NULL AS loaded,
-                  t.changed_at, t.read_at,
+                  t.changed_at, t.read_at, t.attempts,
                   -- decision 63: whether the table's oldest run is one to delete, and the role may
                   has_table_privilege('_rowvioli.runs', 'DELETE') AND (
                       SELECT coalesce(r.finished_at, r.started_at) < now() - m.runs_keep
@@ -305,10 +305,13 @@ def forget(conn, t):
     freshness view reads them."""
     sql(conn, """WITH oldest AS (SELECT run, status, coalesce(finished_at, started_at) AS ended FROM _rowvioli.runs
                                   WHERE "table" = $1 ORDER BY run LIMIT 100)
-                 DELETE FROM _rowvioli.runs r USING oldest o, _rowvioli.meta m
-                  WHERE r.run = o.run AND o.ended < now() - m.runs_keep
-                    AND (o.status <> 'ok' OR EXISTS (SELECT FROM oldest n WHERE n.status = 'ok' AND n.run > o.run
-                                                                            AND n.ended < now() - interval '31 days'))""",
+                 DELETE FROM _rowvioli.runs WHERE run IN (
+                     SELECT r.run FROM _rowvioli.runs r JOIN oldest o ON o.run = r.run CROSS JOIN _rowvioli.meta m
+                      WHERE o.ended < now() - m.runs_keep
+                        AND (o.status <> 'ok' OR EXISTS (SELECT FROM oldest n WHERE n.status = 'ok' AND n.run > o.run
+                                                                            AND n.ended < now() - interval '31 days'))
+                        -- a person may be deleting them too: the worker gives a run that has answered five seconds
+                        FOR UPDATE OF r SKIP LOCKED)""",
         [t["id"]])
 
 

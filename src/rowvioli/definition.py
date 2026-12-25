@@ -26,7 +26,7 @@ SOURCE_SETTINGS = {"type": str, "connection": dict, "tables": dict, "parallel": 
 # what holds for the target as a whole, in the file PROJECT directly in the directory (decision 63), and the defaults
 PROJECT, PROJECT_SETTINGS = "rowvioli.toml", {"max_running": int, "runs_keep": str}
 PROJECT_DEFAULTS = {"max_running": 20, "runs_keep": "90d"}
-RANGES = {"parallel": (lambda v: v >= 1, "at least 1"), "max_running": (lambda v: v >= 1, "at least 1"),
+RANGES = {"parallel": (lambda v: v >= 1, "at least 1"), "max_running": (lambda v: 1 <= v <= 10000, "between 1 and 10000"),
           "max_delete_share": (lambda v: 0 <= v <= 1, "between 0 and 1"),
           "max_seconds": (lambda v: v > 0, "greater than 0")}
 KINDS = {str: "a string", bool: "true or false", int: "a whole number", (int, float): "a number", dict: "a table",
@@ -62,8 +62,8 @@ def parsed(path, label):
 
 
 def project(directory):
-    """The settings of rowvioli.toml, one it leaves out with its default; None without the file. A table in it is a
-    source, as in every file."""
+    """The settings of rowvioli.toml, one it leaves out with its default; None without the file or without a
+    setting in it. A table in it is a source, as in every file."""
     path = Path(directory, PROJECT)
     if not os.path.lexists(path):
         return None
@@ -76,7 +76,7 @@ def project(directory):
         interval(given["runs_keep"], PROJECT, "runs_keep")
         if seconds(given["runs_keep"]) < 31 * 86400:
             raise SystemExit(f"{PROJECT}: runs_keep must be at least 31d: the freshness view reads the runs of a month")
-    return PROJECT_DEFAULTS | given
+    return PROJECT_DEFAULTS | given if given else None
 
 
 def read(directory, env=None, only=None):

@@ -32,8 +32,17 @@ def test_without_the_file_apply_leaves_what_somebody_set_by_sql(ready):
     assert meta(ready) == (7, 90)
 
 
+def test_a_source_file_that_has_always_had_the_name_sets_nothing(ready):
+    ready.target("update _rowvioli.meta set max_running = 7")
+    ready.definition({"rowvioli.toml": SOURCE})
+    r = ready.run("apply", "sources")
+    assert r.returncode == 0 and "changes" not in r.stdout and "1 sources" in r.stdout, r.stderr
+    assert meta(ready) == (7, 90)
+
+
 @pytest.mark.parametrize("settings, says", [
-    ("max_running = 0\n", "rowvioli.toml: max_running must be at least 1"),
+    ("max_running = 0\n", "rowvioli.toml: max_running must be between 1 and 10000"),
+    ("max_running = 99999999999\n", "rowvioli.toml: max_running must be between 1 and 10000"),
     ('max_running = "5"\n', "rowvioli.toml: max_running must be a whole number"),
     ('runs_keep = "30d"\n', "rowvioli.toml: runs_keep must be at least 31d: the freshness view reads the runs of a month"),
     ('runs_keep = "x"\n', "rowvioli.toml: runs_keep 'x' is not a whole number above 0"),

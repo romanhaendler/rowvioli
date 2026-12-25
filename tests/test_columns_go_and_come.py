@@ -875,6 +875,21 @@ def test_an_autovacuum_goes_on_while_a_reader_holds_off_the_change_of_columns_an
         assert erp.target(vacuums) == [(pid,)]  # cancelled at every try, it would never end
 
 
+def test_an_autovacuum_gets_ever_longer_between_the_runs_of_a_table_that_keeps_failing(erp):
+    erp.source("insert into customers select i, repeat('n', 100), 'c' from generate_series(1000, 30000) i")
+    ok(erp)
+    vacuums = slow_autovacuum(erp, "raw_erp.customers")
+    [(pid,)] = erp.target(vacuums)
+    erp.source("alter table customers add column phone text")
+    # a run that gets its lock and fails after it, for example at a consumer's constraint, would cancel it every time
+    erp.target("update _rowvioli.tables set requested_at = now(), attempts = 2")
+    assert "stayed in use for 10 s" in failed(erp)
+    assert erp.target(vacuums) == [(pid,)]
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    ok(erp)  # the fourth try
+    assert columns(erp) == ["customer_no", "name", "city", "phone"]
+
+
 def test_a_run_without_a_change_log_waits_for_its_mirror_to_change_its_columns(erp):
     apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"], log = false }\n'))
     ok(erp)

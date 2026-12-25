@@ -978,13 +978,13 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 - Of the lead of the due rule (decision 60) the ten seconds for a worker are at most half of `max_age` and at least three seconds. From `20s` on nothing changes.
 - The pause after a failure begins with `max_age` where that is below a minute, and doubles up to a minute. From `1m` on nothing changes.
 - A run deletes the runs of its table older than `runs_keep`, 90 days by default, at most a hundred, after its answer; the ones the freshness view reads stay. Without the right to `DELETE` they stay as well.
-- A run that waits for its lock makes an autovacuum give way (decision 54) only while nothing else holds the table.
+- A run that waits for its lock makes an autovacuum give way (decision 54) only while nothing else holds the table, and for a table that keeps failing only at its first, second, fourth, eighth try and so on.
 
 What holds for the target as a whole has a file of its own, `rowvioli.toml` in the directory of the definition: `max_running`, which only SQL could set until now, and `runs_keep`. `apply` writes them and says each change; without the file it leaves them alone.
 
-**Why.** The ten seconds ate a `max_age` of `10s` up: the table loaded without a break, seven runs a second for five tables, and `status` warned though the mirror was never older than a second. With `1s` a table that fails was tried again every second, for good. `_rowvioli.runs` grew by 140 MB a day in that set-up, and nothing but a statement in the documents took a row away. And a reader who holds a table for hours would have had its autovacuum cancelled at every try.
+**Why.** The ten seconds ate a `max_age` of `10s` up: the table loaded without a break, seven runs a second for five tables, and `status` warned though the mirror was never older than a second. With `1s` a table that fails was tried again every second, for good. `_rowvioli.runs` grew by 140 MB a day in that set-up, and nothing but a statement in the documents took a row away. And a reader who holds a table for hours, or a consumer's constraint that fails every run, would have had its autovacuum cancelled at every try.
 
-**Price.** A run of more than 90 days ago is gone, also for who never asked. A source file that was called `rowvioli.toml` keeps its sources, which is one exception to know. A worker's role gets one more right with the upgrade. A `max_age` of `3s` and less still loads without a break, and `status` warns that it is not promised.
+**Price.** A run of more than 90 days ago is gone, also for who never asked. A source file that was called `rowvioli.toml` keeps its sources, which is one exception to know; and the last setting taken out of the file stays in the target. A table with `changed_at` whose last whole read is older than `runs_keep` shows its next one without the number of rows to expect. A worker's role gets one more right with the upgrade. A `max_age` of `3s` and less still loads without a break, and `status` warns that it is not promised.
 
 **Rejected.**
 - *Defaults for all sources in the file, or the lead and the pause as settings.* The first is a third level to look at before a table's `max_age` is known; the others can only be set wrong.

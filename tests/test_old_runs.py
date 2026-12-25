@@ -1,5 +1,7 @@
 """A run deletes old rows of _rowvioli.runs of its table (decision 63)."""
-import pytest
+import time
+
+import psycopg
 
 from test_history import WORKER
 from test_run import erp, ok, run  # noqa: F401 (erp is a fixture)
@@ -38,6 +40,18 @@ def test_a_long_backlog_goes_bit_by_bit_also_of_a_table_that_only_fails(erp):
     assert len(left(erp)) == 52
     run(erp, "erp")
     assert left(erp) == [1]
+
+
+def test_a_run_does_not_wait_for_somebody_who_deletes_old_runs_too(erp):
+    ok(erp)
+    add(erp, (200, "ok"), (150, "ok"), (140, "ok"))
+    with psycopg.connect(erp.target_url) as person:
+        person.execute("delete from _rowvioli.runs where run = 1")
+        started = time.monotonic()
+        ok(erp, "erp")
+        assert time.monotonic() - started < 4  # the worker kills a run that has not ended 5 s after its answer
+        person.rollback()
+    assert left(erp) == [1, 3]
 
 
 def test_a_worker_without_the_right_to_delete_runs_loads_as_before(erp):

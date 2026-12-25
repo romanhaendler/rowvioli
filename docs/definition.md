@@ -76,6 +76,6 @@ max_running = 40       # tables loading at the same time, over all sources and w
 runs_keep   = "365d"   # how long _rowvioli.runs keeps a run; 90d if left out, at least 31d
 ```
 
-`apply` writes both and says each that changes. A setting left out of the file has its default. Without the file `apply` leaves both as they are, for example as somebody set them by SQL. The settings of a source or a table stay with it: there is no default for all sources, so a source's file says all that holds for it.
+`apply` writes both and says each that changes. A setting left out of the file has its default. Without the file, or without a setting in it, `apply` leaves both as they are, for example as somebody set them by SQL. The settings of a source or a table stay with it: there is no default for all sources, so a source's file says all that holds for it.
 
 Nobody has to type 200 table names and keys. `rowvioli list erp` asks the source and prints them in this format, ready to paste. It is a helper for people. Nothing in the running system calls it. It prints every table of the source, so to add tables its output replaces the lines of the `tables` block; below the old lines it gives TOML's `Cannot overwrite a value`. Settings a table already had are carried over by hand. With no `sources/` here it reads the source from the target, so a new source is applied with an empty `tables` block, listed on a worker's machine and applied again.
