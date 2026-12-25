@@ -242,9 +242,10 @@ def test_a_reader_never_sees_an_empty_or_half_loaded_mirror(slow):
 
 
 def reading(rv):
-    """How many statements on the slow view still compute in the source."""
+    """How many reads of the slow view compute in the source, asleep in it: the question for its columns names it too,
+    and a cancel that comes between that and the read finds nothing to cancel (docs/open-points.md)."""
     return rv.source("""select count(*) from pg_stat_activity where datname = current_database()
-                          and pid <> pg_backend_pid() and state = 'active' and query ilike '%slow%'""")[0][0]
+                          and pid <> pg_backend_pid() and wait_event = 'PgSleep' and query ilike '%slow%'""")[0][0]
 
 
 @pytest.fixture
