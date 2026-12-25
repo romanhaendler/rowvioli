@@ -833,6 +833,44 @@ def test_a_run_never_waits_for_a_lock_while_holding_one_and_gives_up_after_10s(e
     log_replays(erp)
 
 
+@pytest.mark.parametrize("table", ["raw_erp.customers", "raw_erp.customers__log"])
+def test_a_long_autovacuum_gives_way_to_a_change_of_columns_and_no_reader_waits_for_it(erp, table):
+    erp.source("insert into customers select i, repeat('n', 100), 'c' from generate_series(1000, 30000) i")
+    ok(erp)
+    erp.target(f"alter table {table} set (autovacuum_vacuum_threshold = 0, autovacuum_vacuum_scale_factor = 0, "
+               "autovacuum_vacuum_cost_delay = 100, autovacuum_vacuum_cost_limit = 1)")  # it takes minutes
+    erp.target(f"update {table} set name = name")
+    vacuums = f"select pid from pg_stat_progress_vacuum where datname = current_database() and relid = '{table}'::regclass"
+    erp.target("alter system set autovacuum_naptime = '1s'")
+    try:
+        erp.target("select pg_reload_conf()")
+        until(lambda: erp.target(vacuums), timeout=60)
+    finally:
+        erp.target("alter system reset autovacuum_naptime")
+        erp.target("select pg_reload_conf()")
+    erp.source("alter table customers add column phone text")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    p = erp.start("run")
+    assert reads_meanwhile(erp)
+    assert p.wait(timeout=40) == 0, p.stdout.read()
+    assert columns(erp) == ["customer_no", "name", "city", "phone"]
+
+
+def test_a_run_without_a_change_log_waits_for_its_mirror_to_change_its_columns(erp):
+    apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"], log = false }\n'))
+    ok(erp)
+    erp.source("alter table customers add column phone text")
+    erp.target("update _rowvioli.tables set requested_at = now()")
+    with psycopg.connect(erp.target_url) as reader:
+        reader.execute("select * from raw_erp.customers")
+        p = erp.start("run")
+        until(lambda: erp.target("select 1 from pg_stat_activity where datname = current_database() "
+                                 "and (query like 'LOCK TABLE%' or query = 'ROLLBACK')"))
+        time.sleep(0.5)
+    assert p.wait(timeout=30) == 0, p.stdout.read()
+    assert columns(erp) == ["customer_no", "name", "city", "phone"]
+
+
 def test_a_lock_timeout_before_the_run_holds_the_locks_is_no_wait_of_10s_but_the_runs_failure(erp):
     ok(erp)  # only a run that holds the locks is let go and tried again: this one has none, its role's lock_timeout ends it
     erp.target(f"alter role postgres in database {erp.target('select current_database()')[0][0]} "

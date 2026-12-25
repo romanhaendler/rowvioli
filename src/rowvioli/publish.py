@@ -287,8 +287,8 @@ def lock(conn, t):
     waits while it holds what blocks the readers of the mirror (a consumer's table with a foreign key to it, the
     table's row while an apply holds it)."""
     history = t["history"] if t["key"] and t["log"] else None  # else a view of that name is a person's (check)
-    objects = ", ".join(n for n in (t["mirror"], t["log_table"], history)
-                        if n and sql(conn, "SELECT to_regclass($1) IS NOT NULL", [n])[0][0])
+    objects = [n for n in (t["mirror"], t["log_table"], history)
+               if n and sql(conn, "SELECT to_regclass($1) IS NOT NULL", [n])[0][0]]
     owned(conn, t, True)
     # the history view is created again, which only a member of its owner may, and given back to its owner, which
     # needs CREATE on the schema; a lock of a view takes its owner's rights on the change log (story 43, ticket 15)
@@ -305,7 +305,7 @@ def lock(conn, t):
     while True:
         sql(conn, "BEGIN")
         try:
-            sql(conn, f"LOCK TABLE {objects} IN ACCESS EXCLUSIVE MODE NOWAIT")
+            sql(conn, f"LOCK TABLE {', '.join(objects)} IN ACCESS EXCLUSIVE MODE NOWAIT")
             sql(conn, "SET LOCAL lock_timeout = '50ms'")
             t["locked"] = True
             return
@@ -316,7 +316,25 @@ def lock(conn, t):
             if time.monotonic() > t["tries"]:  # since the first try (load)
                 raise Exception(f"{t['name']}, its change log or its history view stayed in use for 10 s, so its "
                                 "columns could not change; the next run tries again") from None
+            for name in objects:
+                if name != history:  # a view has no autovacuum
+                    give_way(conn, name, t["tries"])
             time.sleep(0.1)
+
+
+def give_way(conn, name, until):
+    """Ends an autovacuum of a table: Postgres cancels one that a session has waited for longer than `deadlock_timeout`
+    (a second), which a try without waiting never does. This lock is one an autovacuum holds off and no reader or writer
+    does, nor waits behind; the run holds no other meanwhile, and lets go of it at once."""
+    sql(conn, "BEGIN")
+    try:
+        sql(conn, f"SET LOCAL lock_timeout = {max(1, int((until - time.monotonic()) * 1000))}")
+        sql(conn, f"LOCK TABLE {name} IN SHARE UPDATE EXCLUSIVE MODE")
+    except Exception as e:
+        if getattr(e, "sqlstate", None) != "55P03":  # held by something else, such as a person's VACUUM: lock() says so
+            raise
+    finally:
+        sql(conn, "ROLLBACK")
 
 
 # of those, the guarantees a consumer gave on columns $2 (a JSON list) of table $1, as (column, object): a unique index,

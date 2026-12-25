@@ -13,7 +13,7 @@ reproduced by a test that failed first, but where it says otherwise.
 | Review | A read of hours without a snapshot could hide changes made during it (`timestamp`) | fixed by the bound of host A |
 | Review | A `changed_at` the source took away or retyped read as a withheld message; the guide lacked `read_changes`; four tests with an undefined name | fixed; CI looks for undefined names in `tests` too |
 | A (random sequences on Postgres 14 and 18, odd zones) | **With a `timestamp`, one row some hours ahead, or a source moved to a zone further west, made every later run miss every change, status `ok`** | fixed: a moment counts as the newest only if it is older than the last read in every zone |
-| A | An autovacuum of more than ten seconds holds off a change of columns, not new | open point; read in the code, not reproduced here |
+| A | An autovacuum of more than ten seconds holds off a change of columns, not new | fixed: the run waits between its tries with a lock that only a vacuum is in the way of |
 | B (upgrade from 0.10.1, least rights, hostile names and settings) | `changed_at` applied by 0.10.1 is stored as an option, and the run after the upgrade named no way out | fixed: it says to apply again |
 | B | docs/commands.md still said version 8 | fixed |
 | B | On a LATIN1 target a source name with an emoji gives a withheld message, not new | left |

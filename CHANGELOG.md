@@ -15,6 +15,7 @@ Changed:
 
 - **A statement to the target or to a `postgres` source takes one round trip**, where the driver took two or three. A run of a small table waits for the target 111 times instead of 192: at 10 ms between them it takes 2.0 s instead of 3.3 s, at 30 ms 4.4 s instead of 7.5 s (decision 62).
 - `status` compares the rows of a run under way with the last run of the same kind, of the whole table or of what changed.
+- **A long autovacuum of a mirror or its change log gives way to a run that changes columns.** Such a run failed with `stayed in use for 10 s` until the vacuum had ended, which on a large table can take hours. No reader or writer waits for it.
 - A name of an option `changed_at`, or one or two letters from it, that a connector of one's own reads is now rowvioli's setting; `apply` refuses the misspelt one.
 
 For who works on the code: `load.py` is cut into the run (`load.py`), staging (`stage.py`), the plan (`plan.py`), publishing (`publish.py`) and the line to the worker (`channel.py`), and CI looks for undefined and unused names.
