@@ -196,6 +196,13 @@ def test_apply_refuses_a_changed_at_that_cannot_work(erp, table, said):
     assert r.returncode == 1 and said in r.stderr, r.stderr
 
 
+def test_a_changed_at_that_an_apply_of_before_0_11_stored_as_an_option_says_to_apply_again(erp):
+    erp.target("""update _rowvioli.tables set changed_at = null, options = '{"changed_at": "updated_at"}'""")
+    assert run(erp, "erp")[1]["tables"]["raw_erp.orders"]["reason"] == (
+        "public.orders: changed_at is a setting of rowvioli, which the apply of an older version stored as an option of "
+        "the connector: run rowvioli apply with this version")
+
+
 def test_changed_at_belongs_to_a_table(erp):
     erp.definition({"erp.toml": definition(erp, TABLE).replace('max_age = "1h"', 'max_age = "1h"\nchanged_at = "a"')})
     r = erp.run("apply", "sources")
