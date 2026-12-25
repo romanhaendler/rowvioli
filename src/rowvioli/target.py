@@ -260,8 +260,8 @@ def execute(cursor, query, params=()):
     cursor.adbc_statement.set_options(**{StatementOptions.USE_COPY.value: "false"})
     try:
         cursor.execute(query)
-    except adbc.Error as e:  # its message quotes the statement, and with it the values
-        e.args = (str(e).replace(f" '{query}'", "", 1),)
+    except adbc.Error as e:  # its message quotes the statement, whole and the line at fault, and with it the values
+        e.args = (re.sub(r"\nLINE \d+: .*\n *\^", "", str(e).replace(f" '{query}'", "", 1)),)
         raise
 
 

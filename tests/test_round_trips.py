@@ -7,7 +7,6 @@ from urllib.parse import urlsplit
 import pytest
 
 from rowvioli import target
-from rowvioli.reason import reason_line
 from test_run import apply, definition
 
 
@@ -85,5 +84,5 @@ def test_a_failed_statement_says_no_value_it_was_sent_with(erp, monkeypatch):
     monkeypatch.setenv("ROWVIOLI_TARGET_URL", erp.target_url)
     with target.connect(pooler=False) as conn, pytest.raises(Exception) as failed:
         target.sql(conn, "SELECT $1 FROM raw_erp.gone", ["it's a 'secret': ERROR:  and more"])
-    assert "secret" not in str(failed.value) and failed.value.sqlstate == "42P01"
-    assert reason_line([], failed.value, "publishing") == 'relation "raw_erp.gone" does not exist'
+    assert "secret" not in str(failed.value) and 'relation "raw_erp.gone" does not exist' in str(failed.value)
+    assert failed.value.sqlstate == "42P01"
