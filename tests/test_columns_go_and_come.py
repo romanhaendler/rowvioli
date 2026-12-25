@@ -188,6 +188,13 @@ def test_without_a_change_log_the_drop_a_stop_names_says_what_goes_with_the_colu
         "raw_erp.city_once, the grant of SELECT to public too")
 
 
+def trying(erp):
+    """Whether a run tries for the lock of a change of columns: its last statement is one of lock()'s loop, most of the
+    time the question whether an autovacuum alone is in the way."""
+    return erp.target("""select 1 from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()
+                         and (query like 'LOCK TABLE%' or query = 'ROLLBACK' or query like '%SIReadLock%')""")
+
+
 @pytest.mark.parametrize("gone", [False, True])  # with a column that goes, whose rows the update in place keeps
 def test_a_row_a_person_deletes_from_the_mirror_while_the_run_compares_is_back_with_its_update(erp, gone):
     ok(erp)  # ticket 18: the update in place changed no row, the change log said U, and the mirror lacked the row
@@ -200,8 +207,7 @@ def test_a_row_a_person_deletes_from_the_mirror_while_the_run_compares_is_back_w
         worker = erp.start("run")
         until(lambda: erp.target("select 1 from pg_locks where not granted and mode = 'RowExclusiveLock' and relation "
                                  "= 'raw_erp.customers'::regclass") if not gone else  # its own lock it tries again
-              erp.target("select 1 from pg_stat_activity where datname = current_database() "
-                         "and (query like 'LOCK TABLE%' or query = 'ROLLBACK')"))
+              trying(erp))
         # customer 2 differs only in the column that went, the change log's U alone
         person.execute(f"delete from raw_erp.customers where customer_no in (1{', 2' * gone})")
     assert worker.wait(timeout=30) == 0
@@ -823,8 +829,7 @@ def test_a_run_never_waits_for_a_lock_while_holding_one_and_gives_up_after_10s(e
         consumer.execute("select * from raw_erp.customers__history")
         p = erp.start("run")
         # the run tries its lock: between two tries it has just rolled back
-        until(lambda: erp.target("select 1 from pg_stat_activity where datname = current_database() "
-                                 "and (query like 'LOCK TABLE%' or query = 'ROLLBACK')"))
+        until(lambda: trying(erp))
         consumer.execute("set local lock_timeout = '2s'")
         consumer.execute("select * from raw_erp.customers")  # the run holds nothing it would wait on
         consumer.commit()
@@ -898,8 +903,7 @@ def test_a_run_without_a_change_log_waits_for_its_mirror_to_change_its_columns(e
     with psycopg.connect(erp.target_url) as reader:
         reader.execute("select * from raw_erp.customers")
         p = erp.start("run")
-        until(lambda: erp.target("select 1 from pg_stat_activity where datname = current_database() "
-                                 "and (query like 'LOCK TABLE%' or query = 'ROLLBACK')"))
+        until(lambda: trying(erp))
         time.sleep(0.5)
     assert p.wait(timeout=30) == 0, p.stdout.read()
     assert columns(erp) == ["customer_no", "name", "city", "phone"]
