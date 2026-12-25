@@ -938,6 +938,37 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 
 **Evidence.** `tests/test_status.py`, `tests/test_status_command.py`, `tests/test_upgrade.py`; `.scratch/freshness/spec.md`.
 
+## 61. A table with `changed_at` reads what changed, unless somebody asked for it
+
+**Decision.** A table may name the column of its source that says when a row last changed. A table that got old then reads the rows from the newest such time of its mirror, less one hour, and those without one; a table somebody asked for since the last published whole read began, by a request or a load time, is read whole. The first run, a failed whole read's next try, a run that would change columns or key, and the first run after `apply` changed how the table is read, read the whole too. A read of what changed deletes nothing. The target keeps one new fact, `whole_at`, and each run records from when it read (`read_from`).
+
+**Why.** Every run read the whole table: 10⁶ rows of which 200 changed took 10 to 12 s, now 0.1 to 0.24 s (measurement 22). It was the most frequent gap in the shakedown of 2026-11-17 and the owner's first choice of a next step. What it gives up, deletions, comes back by what the definition already has: `at` says when the whole is read, so no setting had to be added for it.
+
+**Price.** A deletion shows only after the next whole read, and a row the source changes without its time, or commits more than an hour after it, too. A table without `at` is read whole only when asked. The rows of the last hour are read again each time. The newest time costs a read of the mirror, unless it has an index on the column.
+
+**Rejected.**
+- *A mode* (`incremental = true`). There is one flow (decision 3); the setting is a fact of the source, and staging, comparison and publishing stay as they are.
+- *Storing the newest time.* The mirror has it, and a stored one could disagree with the mirror after a restore or a change by hand.
+- *A setting for the hour or for how often the whole is read.* `at` says the second, and nobody has asked for the first.
+- *Judging a read of what changed by `max_delete_share`.* It deletes nothing, and zero rows are its usual result.
+- *Letting a connector without `read_changes` read the whole.* A setting without effect looks like one that works (decision 47), so the run fails and says so.
+
+**Evidence.** `tests/test_changed_at.py`, `tests/test_odbc.py`, `tests/test_upgrade.py`; `.scratch/release-0.11.0/spec.md`; measurement 22.
+
+## 62. A statement is one round trip
+
+**Decision.** The program sends each of its statements as text, its parameters written in as typed literals, and without the `COPY` the ADBC driver wraps a query in. `apply` alone keeps bound parameters, for the definition with its sealed connections. The rows still travel by `COPY`.
+
+**Why.** The driver takes three round trips for a statement without a parameter and two for one with. Every benchmark had worker and target on one machine, where that costs nothing; with 10 ms between them a run of 100 rows took 3.3 s, now 2.0 s (measurement 23).
+
+**Price.** The program writes its literals itself. The one place that does so (`target.execute`) knows a parameter from a string, a quoted name and a comment, and takes the statement out of the driver's error, which quotes it. A server that logs statements logs the values with them: names, counts and reasons, never a row's.
+
+**Rejected.**
+- *Several statements in one, or a pipeline.* The driver offers no pipeline, and a failed statement among several no longer says which it was.
+- *One large catalogue query for a run.* It would save about ten more round trips and tie together questions asked at different steps.
+
+**Evidence.** `tests/test_round_trips.py`, which counts the round trips instead of the time; measurement 23.
+
 ## Corrections after the prototype
 
 | Point | Before | Now |

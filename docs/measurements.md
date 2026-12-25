@@ -545,6 +545,33 @@ Without a key the same changes take 6.4 s, 8.8 s and 9.1 s; from more than half 
 
 Limitations: one laptop, the forwarded port in every number but the Linux client's, no repetition of the type grid, the temporary space of the staging table's rewrite not measured, 10⁷ rows and several runs at once still not measured.
 
+## 22. Reading what changed
+
+2026-12-25, a laptop (8 cores, 16 GB), source and target in one Postgres 16 container, 10⁶ rows of 16 columns, key `id`, an index on `updated_at` in the source, 200 rows changed before each run. Claim to publish, one to two runs each:
+
+| Read | Rows read | Time |
+|---|---|---|
+| first load | 1,000,000 | 10.6 s |
+| whole | 1,000,000 | 12.0 s, 9.9 s |
+| what changed | 380, 576 | 0.24 s, 0.14 s |
+| what changed, with an index on the mirror's column | 1,173 | 0.11 s |
+
+Limitations: few runs, one table shape, no network between source, worker and target; 10⁷ rows and a source without an index on the column not measured.
+
+## 23. The distance to the target
+
+2026-12-25, the same laptop. A proxy between the program and Postgres held every direction back by half the round trip. A table of 100 rows that did not change; `rowvioli run`, whole command, three runs each, which differed by 0.1 s at most:
+
+| Round trip | 0.10.1 | 0.11.0 |
+|---|---|---|
+| 1 ms | 0.8 s | 0.6 s |
+| 10 ms | 3.3 s | 2.0 s |
+| 30 ms | 7.5 s | 4.4 s |
+
+The program waited for the target 192 times in 0.10.1 and 111 times now, for the source 38 and 23 times (worker and run process together, counted by the proxy of `tests/test_round_trips.py`). Of the rest some 40 are the driver's own, 14 at the opening of each of three connections.
+
+Limitations: a proxy, not a network; no loss, no limit of bandwidth.
+
 ## Summary
 
 | Claim | Evidence |
@@ -568,3 +595,5 @@ Limitations: one laptop, the forwarded port in every number but the Linux client
 | On Postgres 18 with `jit` on, the hash comparison of a table without a key takes quadratic time (30,000 rows 84 s); with `jit = off`, which a session of the program sets, about 600,000 rows take 3 s | experiment 19, by hand |
 | A run of 10⁶ rows of 16 columns takes 6.0 s for a first load and 5.7 s when nothing changed, 100,000 rows of 300 columns 8.2 s and 6.9 s, a sixth to 40 % less than before 0.9.2; of 34 setting profiles only a minimal `work_mem` with `hash_mem_multiplier = 1` on Postgres 18 made a run markedly slower, which an `ANALYZE` of the staging table's key columns ends | experiment 20 |
 | A decimal of more than 38 digits, as a `numeric` without precision arrives, costs the driver about 100 µs a value to write and 1.4 µs as text: 200,000 rows with three such columns take 2.2 s instead of 60 s since 0.9.3, with the same mirror; no other of some sixty types stands out | experiment 21 |
+| A run that reads what changed takes 0.1 to 0.24 s where 200 of 10⁶ rows changed, against 10 to 12 s for the whole table | experiment 22 |
+| At 10 ms to the target a run of a small table takes 2.0 s instead of 3.3 s, at 30 ms 4.4 s instead of 7.5 s | experiment 23 |
