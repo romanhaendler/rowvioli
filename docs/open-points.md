@@ -1,6 +1,6 @@
 # Open points
 
-What is undecided, unverified or unbuilt as of 2026-12-10, before the release of 0.7.0.
+What is undecided, unverified or unbuilt as of 2026-12-25, before the release of 0.11.0.
 
 ## Decisions for the owner
 
@@ -26,15 +26,16 @@ Unchanged from the first round:
 - **The connectors themselves**: arrow-odbc for MSSQL and Informix, DuckDB for files. The `postgres`, `file`, `odbc` and `rest` connectors are tested; `odbc` against PostgreSQL through psqlODBC and against SQLite through sqliteodbc, and tried by hand with MariaDB through MariaDB Connector/ODBC; SQL Server and Informix not at all.
 - **Wide tables with many rows.** A whole run was measured on 300 columns with 100,000 rows (about 11 s) and 300,000 rows (about 40 s), roughly linear, most of it the read from the source (section 15, ticket 16). Since 0.9.2 the 100,000 rows take about 7 s (section 20). Not measured: 900 columns in a whole run, a million rows of this width, the other connectors.
 - **The history view on a log some hundred times larger** than the 48 MB measured, or one that does not fit in memory (section 13).
+- **A source or a target far away.** The round trips are counted and were tried through a proxy (section 23), not over a real network.
 - **The COPY from a client over a real network.** Experiment 8 filled the staging table from a client on the same machine.
 
 ## Known limits
 
 - **Values that Postgres counts as equal are not carried** (`interval '1 month'` against `'30 days'`, `0` against `-0`, `1.500` against `1.5`, `{"a":1.0}` against `{"a":1}` in `jsonb`): the run reports no change and the mirror keeps the value it has. It holds for a table with a key and, since 0.7.0, without one, where 0.6.0 wrote the new value because it replaced the table (decision 59).
-- **Very large tables are read completely on every run.** Planned is one switch per table that reads only rows from a timestamp on and in exchange detects no deletions. It does not change the flow.
-- **At 10⁷ rows a run takes over a minute.** Staging, diff and publishing add up to more than a minute before any reading.
+- **A table without `changed_at` is read completely on every run**, and so is every table of the `file` and `rest` connectors. With it, a deletion shows only after the next whole read (decision 61).
+- **At 10⁷ rows a run that reads the whole table takes over a minute.** Staging, diff and publishing add up to more than a minute before any reading.
 - **No multi-core comparison** of a single table, because the staging table is a TEMP table (decision 6).
-- **Change logs only ever grow.** They are on by default and nothing prunes them.
+- **Change logs grow without `log_keep`**, and `_rowvioli.columns__log` always does.
 - **A load after an event in the source** needs a request from outside.
 - **A table that takes longer to load than a third of its `max_age`** is due again the moment it is published and loads without a break; one whose twice its run time and ten seconds do not fit into it cannot keep its `max_age`, and `status` says so (decision 60).
 - **A table that stays broken** reads the source about ten times on the first day and once per `max_age` after that, and at each load time.
@@ -67,19 +68,19 @@ Unchanged from the first round:
 - **A REST field whose own name contains a dot cannot be named in `rows`**, and `apply` does not check `rows`: a value that is not text fails at the run.
 - **Tables without a key** have no change log and cost a comparison of every column per run. One whose rows all change on every run takes up twice its size when vacuum runs between two runs, and its whole size more per run while it does not (a long query, an open transaction or a standby holds it back) (decision 59); `autovacuum_vacuum_cost_delay = 0` on the mirror is the operator's choice.
 - **Advisory locks share one number space per database.** Another application using two-key advisory locks in the same database could collide.
+- **Three autovacuums still hold off a change of columns** that last longer than ten seconds, which the run otherwise ends ([Comparing in the target](target.md#comparing-in-the-target)): one against transaction ID wraparound, which Postgres cancels for nobody; one of the table's TOAST table, where a wider type rewrites the mirror; and any where `deadlock_timeout` is ten seconds or more. The run fails with `stayed in use for 10 s` and the next one tries again. Read in Postgres's rules, not tried.
 - **An idle worker keeps one connection to the target open**, with which it asks whether something is claimable.
 - **A process per run costs about 0.18 s.** It matters only for hundreds of tiny tables per minute on one machine.
 - **A worker's restart can take up to `max_seconds`**, because it lets its runs finish (decision 33).
 - **While the target does not answer, a run's `max_seconds` is checked only between two questions of the worker**, each of which waits up to a minute for the silent target (decision 58): such a run is asked to end up to a minute late and killed up to a minute after its 5 seconds, and a worker that was told to stop ends that much later.
 - **A source can keep computing the read of a run that was killed** until it notices the closed connection. A Postgres or ODBC source notices when it next sends rows, so a query that computes long before its rows arrive runs to its end, beside the retry. A run the worker ends is asked first and its driver cancels the read (ask, kill, then write; docs/target.md), but it is killed without that where it cannot be interrupted: a read that goes on inside the target's ingest, once the first batch is staged (a `postgres` source that stalls after it, a later page of an API, a large file, where the cancel lands only after the current batch, often beyond the 5 seconds), a read through `arrow-odbc`, which waits inside its driver, and a run on Windows, which cannot be sent SIGINT. So are a run process killed with `kill -9` itself, the runs of a machine that fails, and those `run` and `work` end on Ctrl+C, and `run` on SIGTERM (decision 7: nothing is recorded). Tried with `experiments/10_interrupt.py`.
 - **A full disk on the target can read as `connection to the target lost`**. When the write-ahead log cannot grow, Postgres stops with a PANIC and restarts: the run has the message but can no longer store it. Elsewhere a full disk fails the run with Postgres's message, `could not extend file ...: No space left on device`.
-- **The ADBC driver cannot run `SHOW`** and other statements that return rows but cannot be wrapped into `COPY`.
 - **The driver decides the types in the target** (decisions 28 and 49). `varchar(n)` arrives as `text`, so a change from `text` to `varchar(n)` passes unseen. A `varchar(n)` column is of another family than `text`: a found table with one is not taken over, and a mirror's column a person made `varchar(n)` stops the run, with a change log too, where the change log keeps `text` (dropped from the mirror, it comes back as `text`); one made `varchar(n)` in the change log as well goes and comes back. Through ODBC, psqlODBC describes an unconstrained `numeric` as `numeric(28,6)`, and the value arrives cut to six decimals.
 
 ## Not built
 
 - The web UI.
-- The command `request`, reading only rows from a timestamp on, patterns for table names, and workers that serve only some sources.
+- The command `request`, patterns for table names, and workers that serve only some sources.
 - Migrating the schema from a version older than 3. `init` has one step per version from 3 on (decision 54); a target older than 3 is refused.
 
 The prototype's code is on branch `prototype-impl`.

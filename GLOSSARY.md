@@ -23,13 +23,15 @@ The binding vocabulary of the concept. If a term changes, it changes here, in `R
 | **Worker key** | The key pair for connections. The public key is a file next to the definition and encrypts. The private key is a file on each worker and decrypts. |
 | **Maximum age** | `max_age`: how old a mirror may get, counted from the moment the read of its rows began. Set per source or per table. |
 | **Load time** | `at`: a time of day at which a table is due, in the table's time zone (`timezone`). Set per source or per table. A request the clock makes. |
+| **Changed at** | `changed_at`: the column of the source that says when a row last changed. A table that has one reads what changed when it got old, and is read whole when somebody asked for it. |
+| **Whole read** | A run that reads every row of the source table, as every run of a table without `changed_at` does. Only it finds deletions. |
 | **Age** | The time since the run that published a table began: the age of its rows, not of its publishing. |
 | **Promise** | That a mirror is never older than its maximum age, as long as a worker is free and twice its usual run time and ten seconds fit into it. `age > max_age` means the promise is broken, and nothing else does. A table breaks it for `rowvioli status --check` when it is late or `failed`, or due for longer than the grace time without loading. |
 | **Late** | A table is late when its age is above its maximum age: the promise is broken. The status view shows the excess in the column `late`, empty when the promise is kept, whatever the status. |
-| **Usual run time** | The average time of a table's successful runs, claim to publish, in which each older run counts half as much as the one after it. Kept per table in the target. |
+| **Usual run time** | The average time of a table's successful runs, claim to publish, in which each older run counts half as much as the one after it; of a table with `changed_at`, of its reads of what changed. Kept per table in the target. |
 | **Kept** | The share of the last 30 days (or of the time since a table's first publish, if later) in which its mirror was within its maximum age, from the view `_rowvioli.freshness`. `rowvioli status` shows it in percent. |
-| **Due** | A table is due when the time computed from its facts has come: at once if never attempted, at the request if one came after the last run began, after the last success, early enough to publish in time: one maximum age after its read began, less twice the usual run time and ten seconds; or one pause after the last unsuccessful run. Or at the next load time after the last run began, if that is earlier. Computed on every query, never stored. |
-| **Pause** | The wait after a run that did not succeed: one minute, then doubling, never longer than the maximum age. |
+| **Due** | A table is due when the time computed from its facts has come: at once if never attempted, at the request if one came after the last run began, after the last success, early enough to publish in time: one maximum age after its read began, less twice the usual run time and ten seconds (half the maximum age if that is less, at least three seconds); or one pause after the last unsuccessful run. Or at the next load time after the last run began, if that is earlier. Computed on every query, never stored. |
+| **Pause** | The wait after a run that did not succeed: one minute, then doubling, never longer than the maximum age. A maximum age below a minute is the first pause, doubling up to a minute. |
 | **Request** | Asking for a load now by setting `requested_at` on a table. |
 | **Run** | Loading one table once, in a process of its own. One row in `_rowvioli.runs`. |
 | **Run status** | `running`, `ok` or `failed`, as stored in `_rowvioli.runs`. `dead` is never stored: it is computed. |
@@ -45,7 +47,7 @@ The binding vocabulary of the concept. If a term changes, it changes here, in `R
 | **Diff** | TEMP table of a run holding the rows that differ between staging table and mirror, each marked `I`, `U` or `D`. Without a key the whole row is the key: the diff holds the rows whose number of copies differs, each with how many to add or take away. |
 | **Publish** | The one transaction that carries out the plan, writes the diff to the change log, applies it to the mirror and records the columns and the success. |
 | **Dead** | A run that is recorded as `running` while nobody holds its table lock. Its table shows as `failed` with the reason `worker lost`. |
-| **Connector** | One function, `read`, that attaches one kind of source. Installed on the workers by the operator. |
+| **Connector** | One function, `read`, that attaches one kind of source, and optionally `read_changes`, which reads what changed. Installed on the workers by the operator. |
 | **Chunk** | A portion of rows, as large as the connector makes it (about 16 MB with ADBC), that a connector delivers as an Arrow batch and that is written to the staging table as a whole. |
 
 ## Terms deliberately avoided

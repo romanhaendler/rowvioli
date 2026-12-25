@@ -12,7 +12,7 @@ import pytest
 
 from conftest import ROWVIOLI, until
 from test_columns_go_and_come import log_replays
-from test_init import SHAPE
+from test_init import DELETE, SHAPE
 from test_run import let_go, rows
 from test_work import said
 from rowvioli.target import SCHEMA_VERSION
@@ -55,6 +55,11 @@ def released_0_9_3(tmp_path_factory):
 @pytest.fixture(scope="session")
 def released_0_10_0(tmp_path_factory):
     return release(tmp_path_factory, "v0.10.0")
+
+
+@pytest.fixture(scope="session")
+def released_0_10_1(tmp_path_factory):
+    return release(tmp_path_factory, "v0.10.1")
 
 
 def old(rv, released, *args, env=None):
@@ -447,7 +452,7 @@ def test_a_target_of_the_released_0_7_0_gets_each_tables_read_and_usual_run_from
     assert check.returncode == 1 and "raw_erp.customers" in check.stdout, check.stdout + check.stderr
     assert "raw_erp.dropped" not in check.stdout
     r = rv.run("init")
-    assert r.returncode == 0 and "GRANT" not in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and r.stdout.count("GRANT") == 1 and DELETE in r.stdout, r.stdout + r.stderr
     assert rv.target("""select t.read_at = r.started_at, t.usual_run = r.finished_at - r.started_at
                           from _rowvioli.tables t join _rowvioli.runs r on r."table" = t.id
                          where t.target_table = 'customers'
@@ -481,7 +486,7 @@ def test_a_worker_of_0_9_3_left_running_beside_0_10_0_refuses_the_target_init_br
         f"init brings it to {SCHEMA_VERSION}" in r.stderr, r.stderr
     assert "raw_erp.hosts" in rv.run("status").stdout  # status reads a target of either version
     r = rv.run("init")  # while the worker of 0.9.3 runs: the step waits for none of its runs
-    assert r.stdout == f"the schema _rowvioli is brought from version 6 to {SCHEMA_VERSION}\nthe schema _rowvioli " \
+    assert r.stdout == f"the schema _rowvioli is brought from version 6 to {SCHEMA_VERSION}{DELETE}the schema _rowvioli " \
                        "is ready in the target\n", r.stdout + r.stderr
     # the same schema as a target the new program begins: init it in the source's database
     assert rv.run("init", env={"ROWVIOLI_TARGET_URL": rv.source_url}).returncode == 0
@@ -526,7 +531,7 @@ def test_a_target_of_the_released_0_10_0_is_brought_up_by_init_keeps_its_types_a
     typed = rv.target(shape)
     assert ("ip", "inet") in typed and ("amounts", "numeric(10,2)[]") in typed, typed
     r = rv.run("init")
-    assert r.returncode == 0 and r.stdout == (f"the schema _rowvioli is brought from version 7 to {SCHEMA_VERSION}\n"
+    assert r.returncode == 0 and r.stdout == (f"the schema _rowvioli is brought from version 7 to {SCHEMA_VERSION}{DELETE}"
                                               "the schema _rowvioli is ready in the target\n"), r.stdout + r.stderr
     assert rv.target("select schema_version from _rowvioli.meta") == [(SCHEMA_VERSION,)]
     assert rv.target("select reloptions from pg_class where oid = '_rowvioli.status'::regclass") == [
@@ -540,3 +545,27 @@ def test_a_target_of_the_released_0_10_0_is_brought_up_by_init_keeps_its_types_a
     assert r.returncode == 1 and r.stderr.strip().endswith(
         f"the target has schema version {SCHEMA_VERSION}, this program works with version 7"), r.stdout + r.stderr
     assert "raw_erp.typed" in old(rv, released_0_10_0, "status").stdout  # status reads it
+
+
+def test_a_target_of_the_released_0_10_1_is_brought_up_and_a_table_given_changed_at_is_read_whole_once(
+        rv, released_0_10_1):
+    for args in (["init"], ["key", "new"]):
+        assert old(rv, released_0_10_1, *args).returncode == 0
+    rv.source("create table orders (id int primary key, updated_at timestamptz); "
+              "insert into orders select g, now() - g * interval '1 day' from generate_series(1, 9) g")
+    definition(rv, {"orders": '{ key = ["id"], max_age = "1s" }'})
+    for args in (["apply", "sources"], ["run"]):
+        assert old(rv, released_0_10_1, *args).returncode == 0
+    assert rv.target("select schema_version from _rowvioli.meta") == [(8,)]
+    r = rv.run("init")
+    assert r.returncode == 0 and r.stdout == (f"the schema _rowvioli is brought from version 8 to {SCHEMA_VERSION}{DELETE}"
+                                              "the schema _rowvioli is ready in the target\n"), r.stdout + r.stderr
+    definition(rv, {"orders": '{ key = ["id"], max_age = "1s", changed_at = "updated_at" }'})
+    assert rv.run("apply", "sources").returncode == 0
+    rv.source("delete from orders where id = 9; update orders set updated_at = now() where id = 8")
+    for _ in range(2):
+        assert rv.run("run").returncode == 0, reasons(rv)
+    assert rv.target("select rows_read, updated, deleted, read_from is null from _rowvioli.runs order by run") == [
+        (9, 0, 0, True), (8, 1, 1, True), (1, 0, 0, False)]
+    r = old(rv, released_0_10_1, "run")
+    assert r.returncode == 1 and f"schema version {SCHEMA_VERSION}, this program works with version 8" in r.stderr

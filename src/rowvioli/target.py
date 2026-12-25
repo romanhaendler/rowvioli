@@ -2,11 +2,13 @@
 import contextlib
 import os
 import re
+from datetime import datetime
 from importlib.resources import files
 
 import adbc_driver_postgresql.dbapi as adbc
+from adbc_driver_postgresql import StatementOptions
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 # schema.sql is version 3; the step at index i brings version 3 + i to 3 + i + 1 (decision 54), with what a worker's
 # role needs on the objects it creates: the program grants nothing, so init prints it
 MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _rowvioli.columns TO worker;\n"
@@ -17,7 +19,9 @@ MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _
               ("sql/migrate_5_6.sql", ""),
               ("sql/migrate_6_7.sql", ""),
               # the status view replaced in place: no new object, no new right
-              ("sql/migrate_7_8.sql", "")]
+              ("sql/migrate_7_8.sql", ""),
+              # a worker deletes the old runs of its table (decision 63); without the right they stay
+              ("sql/migrate_8_9.sql", "GRANT DELETE ON _rowvioli.runs TO worker;")]
 
 # docs/target.md "Failures": a dead client or network is noticed by Postgres within seconds to a minute. The URL's
 # keepalive is libpq's, so the worker notices a dead server; SESSION is the server's, so Postgres notices a dead worker
@@ -203,7 +207,7 @@ def connect(init=False, versioned=True, pooler=True):
         if version is not None:
             grants = "\n".join(grants for _, grants in MIGRATIONS[version - 3:] if grants)
             print(f"the schema _rowvioli is brought from version {version} to {SCHEMA_VERSION}" + (
-                  "; a worker's role needs these rights on its new objects, which the program does not grant (worker "
+                  "; a worker's role needs these rights, which the program does not grant (worker "
                   "stands for that role):\n" + grants if grants else ""))
         version = SCHEMA_VERSION
     if init:
@@ -235,11 +239,48 @@ def literal(text):
         "'" + text.replace("'", "''") + "'"
 
 
-def sql(conn, query, params=None):
+# a $1 of a statement, or what may hold one that is none: a string, a quoted name, a comment
+PARAMETER = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\$(\d+)""")
+
+
+def typed(value):
+    """A parameter as a literal of the type the driver binds it with."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, int):
+        return f"({value})::bigint"
+    return literal(value.isoformat()) + "::timestamptz" if isinstance(value, datetime) else literal(value) + "::text"
+
+
+def execute(cursor, query, params=()):
+    """Sends a statement of the program in one round trip: the driver takes three for one it reads through COPY, its
+    default, and two for one with parameters, which a target far away makes seconds of a run (docs/measurements.md 22)."""
+    if params:
+        query = PARAMETER.sub(lambda m: typed(params[int(m[1]) - 1]) if m[1] else m[0], query)
+    cursor.adbc_statement.set_options(**{StatementOptions.USE_COPY.value: "false"})
+    try:
+        cursor.execute(query)
+    except adbc.Error as e:  # its message quotes the statement, whole and the line at fault, and with it the values
+        e.args = (re.sub(r"\nLINE \d+: .*\n *\^", "", str(e).replace(f" '{query}'", "", 1)),)
+        raise
+
+
+def sql(conn, query, params=()):
     """Runs one statement. Returns all rows, or None for a statement without a result."""
     with conn.cursor() as c:
-        c.execute(query, params)
+        execute(c, query, params)
         return c.fetchall() if c.description else None
+
+
+# the columns of a table by name and type as Postgres shows them; none for a table that does not exist
+COLUMNS = """SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+              WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped ORDER BY attnum"""
+
+PRIMARY_KEY = """SELECT a.attname FROM pg_index i, unnest(i.indkey) WITH ORDINALITY k(attnum, n), pg_attribute a
+                  WHERE i.indrelid = $1::regclass AND i.indisprimary AND a.attrelid = i.indrelid
+                    AND a.attnum = k.attnum ORDER BY k.n"""
 
 
 def transaction(conn, script, params=None):
@@ -248,7 +289,8 @@ def transaction(conn, script, params=None):
     try:
         for statement in script.split(";\n"):
             if statement.strip():
-                sql(conn, statement, params)
+                with conn.cursor() as c:  # the definition stays a parameter: as text a refused statement logs it whole
+                    c.execute(statement, params)
         sql(conn, "COMMIT")
     except BaseException:
         sql(conn, "ROLLBACK")

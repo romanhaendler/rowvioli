@@ -317,7 +317,8 @@ def say_answer(claim, answer):
     """A run's line for its answer: the counts of an `ok`, the reason of a failure."""
     if answer["status"] == "ok":
         # shortcut: a count of more than 8 digits pushes its line, widen when a run changes 100 million rows
-        say_run(claim, "ok", " ".join(f"{sign + format(answer[k], ','):>11}" for sign, k in zip("+~-", ("inserted", "updated", "deleted"))))
+        say_run(claim, "ok", " ".join(f"{sign + format(answer[k], ','):>11}" for sign, k in zip("+~-", ("inserted", "updated", "deleted")))
+                + (f"  what changed since {answer['read_from']}" if answer.get("read_from") else ""))
     else:
         say_run(claim, "failed", answer["reason"])
 
@@ -434,9 +435,10 @@ def record(conn, claim):
                       WHERE t.id = r."table" AND NOT EXISTS (SELECT FROM _rowvioli.runs n WHERE n."table" = t.id AND n.run > $1)""",
             [claim["run"], claim["reason"]])
     # FOR SHARE waits for a publish still committing (a run killed at COMMIT), as the UPDATE above does
-    [(status, cause, *counts)] = ask(sql, conn, "SELECT status, reason, inserted, updated, deleted FROM _rowvioli.runs"
+    [(status, cause, since, *counts)] = ask(sql, conn, "SELECT status, reason, read_from, inserted, updated, deleted FROM _rowvioli.runs"
                                                 " WHERE run = $1 FOR SHARE", [claim["run"]])
-    answer = ({"status": "ok"} | dict(zip(("inserted", "updated", "deleted"), counts)) if status == "ok"
+    answer = ({"status": "ok"} | dict(zip(("inserted", "updated", "deleted"), counts))
+              | ({"read_from": since} if since else {}) if status == "ok"
               else {"status": "failed", "reason": cause or "worker lost"})
     say_answer(claim, answer)
     return answer

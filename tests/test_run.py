@@ -734,9 +734,9 @@ def test_a_clock_set_back_between_claim_and_publish_gives_no_negative_usual_run_
 
 
 def test_a_run_tries_each_table_once_also_one_that_is_always_due(erp):  # decision 20
-    # its lead of ten seconds reaches its max_age: due again the moment it publishes
+    # the three seconds a worker needs exceed its max_age: due again the moment it publishes
     apply(erp, definition(erp, '"public.customers" = { key = ["customer_no"] }\n"public.notes" = {}\n')
-          .replace('max_age = "1h"', 'max_age = "5s"'))
+          .replace('max_age = "1h"', 'max_age = "1s"'))
     ok(erp)
     assert erp.target('select count(*) from _rowvioli.runs group by "table"') == [(1,), (1,)]
     assert erp.target("select count(*) from _rowvioli.status where due_at <= now()") == [(2,)]
@@ -748,7 +748,7 @@ def test_a_run_beside_a_work_does_not_wait_for_a_table_the_work_took_after_the_r
     erp.source("create function slowly(i int) returns int language sql as 'select pg_sleep(4); select i';"
                "create view slow as select slowly(1) as id")
     apply(erp, definition(erp, '"public.slow" = { key = ["id"] }\n"public.customers" = { key = ["customer_no"] }\n')
-          .replace('"1h"', '"5s"'))  # always due
+          .replace('"1h"', '"1s"'))  # always due
     ok(erp)
     erp.target("update _rowvioli.tables set read_at = read_at - interval '1 hour' where source_table = 'public.slow'")
     loading = "select status = 'loading' from _rowvioli.status where source_table = %s"

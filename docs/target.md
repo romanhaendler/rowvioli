@@ -52,24 +52,24 @@ Bookkeeping in the schema `_rowvioli`:
 
 ```
 sources   id, name, type, parallel, options, connection (ciphertext), key_id, enabled
-tables    id, source, source_table, target_schema, target_table, key, max_age, at, timezone, log, max_delete_share, max_seconds,
-          options, enabled, loaded_at, read_at, usual_run, attempted_at, attempts, requested_at, reason
+tables    id, source, source_table, target_schema, target_table, key, changed_at, max_age, at, timezone, log, max_delete_share,
+          max_seconds, options, enabled, loaded_at, read_at, whole_at, usual_run, attempted_at, attempts, requested_at, reason
 runs      run, table, worker, started_at, finished_at, status,
-          rows_read, inserted, updated, deleted, reason, definition, program_version, driver_version
+          read_from, rows_read, inserted, updated, deleted, reason, definition, program_version, driver_version
 status    view over tables: age, late, due_at, status and warning, computed on every query
 freshness view over tables and runs: the share of the last 30 days each table was within max_age, see "Freshness"
-meta      schema_version, max_running, definition (hash of the definition last applied)
+meta      schema_version, max_running, runs_keep, definition (hash of the definition last applied)
 columns   the columns of every mirror and change log: see "The columns table"
 columns__log, columns__history   its change log and history view
 ```
 
-`schema_version` is 8. `rowvioli init` brings a target of version 3, 4, 5, 6 or 7 to 8, and every command of this program but `init` and `status` refuses another version; what each step changes, and how to upgrade while workers run, is in [operation](operation.md#deploying-while-loads-are-running).
+`schema_version` is 9. `rowvioli init` brings a target of version 3 to 8 to 9, and every command of this program but `init` and `status` refuses another version; what each step changes, and how to upgrade while workers run, is in [operation](operation.md#deploying-while-loads-are-running).
 
 - `sources` and the first line of `tables` are the definition. Only `apply` writes them. A table row carries the settings a table may override, with the source's filled in.
 - The second line of `tables` is what the workers experienced, plus `requested_at`.
-- `runs` is a log: one row per run. Nothing reads it to decide anything.
+- `runs` is a log: one row per run. Nothing reads it to decide anything. It takes about 250 bytes a run, so 100 tables every 15 minutes write some 70 MB a month, and a run is deleted once it is older than `runs_keep`, 90 days by default ([Old runs](operation.md#the-target)). `read_from` is the time from which a table with `changed_at` read what changed, empty where the run read the whole table.
 - `status` is what people look at. It shows a table as `new`, `loading`, `ok` or `failed`, with the `reason` of a failure in a column of its own. A reason is one line: the driver's own message without its wrapper (`IO:`, `NOT_FOUND:`), traceback or the paths of a traceback, and an error the connector raised while its rows were read as the connector raised it, not as the driver wraps it. The values of the connection are removed after the line is cut, so that a password such as `query` cannot keep the wrapper in it; a value with a line break is removed before. When the driver gave none, it says so and names the step. A table whose run died shows as `failed` with the reason `worker lost`: the view finds that nobody holds the table lock any more and no reason was written. The run that next claims the table sets the dead run's row in `runs` to `failed`, reason `worker lost`, with a `finished_at`. The `age` counts from `read_at`, the moment the run that published began; `loaded_at` stays the moment of publishing. The column `late` is the age above `max_age`, empty when the promise is kept, and is filled whatever the status. The column `warning` apart from `reason` says why a table is or will be late: `runs usually take 2m 28s, so the mirror gets 5m 6s old before the next run can publish: more than max_age 5m` when twice the usual run time and ten seconds no longer fit into `max_age`, shown whether the table is late at this moment or not; when it is late, due, not loading and not failed, `due for 24m, waiting for a free slot of its source: parallel = 1` if as many tables of its source are loading as `parallel` allows, else `due for 24m and no worker took it: none is running (start rowvioli work), every slot is busy, or a worker's output says why`. A query that does not select `warning` does not compute it. A reader that may read only the status view sees both.
-- Progress is computed there too, for example `loading, 485,000 of about 1,000,000 rows`: while a table is loading, `rows_written` shows its rows so far and `rows_last_run` the rows read by its last successful run. The holder of the table lock is in `pg_locks`, its rows so far are in Postgres' own `pg_stat_progress_copy`. A worker writes nothing for it. `rows_written` is empty for a role that is neither the workers' role nor a member of `pg_read_all_stats`.
+- Progress is computed there too, for example `loading, 485,000 of about 1,000,000 rows`: while a table is loading, `rows_written` shows its rows so far and `rows_last_run` the rows read by its last successful run of the same kind (of the whole table, or of what changed). The holder of the table lock is in `pg_locks`, its rows so far are in Postgres' own `pg_stat_progress_copy`. A worker writes nothing for it. `rows_written` is empty for a role that is neither the workers' role nor a member of `pg_read_all_stats`.
 
 ### Freshness
 
@@ -279,7 +279,7 @@ UPDATE _rowvioli.runs SET status = 'ok', finished_at = now(), inserted = ..., up
 COMMIT;
 ```
 
-Where the plan holds more than added columns ([Columns](loading.md#columns)), publishing begins differently: it locks mirror, change log and history view in one statement with `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE NOWAIT`, tried again for up to ten seconds, so that a run never waits for a lock while it holds another and cannot deadlock with a consumer who reads them in another order. A run that only adds columns takes the same lock and goes on with the diff. Otherwise it then drops the history view, carries out the plan (renames, retired columns, the key, columns that go, widened types), applies the diff, creates the history view again, writes the columns table, notifies on `rowvioli_schema` and ends with the check of the target name, as above.
+Where the plan holds more than added columns ([Columns](loading.md#columns)), publishing begins differently: it locks mirror, change log and history view in one statement with `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE NOWAIT`, tried again for up to ten seconds, so that a run never waits for a lock while it holds another and cannot deadlock with a consumer who reads them in another order. Between two tries it waits for `SHARE UPDATE EXCLUSIVE` on the mirror and then on the change log, one at a time and let go at once: an autovacuum is in the way of that lock, and Postgres cancels one that somebody has waited for longer than `deadlock_timeout` (a second), while readers and writers neither hold it up nor wait behind it. It waits only while nothing but a vacuum is in the way: while a reader holds the table too, the autovacuum goes on, or it would be cancelled at every try and never end. For the same reason a table that keeps failing makes it give way only at its first, second, fourth, eighth try and so on. A cancelled one comes back by itself. A run that only adds columns takes the same lock and goes on with the diff. Otherwise it then drops the history view, carries out the plan (renames, retired columns, the key, columns that go, widened types), applies the diff, creates the history view again, writes the columns table, notifies on `rowvioli_schema` and ends with the check of the target name, as above.
 
 ## How Postgres counts
 
@@ -326,7 +326,7 @@ The prototype claimed this way with 6 workers of 4 slots, two sources with `para
 | Machine or network drops out | as above, detected through the server's TCP keepalive | about 60 s (62 s with a container's network cut, [measurements](measurements.md#11-a-worker-whose-network-is-cut)) |
 | Source is unreachable for a moment | the run fails, the next one starts a minute later | right after |
 | Source stops answering | the worker ends the run's process after `max_seconds` | right after |
-| A table fails again and again | the pause doubles up to `max_age`. The status shows the reason and the number of attempts. | |
+| A table fails again and again | the pause doubles up to `max_age` (up to a minute for a shorter one). The status shows the reason and the number of attempts. | |
 | A connector is not installed on a worker | the run fails with a reason that names the worker | right after |
 | The target fails over to another node | connections drop, running loads end without publishing, the retry catches up | with the connection |
 | An object of a consumer depends on a column, type or key that would change | the run fails and names the object, nothing is published | right after; the next run goes on once the object is changed |

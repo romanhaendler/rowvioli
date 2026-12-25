@@ -51,7 +51,9 @@ The target stores only facts per table. When a table is due is computed from the
 | `at`, `timezone` | load times and the time zone they are meant in | `apply` |
 | `loaded_at` | when the table was last published | the worker, inside the publishing transaction |
 | `read_at` | when the run whose rows are published began; the age counts from it | the worker, inside the publishing transaction |
-| `usual_run` | the usual run time: the mean of the last run's time and the value before, so each older run counts half as much | the worker, inside the publishing transaction |
+| `usual_run` | the usual run time: the mean of the last run's time and the value before, so each older run counts half as much; of a table with `changed_at`, of its reads of what changed | the worker, inside the publishing transaction |
+| `changed_at` | the column that says when a row last changed | `apply` |
+| `whole_at` | when the last published run that read the whole table began | the worker, inside the publishing transaction; `apply` empties it when it changes how the table is read |
 | `attempted_at` | when the last run began | the worker, when it claims the table |
 | `attempts` | runs since the last success | the worker: plus one when claiming, zero on success |
 | `requested_at` | when somebody asked for a load now | a person or another system |
@@ -68,9 +70,9 @@ due_at =  at once                       if never attempted
 
 - **Load times.** A load time is a request the clock makes. Everything said about a request under [Loading now](#loading-now) holds for it. A table loaded at times of day takes a `max_age` above the gap between its load times, or it is read once more before each: with `at = ["02:00"]` and `max_age = "1d"` early by the lead for the `max_age` (below), and again at 02:00. Both promises are kept (decision 60).
 
-- **Early by the run.** A table is due early enough that a run twice as long as usual, and the ten seconds a worker needs to take it, still publishes before the mirror reaches its `max_age`. A table of `5m` with runs of 30 seconds is due at 3m 50s. Without a usual run time (never published) only the ten seconds count; a due time before `loaded_at` is simply due now. So a table is read every `max_age` minus the lead, a little more often than once per `max_age`, and without a break when its runs take a third of `max_age` or more. A table can keep its `max_age` only if twice its usual run time and ten seconds fit into it; otherwise it is late in every cycle and `status` says so ([Operation](operation.md)). A load time stays the moment the read begins.
+- **Early by the run.** A table is due early enough that a run twice as long as usual, and the ten seconds a worker needs to take it, still publishes before the mirror reaches its `max_age`. A table of `5m` with runs of 30 seconds is due at 3m 50s. Of a `max_age` below 20 seconds the ten seconds would leave little or nothing, so half of it counts instead, but at least three seconds, since a worker looks every two: a table of `10s` is due after some five seconds. One of about `3s` and less loads without a break; that may keep it, but nothing promises it, and `status` warns. Without a usual run time (never published) only the ten seconds count, or what stands for them; a due time before `loaded_at` is simply due now. So a table is read every `max_age` minus the lead, a little more often than once per `max_age`, and without a break when its runs take a third of `max_age` or more. A table can keep its `max_age` only if twice its usual run time and these seconds fit into it; otherwise it is late in every cycle and `status` says so ([Operation](operation.md)). A load time stays the moment the read begins.
 - **Order.** A worker takes a table that was never tried (`new`) first, then the table that is the most overdue measured against its own `max_age`. A five-minute table that is two minutes late overtakes hourly tables that are ten minutes late, and a new table does not wait behind tables that stay overdue: it is due the moment it comes and would count as hardly late at all. Once tried, a table that failed takes its turn by how overdue it is, so tables that always fail cannot take every slot. A table that cannot keep its `max_age` (the slow-run warning of `status`) is due again the moment it publishes, so by this order it stays ahead of tables that could keep theirs; with too few slots those wait and get late.
-- **Retry.** After a run that did not succeed, the pause is one minute, then 2, 4, 8 minutes and so on, but never longer than `max_age`. A success resets it. A nightly table that fails at 02:00 is tried again at 02:01, 02:03, 02:07, 02:15, 02:31, 03:03 and so on.
+- **Retry.** After a run that did not succeed, the pause is one minute, then 2, 4, 8 minutes and so on, but never longer than `max_age`. With a `max_age` below a minute it begins with that and doubles up to a minute: 5, 10, 20, 40, 60 seconds for `5s`, so that a source that is down is not asked all the time. A success resets it. A nightly table that fails at 02:00 is tried again at 02:01, 02:03, 02:07, 02:15, 02:31, 03:03 and so on.
 - **A crash needs no bookkeeping.** The attempt was counted when the table was claimed and the success never came. The pause follows from that. A crashed worker and a failed check go through the same formula.
 - **A changed `max_age`, `at` or `timezone` takes effect at once**, because nothing derived is stored. A shortened `max_age` makes a table late at once if its age is above it.
 - **All times come from the clock of the target.** Clocks of workers and callers do not matter.
@@ -127,6 +129,20 @@ flowchart TD
 Until the COMMIT in step 6, consumers see the old state. Any abort before that leaves the target table unchanged.
 
 Three things hang on the control connection inside Postgres: the table lock, the TEMP tables and the open transaction. If the process dies in the middle of a step, Postgres removes all three. Nothing has to be cleaned up, and the run shows as dead until the retry.
+
+### Reading what changed
+
+A table with `changed_at` (decision 61) takes the same path; only step 3 reads less, and step 5 finds no deletions.
+
+**The whole table is read** when somebody asked for it since the last whole read that was published began, by a request or a load time; at the first run; at the first run after `apply` changed the table's `key`, `changed_at`, options, target name or its source's type or options; when the mirror is empty, missing or lacks the column; when the run would change the columns or the key of the mirror, since a new column would stay empty in every row not read; and when a consumer's constraint on the mirror refuses what changed, such as a unique index whose value moved from a deleted row to a new one. A whole read that fails is tried again as a whole read. `apply` cannot see that a connection now leads to another database, since it is sealed: ask for the source's tables then (`rowvioli run erp`).
+
+**Otherwise the run reads the rows whose `changed_at` is at or after the newest one of the mirror less one hour**, and those without one. The hour is for a transaction of the source that set the time before it committed. What is read again and has not changed writes nothing.
+
+- **A time after the last read** does not count as the newest, or one row dated 2099 would end the reading of changes; such a row is read each time. A `timestamp` or a `date` says no zone, so there only what is at least 12 hours older than the last read counts, the distance of the zone furthest west from UTC: no zone, and no change of the source's or its session's, loses a row, and in exchange each run reads the changes of the last half day again (a day and a half in the zones furthest east). A `timestamptz` read by `postgres` is exact and reads the last hour; through `odbc` a driver may deliver one as a local time, which counts as a `timestamp`.
+- **`max_delete_share` and the protection against zero rows** judge the whole reads only: a read of what changed deletes nothing, and finding nothing is its usual result.
+- **A row deleted from the mirror by hand** comes back with the next whole read.
+- `_rowvioli.runs.read_from` says from when a run read, and is empty for the whole table; `rows_read` counts what it read.
+- The newest time is asked of the mirror, which Postgres reads whole for it unless an index on the column answers (`CREATE INDEX ON raw_erp.orders (updated_at)`); in the source an index on the column is what makes the read fast.
 
 ### How the program works
 
@@ -378,7 +394,7 @@ None of these states is stored. They follow from the facts in the row and from t
 ### Rules
 
 - **One process per run.** The worker starts a process for every table it loads. A hanging run is ended after `max_seconds`, and a crashing driver takes only its own table with it.
-- **Three limits.** `--slots` limits what one machine loads at the same time. `parallel` limits what a source has to bear. `max_running` in `_rowvioli.meta` limits what the target has to bear. The last two are counted in the target, across all workers.
+- **Three limits.** `--slots` limits what one machine loads at the same time. `parallel` limits what a source has to bear. `max_running` limits what the target has to bear, 20 unless `rowvioli.toml` says otherwise ([Definition](definition.md)). The last two are counted in the target, across all workers.
 - **Connections to the target.** One per running table, plus one per worker with which it asks whether something is claimable: due, and within `parallel` and `max_running`.
 - **All workers on one target are equipped alike.** A worker takes any due table. If its connector is missing or the connection cannot be decrypted, the run fails with a reason that names the worker, for example `connector "sap" is not installed on worker etl-02`. Providing the connectors is the operator's task.
 - **The definition is read when a table starts.** A change made by `apply` never interrupts a running load.

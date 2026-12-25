@@ -11,6 +11,7 @@ from . import definition, reason, seal, target
 
 def apply(directory, key_file, init=False):
     sources, tables, digest = definition.read(directory, os.environ)
+    project = definition.project(directory)
     try:
         public = seal.public_key(key_file)
     except OSError as e:
@@ -45,7 +46,15 @@ def apply(directory, key_file, init=False):
         changed.append("disabled, since no longer in the definition: " + " and ".join(
             f"{len(names)} {kind}" + (f" ({', '.join(names)})" if len(names) <= 5 else "")
             for kind, names in zip(("sources", "tables"), gone) if names))
-    payload = json.dumps({"sources": sources, "tables": tables, "definition": digest}, default=str)
+    if project:  # somebody may have set another value by SQL, so each change is said
+        running, keep = target.sql(conn, "SELECT max_running, extract(epoch FROM runs_keep)::bigint FROM _rowvioli.meta")[0]
+        for k, was, now in (("max_running", running, project["max_running"]),
+                            ("runs_keep", keep, definition.seconds(project["runs_keep"]))):
+            if was != now:
+                changed.append(f"{k} changes from " + " to ".join(
+                    definition.duration(v) if k == "runs_keep" else str(v) for v in (was, now)))
+    payload = json.dumps({"sources": sources, "tables": tables, "definition": digest, "project": project and project | {
+        "runs_keep": definition.interval(project["runs_keep"], definition.PROJECT, "runs_keep")}}, default=str)
     try:
         target.transaction(conn, files(__package__).joinpath("sql/apply.sql").read_text(), [payload])
     except adbc.Error as e:  # Postgres names what it refused, for example a time zone it does not know

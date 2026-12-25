@@ -17,13 +17,17 @@ UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 TABLE_SETTINGS = {"max_age": str, "log": bool, "max_delete_share": (int, float), "max_seconds": int, "at": list,
                   "timezone": str, "target_schema": str, "log_keep": str}
 # settings of a table only, not of the source and not a connector option; `renamed` travels with the options
-TABLE_ONLY = {"key": list, "target_table": str, "renamed": dict}
+TABLE_ONLY = {"key": list, "changed_at": str, "target_table": str, "renamed": dict}
 # the columns a change log and its history view carry beside the table's (decision 54)
 RESERVED = ["_op", "_run", "_loaded_at", "_valid_from", "_valid_to"]
 DEFAULTS = {"log": True, "max_delete_share": 0.5, "max_seconds": 3600}
 SOURCE_SETTINGS = {"type": str, "connection": dict, "tables": dict, "parallel": int,
                    **TABLE_SETTINGS}
-RANGES = {"parallel": (lambda v: v >= 1, "at least 1"), "max_delete_share": (lambda v: 0 <= v <= 1, "between 0 and 1"),
+# what holds for the target as a whole, in the file PROJECT directly in the directory (decision 63), and the defaults
+PROJECT, PROJECT_SETTINGS = "rowvioli.toml", {"max_running": int, "runs_keep": str}
+PROJECT_DEFAULTS = {"max_running": 20, "runs_keep": "90d"}
+RANGES = {"parallel": (lambda v: v >= 1, "at least 1"), "max_running": (lambda v: 1 <= v <= 10000, "between 1 and 10000"),
+          "max_delete_share": (lambda v: 0 <= v <= 1, "between 0 and 1"),
           "max_seconds": (lambda v: v > 0, "greater than 0")}
 KINDS = {str: "a string", bool: "true or false", int: "a whole number", (int, float): "a number", dict: "a table",
          list: "a list"}
@@ -45,6 +49,36 @@ def clean(where, setting, name, invisible=False):
         raise SystemExit(f"{where}: {setting} {shown} holds a {kind} character")
 
 
+def parsed(path, label):
+    try:
+        with open(path, "rb") as f:  # TOML is UTF-8, whatever the platform's encoding is
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise SystemExit(f"{label}: {e}")
+    except UnicodeDecodeError:
+        raise SystemExit(f"{label}: cannot be read: it is not UTF-8; save it as UTF-8") from None
+    except OSError as e:
+        raise SystemExit(f"{label}: cannot be read: {e.strerror}")
+
+
+def project(directory):
+    """The settings of rowvioli.toml, one it leaves out with its default; None without the file or without a
+    setting in it. A table in it is a source, as in every file."""
+    path = Path(directory, PROJECT)
+    if not os.path.lexists(path):
+        return None
+    given = {k: v for k, v in parsed(path, PROJECT).items() if not isinstance(v, dict)}
+    for k in given.keys() - PROJECT_SETTINGS.keys():
+        clean(PROJECT, "setting", k)
+        raise SystemExit(f"{PROJECT}: {k} is not a setting; it knows {' and '.join(PROJECT_SETTINGS)}")
+    settings(given, PROJECT_SETTINGS, PROJECT)
+    if "runs_keep" in given:
+        interval(given["runs_keep"], PROJECT, "runs_keep")
+        if seconds(given["runs_keep"]) < 31 * 86400:
+            raise SystemExit(f"{PROJECT}: runs_keep must be at least 31d: the freshness view reads the runs of a month")
+    return PROJECT_DEFAULTS | given if given else None
+
+
 def read(directory, env=None, only=None):
     """Reads and checks every *.toml in the directory and its subfolders. With env, the placeholders of each
     connection are filled in from it; without, they are only checked. With `only`, just that source's are filled:
@@ -58,16 +92,13 @@ def read(directory, env=None, only=None):
                          "sources/erp.toml; applying none would disable every table")
     for path in files:
         label = path.relative_to(directory).as_posix()
-        try:
-            with open(path, "rb") as f:  # TOML is UTF-8, whatever the platform's encoding is
-                data = tomllib.load(f)
-        except tomllib.TOMLDecodeError as e:
-            raise SystemExit(f"{label}: {e}")
-        except UnicodeDecodeError:
-            raise SystemExit(f"{label}: cannot be read: it is not UTF-8; save it as UTF-8") from None
-        except OSError as e:
-            raise SystemExit(f"{label}: cannot be read: {e.strerror}")
-        for name, s in data.items():
+        if label == PROJECT:
+            project(directory)
+        for name, s in parsed(path, label).items():
+            if name in PROJECT_SETTINGS and not isinstance(s, dict):
+                if label == PROJECT:
+                    continue
+                raise SystemExit(f"{label}: {name} belongs in {PROJECT}, directly in the directory of the definition")
             clean(label, "source name", name, invisible=True)
             where = f"{label}: {name}"
             if name in whole:
@@ -114,6 +145,15 @@ def read(directory, env=None, only=None):
                     raise SystemExit(f"{spot}: key must name each column once")
                 for c in key or []:
                     clean(spot, "key", c)
+                if (changed_at := t.get("changed_at")) is not None:  # decision 61
+                    clean(spot, "changed_at", changed_at)
+                    if not changed_at or not key:
+                        raise SystemExit(f"{spot}: changed_at must name a column" if not changed_at else
+                                         f"{spot}: changed_at needs a key, by which a row that changed finds the one "
+                                         "it replaces in the mirror")
+                    if s["type"] in ("file", "rest"):
+                        raise SystemExit(f"{spot}: changed_at has no effect: the {s['type']} connector reads every row "
+                                         "on every run; postgres and odbc read what changed")
                 renamed = t.get("renamed", {})  # new name = "old name" (decision 54)
                 if not all(isinstance(old, str) and old and new for new, old in renamed.items()) \
                         or len(set(renamed.values())) < len(renamed):
@@ -162,12 +202,14 @@ def read(directory, env=None, only=None):
                     raise SystemExit(f"{spot}: log_keep has no effect: the table keeps no change log, since "
                                      + ("it has no key" if not key else "log = false"))
                 tables.append({"source": name, "source_table": table, "target_schema": schema,
-                               "target_table": target, "key": key,
+                               "target_table": target, "key": key, "changed_at": changed_at,
                                "max_age": interval(t.get("max_age", s["max_age"]), spot),
                                **{k: t.get(k, s.get(k, DEFAULTS[k])) for k in DEFAULTS},
                                **times, "log_keep": keep if keep is None else interval(keep, spot, "log_keep"),
                                "options": ordered({k: v for k, v in t.items() if k not in TABLE_SETTINGS
                                                    and (k not in TABLE_ONLY or k == "renamed")})})
+    if not whole and Path(directory, PROJECT) in files:
+        raise SystemExit(f"{directory} holds no source, only {PROJECT}: applying it would disable every table")
     # of the text as written: placeholders stay unfilled, so the hash says nothing about a secret
     digest = hashlib.sha256(json.dumps(whole, sort_keys=True, default=str).encode()).hexdigest()
     return sources, tables, digest
@@ -251,6 +293,11 @@ def interval(value, where, setting="max_age"):
         raise SystemExit(f"{where}: {setting} {value!r} is not a whole number above 0 of the digits 0 to 9 with s, m, "
                          "h or d")
     return f"{m[1]} {UNITS[m[2]]}"
+
+
+def seconds(value):
+    """The seconds of a duration that interval() took."""
+    return int(value[:-1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[value[-1]]
 
 
 def duration(seconds):

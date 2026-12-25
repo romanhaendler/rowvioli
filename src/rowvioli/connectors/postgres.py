@@ -5,7 +5,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ..contract import INFINITY, TYPE, known_options, version
-from ..target import quote, unquoted
+from ..target import literal, quote, sql, unquoted
 
 # the reader's version, so that columns another one delivers are recorded as by = reader (decision 54)
 driver_version = version("adbc-driver-postgresql")
@@ -14,12 +14,12 @@ driver_version = version("adbc-driver-postgresql")
 # sets it back (contract.INFINITY); -infinity, which it reads as LOW, and a date's infinity it writes as they were. A
 # moment from the placeholder on it reads wrapped too, below LOW
 WRAPPED, PLACEHOLDER, LOW = -2**63 + 946_684_800_000_000 - 1, 2**63 - 1, -2**63 + 946_684_800_000_000
-# the driver reads text as UTF8: a LATIN1 database's Müller arrived as bytes the target refused
-UTF8 = "SET client_encoding = 'UTF8'"
 # what the source's server, database or role may set must not change what arrives: ISO output without touching the
 # order of input, the rest as Postgres ships it. TimeZone stays the role's, since a view of the source may compute with it
-PINNED = ("SET DateStyle = 'ISO'", "SET IntervalStyle = 'postgres'", "SET extra_float_digits = 1",
-          "SET standard_conforming_strings = on", UTF8)
+PINNED = "SELECT " + ", ".join(f"set_config('{name}', '{value}', false)" for name, value in {
+    "DateStyle": "ISO", "IntervalStyle": "postgres", "extra_float_digits": "1", "standard_conforming_strings": "on",
+    # the driver reads text as UTF8: a LATIN1 database's Müller arrived as bytes the target refused
+    "client_encoding": "UTF8"}.items())
 # the types Postgres brings whose text the driver cannot read and whose equality is identity, with an ordering, so that
 # the diff and a table without a key can compare them: they go through text with their type, as does an array of them.
 # bit and varbit go as bit varying without a length: a cast to bit, which is bit(1), would cut (docs/connectors.md)
@@ -27,7 +27,7 @@ NAMED = {**{n: n for n in ("inet", "cidr", "macaddr", "macaddr8", "timetz", "tsv
          **{r + k: r + k for r in ("int4", "int8", "num", "ts", "tstz", "date") for k in ("range", "multirange")},
          "bit": "bit varying", "varbit": "bit varying"}
 # the type the driver's ingest makes of the item of a list, which an array's text is cast to in the target, so that a
-# mirror's array column keeps its type; json as jsonb, as staging makes it (load.JSONB)
+# mirror's array column keeps its type; json as jsonb, as staging makes it (stage.JSONB)
 ITEM = {"int16": "smallint", "int32": "integer", "int64": "bigint", "float": "real", "double": "double precision",
         "bool": "boolean", "date32[day]": "date", "time64[us]": "time", "timestamp[us]": "timestamp",
         "timestamp[us, tz=UTC]": "timestamptz", "month_day_nano_interval": "interval", "binary": "bytea",
@@ -51,11 +51,6 @@ CATALOGUE = """WITH RECURSIVE c(name, is_array, type, typmod, num) AS (
                 ORDER BY num"""
 
 
-def _pin(cur):
-    for sql in PINNED:
-        cur.execute(sql)
-
-
 def refused(url):
     """The sentence that refuses a `url` that is no URL, without connecting, or None. libpq reads a password with a
     space in a keyword/value string as two words and quotes the second in its refusal."""
@@ -67,7 +62,9 @@ def refused(url):
 def _connect(url):
     if sentence := refused(url):
         raise Exception(sentence)
-    return unquoted(url)
+    conn = unquoted(url)
+    sql(conn, PINNED)
+    return conn
 
 
 def _name(table):
@@ -78,14 +75,16 @@ def _name(table):
     return ".".join(quote(p) for p in parts)
 
 
-def read(connection, table, options):
+def read_changes(connection, table, options, column, since):
+    return read(connection, table, options, (column, since))
+
+
+def read(connection, table, options, changes=None):
     known_options("postgres", table, options)
     conn = _connect(connection["url"])
-    cur = conn.cursor()
-    _pin(cur)
     name = _name(table)
     try:
-        cur.execute(CATALOGUE, [name])
+        catalogue = {n: rest for n, *rest in sql(conn, CATALOGUE, [name])}
     except Exception as e:
         # an unquoted name whose dot may be one of the name: three parts read as database.schema.table, of another
         # database (0A000), two as a schema that does not exist (3F000)
@@ -98,15 +97,23 @@ def read(connection, table, options):
                         f"{table}: the schema {schema} does not exist in the source; rowvioli list with the source's "
                         "name shows its tables, and a table whose name holds a dot in double quotes, as the "
                         "definition takes it") from None
-    catalogue = {n: rest for n, *rest in cur.fetchall()}
+    cur = conn.cursor()
     # the schema without running the query; each column is read as the type that arrives faithfully. An array of a
     # type the driver cannot name is read as text all the same (_read_as): asked as itself, it gave the name of a domain
     # over the type unescaped into JSON, and one with a double quote or a backslash failed the schema
     fields = cur.adbc_execute_schema("SELECT " + ", ".join(f"{quote(n)}::text AS {quote(n)}" if array and type in NAMED
                                                            else quote(n) for n, (array, type, _) in catalogue.items())
                                      + " FROM " + name)
+    where = ""
+    if changes:  # `since` as ISO text with its offset, which the column's own type reads
+        column, since = changes
+        if column not in catalogue:
+            raise Exception(f"{table} has no column {column}, which changed_at names")
+        if not pa.types.is_temporal(type := fields.field(column).type) or pa.types.is_time(type):
+            raise Exception(f"{table}: changed_at names {column}, which is no date, timestamp or timestamptz")
+        where = f" WHERE {quote(column)} >= {literal(since.isoformat())} OR {quote(column)} IS NULL"
     read_as = [_read_as(f, *catalogue[f.name]) for f in fields]
-    cur.execute(f"SELECT {', '.join(column for column, _ in read_as)} FROM {name}")
+    cur.execute(f"SELECT {', '.join(column for column, _ in read_as)} FROM {name}{where}")
     # the driver manager's own reader: an error while rows arrive keeps Postgres's SQLSTATE and fields, which decide
     # what of its message a reason shows (decision 54, item 8); fetch_record_batch() gives Arrow's, with the text alone,
     # which a reason would show. A private attribute: pyproject.toml keeps the driver manager below 2
@@ -140,9 +147,8 @@ def _finite(table, column, field):
 
 def tables(connection):
     """Every table outside the system schemas as `schema.table`, with its primary key in key order or None."""
-    with _connect(connection["url"]) as conn, conn.cursor() as cur:
-        _pin(cur)
-        cur.execute(r"""
+    with _connect(connection["url"]) as conn:
+        return dict(sql(conn, r"""
             SELECT (SELECT string_agg(CASE WHEN p ~ '^"|\.' THEN '"' || replace(p, '"', '""') || '"' ELSE p END, '.'
                                       ORDER BY i)  -- a part with a dot in quotes, as read() takes it
                       FROM unnest(ARRAY[n.nspname::text, c.relname::text]) WITH ORDINALITY u(p, i)),
@@ -152,8 +158,7 @@ def tables(connection):
               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
                AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%'
-             ORDER BY 1""")
-        return dict(cur.fetchall())
+             ORDER BY 1"""))
 
 
 def _read_as(field, array, name, written):
