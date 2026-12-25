@@ -1,12 +1,15 @@
 -- Version 8 to 9: a table with changed_at reads what changed (decision 61). whole_at is when the last published read of
 -- the whole table began, read_from the moment from which a run read, as it was given to the source, null for the whole
--- table. The status view compares the rows of a run under way with the last run of its kind. No worker of 0.10.1 or
+-- table. The status view compares the rows of a run under way with the last run of its kind. Decision 63: a short
+-- max_age is due and pauses in proportion, and runs_keep is how long a run stays in runs. No worker of 0.10.1 or
 -- before works with version 9. The view is replaced in place, so grants on it stay.
 UPDATE _rowvioli.meta SET schema_version = 9;
 
 ALTER TABLE _rowvioli.tables ADD changed_at text, ADD whole_at timestamptz;
 
 ALTER TABLE _rowvioli.runs ADD read_from text;
+
+ALTER TABLE _rowvioli.meta ADD runs_keep interval NOT NULL DEFAULT '90 days';
 
 CREATE OR REPLACE VIEW _rowvioli.status AS
 SELECT t.id, s.id AS source_id, t.source, t.source_table,
@@ -23,13 +26,13 @@ SELECT t.id, s.id AS source_id, t.source, t.source_table,
                                          ORDER BY n.run DESC LIMIT 1)
          ORDER BY r.run DESC LIMIT 1) AS rows_last_run,
        t.read_at, t.usual_run, l.late,
-       -- why a table cannot keep its max_age: it is late in every cycle once twice its usual run and the ten seconds
-       -- (the lead of the due rule) do not fit into it; else, while it is late, that it waits for a slot of its source
+       -- why a table cannot keep its max_age: it is late in every cycle once the lead of the due rule does not fit
+       -- into it; else, while it is late, that it waits for a slot of its source
        -- (parallel) or that no worker took it. Apart from reason, which says why the last run failed. One
        -- scalar subquery, so that a query which does not select warning (the claim) does not pay for it
        (SELECT format(max(m.sentence), VARIADIC array_agg(f.text ORDER BY u.i))
           FROM (SELECT CASE
-                  WHEN 2 * t.usual_run + interval '10 seconds' > t.max_age
+                  WHEN t.usual_run IS NOT NULL AND e.lead > t.max_age
                   THEN 'runs usually take %s, so the mirror gets %s old before the next run can publish: more than '
                        'max_age %s'
                   WHEN l.late IS NOT NULL AND st.status = 'ok' AND d.due_at <= now()
@@ -39,8 +42,8 @@ SELECT t.id, s.id AS source_id, t.source, t.source_table,
                                  'slot is busy, or a worker''s output says why'
                        END
                 END AS sentence,
-                CASE WHEN 2 * t.usual_run + interval '10 seconds' > t.max_age
-                     THEN ARRAY[t.usual_run, 2 * t.usual_run + interval '10 seconds', t.max_age]
+                CASE WHEN t.usual_run IS NOT NULL AND e.lead > t.max_age
+                     THEN ARRAY[t.usual_run, e.lead, t.max_age]
                      ELSE ARRAY[now() - d.due_at]
                 END AS spans) m,
                -- the durations as `rowvioli status` writes them (definition.duration): the first two of d, h, m, s
@@ -55,14 +58,17 @@ SELECT t.id, s.id AS source_id, t.source, t.source_table,
          WHERE m.sentence IS NOT NULL) AS warning
   FROM _rowvioli.tables t
   JOIN _rowvioli.sources s ON s.name = t.source
+ -- the lead: early enough that a run twice as long as usual, taken by a worker within ten seconds, publishes in time,
+ -- of a max_age below 20 seconds half of it, but never less than a worker needs, which looks every two seconds
+ CROSS JOIN LATERAL (SELECT 2 * coalesce(t.usual_run, interval '0')
+                            + least(interval '10 seconds', greatest(interval '3 seconds', t.max_age / 2)) AS lead) e
  CROSS JOIN LATERAL (SELECT least(CASE
          WHEN t.attempted_at IS NULL THEN now()
          WHEN t.requested_at > t.attempted_at THEN t.requested_at
-         -- early enough that a run twice as long as usual, taken by a worker within ten seconds, publishes in time
-         WHEN t.attempts = 0
-         THEN t.read_at + t.max_age - (2 * coalesce(t.usual_run, interval '0') + interval '10 seconds')
-         -- the pause: one minute, doubled per further attempt, never longer than max_age
-         ELSE t.attempted_at + least(interval '1 minute' * power(2, least(t.attempts - 1, 30)), t.max_age)
+         WHEN t.attempts = 0 THEN t.read_at + t.max_age - e.lead
+         -- the pause: one minute, or max_age if that is shorter, doubled per further attempt up to the longer of the two
+         ELSE t.attempted_at + least(least(interval '1 minute', t.max_age) * power(2, least(t.attempts - 1, 30)),
+                                     greatest(interval '1 minute', t.max_age))
        END,
        -- the next load time: a request the clock makes, so it counts in every state (decision 36).
        -- The day the last run began and the day after hold every candidate.

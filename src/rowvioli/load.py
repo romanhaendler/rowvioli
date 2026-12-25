@@ -6,6 +6,7 @@ object per line: {"claimed": <target table>, "run", "max_seconds"} right after t
 {"long": <what>} before a step of a change that may outlast max_seconds and {"long": null} after it, and
 {"table": <target table>, "status", ...counts or "reason"} at the end. It prints nothing if it claimed nothing.
 """
+import contextlib
 import importlib.metadata
 import json
 import os
@@ -28,6 +29,10 @@ TABLE = """SELECT t.id, s.name AS source, s.type, s.connection, s.key_id, t.sour
                   t.target_table AS "table", t.key, t.log, t.max_seconds, (s.options || t.options)::text AS options,
                   t.max_delete_share::float8 AS max_delete_share, t.loaded_at IS NOT NULL AS loaded,
                   t.changed_at, t.read_at,
+                  -- decision 63: whether the table's oldest run is one to delete, and the role may
+                  has_table_privilege('_rowvioli.runs', 'DELETE') AND (
+                      SELECT coalesce(r.finished_at, r.started_at) < now() - m.runs_keep
+                        FROM _rowvioli.runs r, _rowvioli.meta m WHERE r."table" = t.id ORDER BY r.run LIMIT 1) AS old_runs,
                   -- decision 61: asked for since the last whole read began, by a request or a load time, of which the
                   -- last is today's or yesterday's; or never read whole as the definition says now
                   t.whole_at IS NULL OR coalesce(t.requested_at > t.whole_at, false) OR EXISTS (
@@ -294,6 +299,19 @@ def orphaned():
     os._exit(1)
 
 
+def forget(conn, t):
+    """Decision 63: deletes the old ones among the table's oldest 100 runs, so that each run takes away more than it
+    adds and none has a long backlog to clear. The last publish of more than 31 days ago stays, as do those after it: the
+    freshness view reads them."""
+    sql(conn, """WITH oldest AS (SELECT run, status, coalesce(finished_at, started_at) AS ended FROM _rowvioli.runs
+                                  WHERE "table" = $1 ORDER BY run LIMIT 100)
+                 DELETE FROM _rowvioli.runs r USING oldest o, _rowvioli.meta m
+                  WHERE r.run = o.run AND o.ended < now() - m.runs_keep
+                    AND (o.status <> 'ok' OR EXISTS (SELECT FROM oldest n WHERE n.status = 'ok' AND n.run > o.run
+                                                                            AND n.ended < now() - interval '31 days'))""",
+        [t["id"]])
+
+
 def main(worker, source, table, since=""):
     if hasattr(signal, "SIGBREAK"):  # Ctrl+Break reaches the run processes too, and they are to finish (decision 33)
         signal.signal(signal.SIGBREAK, signal.SIG_IGN)
@@ -327,6 +345,9 @@ def main(worker, source, table, since=""):
         except Exception:  # the target dropped the connection: the lock went with it, nothing can be stored
             answer = {"status": "failed", "reason": "connection to the target lost"}
     say(table=t["name"], **answer)
+    if t["old_runs"]:
+        with contextlib.suppress(Exception):  # after the answer: the run is over, and the next one tries again
+            forget(conn, t)
     conn.close()
 
 

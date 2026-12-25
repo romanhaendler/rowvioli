@@ -20,8 +20,8 @@ MIGRATIONS = [("sql/migrate_3_4.sql", "GRANT SELECT, INSERT, UPDATE, DELETE ON _
               ("sql/migrate_6_7.sql", ""),
               # the status view replaced in place: no new object, no new right
               ("sql/migrate_7_8.sql", ""),
-              # new columns of tables and runs and the status view replaced in place: no new object, no new right
-              ("sql/migrate_8_9.sql", "")]
+              # a worker deletes the old runs of its table (decision 63); without the right they stay
+              ("sql/migrate_8_9.sql", "GRANT DELETE ON _rowvioli.runs TO worker;")]
 
 # docs/target.md "Failures": a dead client or network is noticed by Postgres within seconds to a minute. The URL's
 # keepalive is libpq's, so the worker notices a dead server; SESSION is the server's, so Postgres notices a dead worker
@@ -207,7 +207,7 @@ def connect(init=False, versioned=True, pooler=True):
         if version is not None:
             grants = "\n".join(grants for _, grants in MIGRATIONS[version - 3:] if grants)
             print(f"the schema _rowvioli is brought from version {version} to {SCHEMA_VERSION}" + (
-                  "; a worker's role needs these rights on its new objects, which the program does not grant (worker "
+                  "; a worker's role needs these rights, which the program does not grant (worker "
                   "stands for that role):\n" + grants if grants else ""))
         version = SCHEMA_VERSION
     if init:

@@ -316,9 +316,14 @@ def lock(conn, t):
             if time.monotonic() > t["tries"]:  # since the first try (load)
                 raise Exception(f"{t['name']}, its change log or its history view stayed in use for 10 s, so its "
                                 "columns could not change; the next run tries again") from None
-            for name in objects:
-                if name != history:  # a view has no autovacuum
-                    give_way(conn, name, t["tries"])
+            # only if nothing but a vacuum is in the way: cancelled at every try of every run while a reader holds the
+            # table, an autovacuum would never end
+            if sql(conn, f"""SELECT NOT EXISTS (SELECT FROM pg_locks WHERE granted AND mode <> 'ShareUpdateExclusiveLock'
+                                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                                 AND relation IN ({', '.join(f'to_regclass({literal(n)})' for n in objects)}))""")[0][0]:
+                for name in objects:
+                    if name != history:  # a view has no autovacuum
+                        give_way(conn, name, t["tries"])
             time.sleep(0.1)
 
 

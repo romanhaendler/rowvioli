@@ -53,7 +53,8 @@ def version_8(rv):
     view = "CREATE OR REPLACE VIEW _rowvioli.status"
     [(owner,)] = rv.target("select relowner::regrole::text from pg_class where oid = '_rowvioli.runs'::regclass")
     rv.target("alter table _rowvioli.runs drop column read_from cascade")  # and the status view
-    rv.target("alter table _rowvioli.tables drop column changed_at, drop column whole_at")
+    rv.target("alter table _rowvioli.tables drop column changed_at, drop column whole_at; "
+              "alter table _rowvioli.meta drop column runs_keep")
     rv.target(view + files("rowvioli").joinpath("sql", "migrate_7_8.sql").read_text().split(view)[1])
     rv.target(f"alter view _rowvioli.status owner to {owner}")
     rv.target("update _rowvioli.meta set schema_version = 8")
@@ -111,6 +112,8 @@ def test_init_brings_a_version_3_target_up_and_changes_nothing_else(rv):
 
 
 READY = "the schema _rowvioli is ready in the target\n"
+DELETE = "; a worker's role needs these rights, which the program does not grant (worker stands for that role):\n" \
+         "GRANT DELETE ON _rowvioli.runs TO worker;\n"  # from version 9
 
 
 def test_init_brings_a_version_4_target_up_and_changes_nothing_else(rv):
@@ -122,14 +125,14 @@ def test_init_brings_a_version_4_target_up_and_changes_nothing_else(rv):
     assert r.returncode == 0, r.stdout + r.stderr
     # status under the worker's role shows kept with it (story 45)
     assert [line for line in r.stdout.splitlines() if "GRANT" in line] == [
-        "GRANT SELECT ON _rowvioli.freshness TO worker;"], r.stdout
+        "GRANT SELECT ON _rowvioli.freshness TO worker;", "GRANT DELETE ON _rowvioli.runs TO worker;"], r.stdout
     assert rv.target(SHAPE) == shape
     assert sorted(rv.target("select indexdef from pg_indexes where schemaname = '_rowvioli'")) == sorted(indexes)
     assert rv.target("select schema_version from _rowvioli.meta") == [(SCHEMA_VERSION,)]
     assert rv.run("init").stdout == "the schema _rowvioli is ready in the target\n"
 
 
-def test_init_brings_a_version_5_target_up_without_a_grant_and_a_role_keeps_its_right_to_read_the_views(rv):
+def test_init_brings_a_version_5_target_up_and_a_role_keeps_its_right_to_read_the_views(rv):
     rv.run("init")
     shape = rv.target(SHAPE)
     version_5(rv)
@@ -140,7 +143,7 @@ def test_init_brings_a_version_5_target_up_without_a_grant_and_a_role_keeps_its_
         rv.target(f"grant usage on schema _rowvioli to {role}")
         rv.target(f"grant select on _rowvioli.status, _rowvioli.freshness to {role}")
         r = rv.run("init")
-        brought = f"the schema _rowvioli is brought from version 5 to {SCHEMA_VERSION}\n"
+        brought = f"the schema _rowvioli is brought from version 5 to {SCHEMA_VERSION}{DELETE}"
         assert r.returncode == 0 and r.stdout == brought + READY, r.stdout
         assert rv.target(SHAPE) == shape
         with psycopg.connect(rv.target_url.replace("postgres:harness-pw-7@", f"{role}:v@")) as c:
@@ -158,7 +161,7 @@ def test_init_brings_a_version_7_target_up_whose_warning_no_longer_says_that_no_
     version_7(rv)
     assert "no worker is free to take it" in rv.target(view)[0][0]
     r = rv.run("init")
-    brought = f"the schema _rowvioli is brought from version 7 to {SCHEMA_VERSION}\n"
+    brought = f"the schema _rowvioli is brought from version 7 to {SCHEMA_VERSION}{DELETE}"
     assert r.returncode == 0 and r.stdout == brought + READY, r.stdout
     assert rv.target(view) == new and "no worker took it" in new[0][0]
     assert rv.target("select schema_version from _rowvioli.meta") == [(SCHEMA_VERSION,)]

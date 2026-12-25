@@ -921,6 +921,8 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 
 ## 60. The age counts from the read, a run begins early, and a table that cannot keep its `max_age` says so
 
+> **Changed by decision 63.** Of a maximum age below 20 seconds, half of it counts instead of the ten seconds, at least three.
+
 **Decision.** `age > max_age` means the promise is broken, and nothing else does. Three steps make it true. The age of a mirror is the time since the run that published it began: the target keeps that moment as `read_at` beside `loaded_at`, which stays the moment of publishing. A table is due when a run twice as long as its usual run time, plus ten seconds for a worker to take it, would still publish before the mirror reaches its maximum age: `read_at + max_age - (2 x usual_run + 10 s)`. The usual run time is the mean of this run's time (claim to publish) and the value before, so each older run counts half as much; only successful runs count. Both facts are written in the publishing transaction and computed into the due time on every query, so a changed `max_age` takes effect at once. The status view has a column `late` (the age above `max_age`, empty when kept, whatever the status) and a column `warning`, apart from `reason`: when twice the usual run time and ten seconds, the lead of the due rule, no longer fit into the `max_age` it says that the mirror gets older than its `max_age` before the next run can publish, since the table is then late in every cycle; when a table is late, due, not loading and not failed it says that it waits for a free slot of its source, if as many of the source's tables are loading as `parallel` allows, and else that no worker is free to take it. `rowvioli status --check` breaks on a late table too, with no grace time. The freshness view counts a mirror as late from `max_age` after the read of a publish began until the next publish, so a table that keeps its promise reads 100 %. The schema is version 6. There is no setting; the constants are in the view and the publishing statement. Version 8 (0.10.1) words the last warning `no worker took it: none is running (start rowvioli work), every slot is busy, or a worker's output says why`, since a worker that cannot start its run processes claims nothing either and says so only in its output (the shakedown of 0.10.0).
 
 **Why.** A mirror was older than `status` said: `loaded_at` is the end of the run, the rows are as the source had them when it began. A run of 3 minutes on a table of `5m` left rows of 11 minutes just before a publish, with an age shown of 8. Nothing said that a run took too long, `status` showed `due now` whether by two seconds or two hours, and "older than `max_age`" was no alarm, because every table is older than it in every cycle. With the age from the read and the start early by the run, a mirror is never older than its `max_age` while a worker is free and twice the usual run time and ten seconds fit into it, and anything else is one condition a monitoring system asks.
@@ -969,6 +971,28 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 - *One large catalogue query for a run.* It would save about ten more round trips and tie together questions asked at different steps.
 
 **Evidence.** `tests/test_round_trips.py`, which counts the round trips instead of the time; measurement 23.
+
+## 63. A short `max_age` and a long life need no care
+
+**Decision.** Four rules for tables that load all the time, and one file.
+- Of the lead of the due rule (decision 60) the ten seconds for a worker are at most half of `max_age` and at least three seconds. From `20s` on nothing changes.
+- The pause after a failure begins with `max_age` where that is below a minute, and doubles up to a minute. From `1m` on nothing changes.
+- A run deletes the runs of its table older than `runs_keep`, 90 days by default, at most a hundred, after its answer; the ones the freshness view reads stay. Without the right to `DELETE` they stay as well.
+- A run that waits for its lock makes an autovacuum give way (decision 54) only while nothing else holds the table.
+
+What holds for the target as a whole has a file of its own, `rowvioli.toml` in the directory of the definition: `max_running`, which only SQL could set until now, and `runs_keep`. `apply` writes them and says each change; without the file it leaves them alone.
+
+**Why.** The ten seconds ate a `max_age` of `10s` up: the table loaded without a break, seven runs a second for five tables, and `status` warned though the mirror was never older than a second. With `1s` a table that fails was tried again every second, for good. `_rowvioli.runs` grew by 140 MB a day in that set-up, and nothing but a statement in the documents took a row away. And a reader who holds a table for hours would have had its autovacuum cancelled at every try.
+
+**Price.** A run of more than 90 days ago is gone, also for who never asked. A source file that was called `rowvioli.toml` keeps its sources, which is one exception to know. A worker's role gets one more right with the upgrade. A `max_age` of `3s` and less still loads without a break, and `status` warns that it is not promised.
+
+**Rejected.**
+- *Defaults for all sources in the file, or the lead and the pause as settings.* The first is a third level to look at before a table's `max_age` is known; the others can only be set wrong.
+- *A smallest `max_age`.* A definition that works would be refused; `status` says what cannot be kept.
+- *A schedule for the deleting, or a command.* One more thing that has to run. A hundred per run is more than a run adds.
+- *Deleting inside the claim or the publishing transaction.* The first holds the lock every claim shares, the second would fail a load for the sake of its log, and never comes for a table that only fails.
+
+**Evidence.** `tests/test_status.py`, `tests/test_old_runs.py`, `tests/test_project_settings.py`, `tests/test_columns_go_and_come.py`. One worker, five tables of 2,000 rows, 55 s: with `5s`, `10s` and `20s` the oldest mirror was 3.2, 7.2 and 13.8 s old, in 20, 9 and 5 runs; with `1s` and `3s` below a second, in 192 and 161.
 
 ## Corrections after the prototype
 

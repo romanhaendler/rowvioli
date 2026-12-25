@@ -4,11 +4,12 @@
 
 A table can read only what changed, and a target that is far away no longer makes seconds of a small run.
 
-To upgrade: stop every worker, install 0.11.0, run `rowvioli init` once, start the workers. The target's schema becomes version 9 (three columns, no `GRANT`), and 0.10.1 and before refuse it from then on. No mirror changes, and no table loads differently until its definition says `changed_at`.
+To upgrade: stop every worker, install 0.11.0, run `rowvioli init` once, start the workers. The target's schema becomes version 9 (four columns and one `GRANT`, which `init` prints), and 0.10.1 and before refuse it from then on. No mirror changes, and no table loads differently until its definition says `changed_at`.
 
 Added:
 
 - **`changed_at` on a table reads what changed.** It names the column of the source that says when a row last changed. A table that got old reads the rows from the newest time of its mirror less an hour on; a table somebody asked for, by `rowvioli run erp public.orders`, a request or a load time (`at`), is read whole, which is when deletions arrive. So `changed_at = "updated_at", max_age = "5m", at = ["02:00"]` reads the changes every five minutes and the whole table at night. With 200 of 10⁶ rows changed a run takes 0.1 to 0.24 s instead of 10 to 12 s. For `postgres` and `odbc`, on a table with a key; a connector of one's own takes part with a function `read_changes` ([docs/definition.md](docs/definition.md), [docs/loading.md](docs/loading.md#reading-what-changed), decision 61).
+- **`rowvioli.toml` in the directory of the definition** sets what holds for the target as a whole: `max_running`, which only SQL could change, and `runs_keep`, how long `_rowvioli.runs` keeps a run. Without the file nothing changes.
 - A run that read what changed says so in its line (`what changed since …`), in the JSON of `run` (`read_from`) and in `_rowvioli.runs.read_from`, which is empty for the whole table.
 
 Changed:
@@ -16,6 +17,9 @@ Changed:
 - **A statement to the target or to a `postgres` source takes one round trip**, where the driver took two or three. A run of a small table waits for the target 111 times instead of 192: at 10 ms between them it takes 2.0 s instead of 3.3 s, at 30 ms 4.4 s instead of 7.5 s (decision 62).
 - `status` compares the rows of a run under way with the last run of the same kind, of the whole table or of what changed.
 - **A long autovacuum of a mirror or its change log gives way to a run that changes columns.** Such a run failed with `stayed in use for 10 s` until the vacuum had ended, which on a large table can take hours. No reader or writer waits for it.
+- **A run deletes the rows of `_rowvioli.runs` of its table that are older than 90 days**, a hundred at a time; nothing did before. What the freshness view reads stays. `init` prints the one right a worker's role needs for it, `GRANT DELETE ON _rowvioli.runs`; without it the rows stay. If you need older ones, set `runs_keep` (below) before the workers start.
+- **A `max_age` below 20 seconds is due later:** a table of `10s` loads every five seconds or so instead of without a break, and `status` no longer warns that it cannot be kept. One of about `3s` and less still loads without a break, and `status` warns that it is not promised.
+- **With a `max_age` below a minute the pause after a failure doubles up to a minute**, where it stayed at `max_age`: a source that is down is no longer asked every second.
 - A name of an option `changed_at`, or one or two letters from it, that a connector of one's own reads is now rowvioli's setting; `apply` refuses the misspelt one.
 
 For who works on the code: `load.py` is cut into the run (`load.py`), staging (`stage.py`), the plan (`plan.py`), publishing (`publish.py`) and the line to the worker (`channel.py`), and CI looks for undefined and unused names.

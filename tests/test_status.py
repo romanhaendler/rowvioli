@@ -70,6 +70,17 @@ def test_succeeded_is_ok_and_due_twice_its_usual_run_and_ten_seconds_before_its_
     assert row(rv, id, "due_at - read_at")[0] == timedelta(minutes=4, seconds=50)
 
 
+@pytest.mark.parametrize("max_age, due", [("20s", 9.8), ("10s", 4.8), ("5s", 1.8), ("1s", -2.2)])
+def test_a_short_max_age_leaves_half_of_it_to_the_worker_but_never_less_than_its_three_seconds(rv, table, max_age, due):
+    """The ten seconds ate a max_age of 10s up: such a table loaded without a break, and warned though it kept it."""
+    id = table(max_age=max_age, read_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z",
+               attempted_at="2026-01-01 00:00Z", attempts=0, usual_run="100 ms")
+    assert row(rv, id, "due_at - read_at")[0] == timedelta(seconds=due)
+    warning = at_now(rv, id, "read_at = now(), attempted_at = now()", "warning")[0]
+    assert warning == (None if due > 0 else "runs usually take 0s, so the mirror gets 3s old before the next run can "
+                                            "publish: more than max_age 1s")
+
+
 def test_late_is_empty_within_max_age_and_the_age_above_it_beyond(rv, table):
     id = table(max_age="5m", attempts=0, attempted_at="2026-01-01 00:00Z", loaded_at="2026-01-01 00:00Z")
     assert at_now(rv, id, "read_at = now() - interval '5 minutes'", "late") == (None,)
@@ -155,6 +166,13 @@ def test_pause_never_exceeds_max_age(rv, table):
     assert pause(rv, many) == timedelta(hours=1)
     assert pause(rv, short) == timedelta(seconds=30)
     assert pause(rv, huge) == timedelta(days=1)
+
+
+def test_the_pause_of_a_short_max_age_starts_with_it_and_doubles_up_to_a_minute(rv, table):
+    id = table(max_age="5s", attempted_at="2026-01-01 00:00Z", attempts=1)
+    for attempts, seconds in ((1, 5), (2, 10), (3, 20), (5, 60), (99, 60)):
+        rv.target("update _rowvioli.tables set attempts = %s where id = %s", [attempts, id])
+        assert pause(rv, id) == timedelta(seconds=seconds)
 
 
 def test_failed_table_is_not_due_until_its_pause_is_over(rv, table):

@@ -35,7 +35,7 @@ Unchanged from the first round:
 - **A table without `changed_at` is read completely on every run**, and so is every table of the `file` and `rest` connectors. With it, a deletion shows only after the next whole read (decision 61).
 - **At 10⁷ rows a run that reads the whole table takes over a minute.** Staging, diff and publishing add up to more than a minute before any reading.
 - **No multi-core comparison** of a single table, because the staging table is a TEMP table (decision 6).
-- **Change logs grow without `log_keep`**, and `_rowvioli.runs` and `_rowvioli.columns__log` always do; [Operation](operation.md#the-target) has the statement that deletes old runs.
+- **Change logs grow without `log_keep`**, and `_rowvioli.columns__log` always does.
 - **A load after an event in the source** needs a request from outside.
 - **A table that takes longer to load than a third of its `max_age`** is due again the moment it is published and loads without a break; one whose twice its run time and ten seconds do not fit into it cannot keep its `max_age`, and `status` says so (decision 60).
 - **A table that stays broken** reads the source about ten times on the first day and once per `max_age` after that, and at each load time.
