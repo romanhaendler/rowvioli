@@ -167,6 +167,12 @@ def load(conn, t):
                                             and n not in renamed.values() and n in logged]):
         sql(conn, "ALTER TABLE _stage " + ", ".join(f"ADD {quote(n)} {type}" for n, type in missing))
         staged = sql(conn, COLUMNS, ["pg_temp._stage"])
+    # an ANALYZE of autovacuum during a load that made a small table large counts its new pages, not yet their rows. The
+    # planner then takes the table for one of no rows and compares each row with each, for hours: without nested loops
+    # until the statistics know better. Less than a row per page is what tells it, or a bloated table, which loses little
+    sql(conn, """SELECT set_config('enable_nestloop', CASE WHEN EXISTS (SELECT FROM pg_class
+                        WHERE oid IN (to_regclass($1), to_regclass($2)) AND reltuples >= 0 AND reltuples < relpages)
+                        THEN 'off' ELSE 'on' END, false)""", [t["mirror"], t["log_table"]])
     plan = check(conn, t, staged, mirror, log_columns, renamed)
     staged, plan["widen"], plan["followed"] = fit(conn, t, staged, mirror, log_columns, plan["renamed"], plan["cast"])
     if t["since"] and (dict(staged).keys() != dict(mirror).keys()

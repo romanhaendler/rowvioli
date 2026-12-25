@@ -8,6 +8,10 @@ Changed:
 
 - **`changed_at` needs an `at`, of the table or its source.** A row the source deleted leaves the mirror only when the whole table is read, and without a load time that never came unless somebody asked, with the status `ok` all along. Write `at = ["02:00"]` with a `timezone` to read the table whole every night, or `at = []` where the source deletes no rows or somebody asks for the whole read (`rowvioli run erp public.orders`). The refusal names both.
 
+Fixed:
+
+- **A run no longer hangs where Postgres takes a large mirror for an empty one.** When autovacuum analyzed a small mirror while a run gave it many rows, its statistics knew the new pages and not yet the rows. Until the next `ANALYZE` a run could compare each row with each, which for 100,000 rows took more than a minute and grows with the square, with a key and without. Such a run now does without nested loops.
+
 For who builds from source: the source archive on PyPI is a pax tar, which PyPI will require, built with `uv_build` 0.13 or later. `uv` 0.11.0 cannot unpack it, 0.12 and later can; the wheel, which every install takes by default, is as before.
 
 ## 0.11.0 (2026-12-25)
