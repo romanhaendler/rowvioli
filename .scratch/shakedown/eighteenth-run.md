@@ -22,6 +22,9 @@ reproduced by a test that failed first, but where it says otherwise.
 | C | `apply` took `changed_at` for `file` and `rest`, which every run refused | fixed |
 | C | `changed_at` written below `[erp.connection]` is taken for a value of the connection | left: the connection's fields are the connector's |
 
+The random sequences ran once more against the final state, after the bound had changed: two rounds of 25 steps with new
+seeds, 169 reads of what changed and 31 whole ones, no row and no `read_from` other than the rule says.
+
 What held up: six rounds of 45 to 60 random inserts, updates, deletes and changes of columns with no mirror or replayed change
 log that differed; a worker killed while it read; requests and `apply` during a read; history, grants and options of the
 views across the upgrade; names with quotes, `$1`, `$$`, comments and emoji under `standard_conforming_strings = off`, in
