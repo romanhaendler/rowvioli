@@ -1,6 +1,6 @@
 # 0.11.0: read what changed, and a target that is far away
 
-Status: ready-for-agent
+Status: resolved
 
 Four reviews and three waves of shakedowns before 0.10.1 left few defects to find by reading. So this round measured
 where nobody had measured, and took up the one step the owner had chosen and nobody had built.
@@ -38,9 +38,8 @@ reads the changes every five minutes and the whole table at night, which is when
 ## Decisions
 
 - **From when.** The mirror says it: its newest `changed_at` less one hour. Nothing new is stored for it, so it cannot
-  disagree with the mirror. The hour is for a transaction of the source that stamped its rows before it committed, and
-  for the hour a local time repeats in autumn. A row read again and not changed is no difference and writes nothing.
-- **A moment in the future** (more than a day after the last read) does not count as the newest: one row dated 2099
+  disagree with the mirror. The hour is for a transaction of the source that stamped its rows before it committed. A row read again and not changed is no difference and writes nothing.
+- **A moment after the last read** (for a column without a zone: less than 12 hours before it, after the shakedown) does not count as the newest: one row dated 2099
   would end the reading of changes without a word. Such rows are read on every run.
 - **A row whose `changed_at` is null** is read on every run, since nothing tells whether it changed.
 - **When the whole table is read**: at a request or load time since the last whole read that was published began, at

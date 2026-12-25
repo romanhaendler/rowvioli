@@ -1,6 +1,6 @@
 # Documents, version, shakedown, review
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 01, 02, 03, 04, 05
 
 definition, loading, target, connectors, connector guide, operation (upgrade, pruning `runs`), decisions 61 and 62,

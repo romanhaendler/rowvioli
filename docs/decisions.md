@@ -944,11 +944,12 @@ DuckDB fetches its `httpfs` extension at the first read of an `s3://` address, f
 
 **Why.** Every run read the whole table: 10⁶ rows of which 200 changed took 10 to 12 s, now 0.1 to 0.24 s (measurement 22). It was the most frequent gap in the shakedown of 2026-11-17 and the owner's first choice of a next step. What it gives up, deletions, comes back by what the definition already has: `at` says when the whole is read, so no setting had to be added for it.
 
-**Price.** A deletion shows only after the next whole read, and a row the source changes without its time, or commits more than an hour after it, too. A table without `at` is read whole only when asked. The rows of the last hour are read again each time. The newest time costs a read of the mirror, unless it has an index on the column.
+**Price.** A deletion shows only after the next whole read, and a row the source changes without its time, or commits more than an hour after it, too. A table without `at` is read whole only when asked. The rows of the last hour are read again each time, and those of about the last half day where the column says no zone: a moment counts as the newest only if it is older than the last read in every zone, which the shakedown asked for (a row some hours ahead, or a server moved to UTC, made every later run miss every change, with the status `ok`). The newest time costs a read of the mirror, unless it has an index on the column.
 
 **Rejected.**
 - *A mode* (`incremental = true`). There is one flow (decision 3); the setting is a fact of the source, and staging, comparison and publishing stay as they are.
 - *Storing the newest time.* The mirror has it, and a stored one could disagree with the mirror after a restore or a change by hand.
+- *The newest time as it stands, or bounded by the zone furthest east.* Both lose changes without a word behind one row ahead of its time.
 - *A setting for the hour or for how often the whole is read.* `at` says the second, and nobody has asked for the first.
 - *Judging a read of what changed by `max_delete_share`.* It deletes nothing, and zero rows are its usual result.
 - *Letting a connector without `read_changes` read the whole.* A setting without effect looks like one that works (decision 47), so the run fails and says so, and `apply` refuses it for `file` and `rest`.

@@ -123,6 +123,20 @@ def test_a_moment_without_a_zone_and_a_day_say_what_changed_too(erp, type):
     assert erp.target("select state from raw_erp.orders where id = 250") == [("paid",)]
 
 
+@pytest.mark.parametrize("before, after, ahead", [
+    ("UTC", "UTC", "13 hours"), ("America/New_York", "America/New_York", "9 hours"), ("Asia/Kolkata", "UTC", "0 hours"),
+    ("Pacific/Kiritimati", "Etc/GMT+12", "0 hours")])  # the furthest east, then the furthest west
+def test_a_moment_without_a_zone_loses_no_change_whatever_the_zone_and_a_row_some_hours_ahead(erp, before, after, ahead):
+    """The mirror took the row ahead, or the old zone's time, for the newest, and every later change was missed."""
+    local = "updated_at = now() at time zone"
+    erp.source(f"alter table orders alter updated_at type timestamp using updated_at at time zone '{before}'")
+    erp.source(f"update orders set {local} '{before}' + interval '{ahead}' where id = 1")
+    ok(erp, "erp", "public.orders")
+    erp.source(f"update orders set state = 'paid', {local} '{after}' where id = 250")
+    ok(erp)
+    assert last(erp)[1:] == (0, 1, 0, False)
+
+
 def test_an_emptied_or_a_missing_mirror_is_read_whole(erp):
     apply(erp, definition(erp, TABLE.replace(" }", ", log = false }")))
     erp.target("drop view raw_erp.orders__history; drop table raw_erp.orders__log; truncate raw_erp.orders")

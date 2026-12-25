@@ -9,7 +9,7 @@ To upgrade: stop every worker, install 0.11.0, run `rowvioli init` once, start t
 Added:
 
 - **`changed_at` on a table reads what changed.** It names the column of the source that says when a row last changed. A table that got old reads the rows from the newest time of its mirror less an hour on; a table somebody asked for, by `rowvioli run erp public.orders`, a request or a load time (`at`), is read whole, which is when deletions arrive. So `changed_at = "updated_at", max_age = "5m", at = ["02:00"]` reads the changes every five minutes and the whole table at night. With 200 of 10⁶ rows changed a run takes 0.1 to 0.24 s instead of 10 to 12 s. For `postgres` and `odbc`, on a table with a key; a connector of one's own takes part with a function `read_changes` ([docs/definition.md](docs/definition.md), [docs/loading.md](docs/loading.md#reading-what-changed), decision 61).
-- `_rowvioli.runs.read_from` says from when a run read, empty for the whole table.
+- A run that read what changed says so in its line (`what changed since …`), in the JSON of `run` (`read_from`) and in `_rowvioli.runs.read_from`, which is empty for the whole table.
 
 Changed:
 
