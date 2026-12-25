@@ -56,4 +56,7 @@ UPDATE _rowvioli.tables SET enabled = false
  WHERE (source, source_table) NOT IN (SELECT x ->> 'source', x ->> 'source_table'
                                         FROM jsonb_array_elements($1::jsonb -> 'tables') x);
 
-UPDATE _rowvioli.meta SET definition = $1::jsonb ->> 'definition';
+-- the settings of rowvioli.toml; without the file they stay as they are
+UPDATE _rowvioli.meta SET definition = $1::jsonb ->> 'definition',
+       max_running = coalesce(($1::jsonb #>> '{project,max_running}')::int, max_running),
+       runs_keep = coalesce(($1::jsonb #>> '{project,runs_keep}')::interval, runs_keep);

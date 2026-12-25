@@ -23,7 +23,11 @@ RESERVED = ["_op", "_run", "_loaded_at", "_valid_from", "_valid_to"]
 DEFAULTS = {"log": True, "max_delete_share": 0.5, "max_seconds": 3600}
 SOURCE_SETTINGS = {"type": str, "connection": dict, "tables": dict, "parallel": int,
                    **TABLE_SETTINGS}
-RANGES = {"parallel": (lambda v: v >= 1, "at least 1"), "max_delete_share": (lambda v: 0 <= v <= 1, "between 0 and 1"),
+# what holds for the target as a whole, in the file PROJECT directly in the directory (decision 63), and the defaults
+PROJECT, PROJECT_SETTINGS = "rowvioli.toml", {"max_running": int, "runs_keep": str}
+PROJECT_DEFAULTS = {"max_running": 20, "runs_keep": "90d"}
+RANGES = {"parallel": (lambda v: v >= 1, "at least 1"), "max_running": (lambda v: v >= 1, "at least 1"),
+          "max_delete_share": (lambda v: 0 <= v <= 1, "between 0 and 1"),
           "max_seconds": (lambda v: v > 0, "greater than 0")}
 KINDS = {str: "a string", bool: "true or false", int: "a whole number", (int, float): "a number", dict: "a table",
          list: "a list"}
@@ -45,6 +49,36 @@ def clean(where, setting, name, invisible=False):
         raise SystemExit(f"{where}: {setting} {shown} holds a {kind} character")
 
 
+def parsed(path, label):
+    try:
+        with open(path, "rb") as f:  # TOML is UTF-8, whatever the platform's encoding is
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise SystemExit(f"{label}: {e}")
+    except UnicodeDecodeError:
+        raise SystemExit(f"{label}: cannot be read: it is not UTF-8; save it as UTF-8") from None
+    except OSError as e:
+        raise SystemExit(f"{label}: cannot be read: {e.strerror}")
+
+
+def project(directory):
+    """The settings of rowvioli.toml, one it leaves out with its default; None without the file. A table in it is a
+    source, as in every file."""
+    path = Path(directory, PROJECT)
+    if not os.path.lexists(path):
+        return None
+    given = {k: v for k, v in parsed(path, PROJECT).items() if not isinstance(v, dict)}
+    for k in given.keys() - PROJECT_SETTINGS.keys():
+        clean(PROJECT, "setting", k)
+        raise SystemExit(f"{PROJECT}: {k} is not a setting; it knows {' and '.join(PROJECT_SETTINGS)}")
+    settings(given, PROJECT_SETTINGS, PROJECT)
+    if "runs_keep" in given:
+        interval(given["runs_keep"], PROJECT, "runs_keep")
+        if seconds(given["runs_keep"]) < 31 * 86400:
+            raise SystemExit(f"{PROJECT}: runs_keep must be at least 31d: the freshness view reads the runs of a month")
+    return PROJECT_DEFAULTS | given
+
+
 def read(directory, env=None, only=None):
     """Reads and checks every *.toml in the directory and its subfolders. With env, the placeholders of each
     connection are filled in from it; without, they are only checked. With `only`, just that source's are filled:
@@ -58,16 +92,13 @@ def read(directory, env=None, only=None):
                          "sources/erp.toml; applying none would disable every table")
     for path in files:
         label = path.relative_to(directory).as_posix()
-        try:
-            with open(path, "rb") as f:  # TOML is UTF-8, whatever the platform's encoding is
-                data = tomllib.load(f)
-        except tomllib.TOMLDecodeError as e:
-            raise SystemExit(f"{label}: {e}")
-        except UnicodeDecodeError:
-            raise SystemExit(f"{label}: cannot be read: it is not UTF-8; save it as UTF-8") from None
-        except OSError as e:
-            raise SystemExit(f"{label}: cannot be read: {e.strerror}")
-        for name, s in data.items():
+        if label == PROJECT:
+            project(directory)
+        for name, s in parsed(path, label).items():
+            if name in PROJECT_SETTINGS and not isinstance(s, dict):
+                if label == PROJECT:
+                    continue
+                raise SystemExit(f"{label}: {name} belongs in {PROJECT}, directly in the directory of the definition")
             clean(label, "source name", name, invisible=True)
             where = f"{label}: {name}"
             if name in whole:
@@ -177,6 +208,8 @@ def read(directory, env=None, only=None):
                                **times, "log_keep": keep if keep is None else interval(keep, spot, "log_keep"),
                                "options": ordered({k: v for k, v in t.items() if k not in TABLE_SETTINGS
                                                    and (k not in TABLE_ONLY or k == "renamed")})})
+    if not whole and Path(directory, PROJECT) in files:
+        raise SystemExit(f"{directory} holds no source, only {PROJECT}: applying it would disable every table")
     # of the text as written: placeholders stay unfilled, so the hash says nothing about a secret
     digest = hashlib.sha256(json.dumps(whole, sort_keys=True, default=str).encode()).hexdigest()
     return sources, tables, digest
@@ -260,6 +293,11 @@ def interval(value, where, setting="max_age"):
         raise SystemExit(f"{where}: {setting} {value!r} is not a whole number above 0 of the digits 0 to 9 with s, m, "
                          "h or d")
     return f"{m[1]} {UNITS[m[2]]}"
+
+
+def seconds(value):
+    """The seconds of a duration that interval() took."""
+    return int(value[:-1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[value[-1]]
 
 
 def duration(seconds):

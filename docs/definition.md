@@ -68,4 +68,14 @@ This one reads its changes every five minutes and the whole table at night. Thre
 
 Any other key, at source or table level, is passed to the connector unchanged as an option, for example `path` for a REST connector. `renamed` is the one setting that is never passed on. A table's option overrides the source's of the same name. The names in the table above belong to rowvioli, so a connector cannot have an option called `at` or `timezone`, and a name at the wrong level, such as `key` at a source, fails `apply`. So does a name that is one or two letters from a setting of rowvioli, such as `max_agee`: it is almost certainly a typo, and the table would run with the default. So does a `type` one letter from `postgres`, `file`, `odbc` or `rest`, and `postgresql`, unless a connector of that name is installed where `apply` runs (a connector of your own named `jdbc` passes once it is installed there); `postgis` and every other type pass, since `apply` does not know the connectors.
 
+**What holds for the target as a whole** stands in `rowvioli.toml`, directly in the directory of the definition, and may be left out:
+
+```toml
+# sources/rowvioli.toml
+max_running = 40       # tables loading at the same time, over all sources and workers; 20 if left out
+runs_keep   = "365d"   # how long _rowvioli.runs keeps a run; 90d if left out, at least 31d
+```
+
+`apply` writes both and says each that changes. A setting left out of the file has its default. Without the file `apply` leaves both as they are, for example as somebody set them by SQL. The settings of a source or a table stay with it: there is no default for all sources, so a source's file says all that holds for it.
+
 Nobody has to type 200 table names and keys. `rowvioli list erp` asks the source and prints them in this format, ready to paste. It is a helper for people. Nothing in the running system calls it. It prints every table of the source, so to add tables its output replaces the lines of the `tables` block; below the old lines it gives TOML's `Cannot overwrite a value`. Settings a table already had are carried over by hand. With no `sources/` here it reads the source from the target, so a new source is applied with an empty `tables` block, listed on a worker's machine and applied again.
