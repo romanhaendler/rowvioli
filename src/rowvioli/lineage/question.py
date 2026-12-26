@@ -13,6 +13,7 @@ from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import traverse_scope
+from sqlglot.schema import MappingSchema
 
 from .makers import PLACE, Unsupported, makers, name
 
@@ -53,7 +54,9 @@ def why(connection, relation, where=None, since=None, manifest=None):
             # the planner takes a row's makers for one row, and would compute the query again for each of them
             cursor.execute("SET LOCAL enable_nestloop = off")
             cursor.execute("SET LOCAL jit = off")
-            cursor.execute("SET LOCAL quote_all_identifiers = off")  # on, the catalog quotes the names of types too
+            # so that the catalog writes SQL in one way: other settings quote the names of types and double a backslash
+            cursor.execute("SET LOCAL quote_all_identifiers = off")
+            cursor.execute("SET LOCAL standard_conforming_strings = on")
             return Question(ask, cursor.execute, manifest).answer(relation, where or {}, since)
         finally:
             cursor.execute("ROLLBACK")
@@ -96,7 +99,9 @@ class Question:
             return parse(compiled(nodes[0]), text), None
         if nodes:
             text = f"{quote(nodes[0]['schema'])}.{quote(nodes[0].get('alias') or text)}"
-        if (r := self.relation(text)) is None:
+        if (r := self.relation(text)) is None and nodes:  # ephemeral, or not built yet
+            return parse(compiled(nodes[0]), text), None
+        if r is None:
             raise Unknown(f"{text} is no table or view that this role sees, and no model or test "
                           + ("of the dbt project" if self.named else "is known without dbt's manifest.json"))
         return exp.select("*").from_(exp.to_table(quoted(r), dialect="postgres")), r if r["kind"] != "v" else None
@@ -122,7 +127,9 @@ class Question:
             schema = {}
             for s, n, r in found:
                 schema.setdefault(s, {})[n] = dict(r["columns"] or [])
-            q = qualify(q, schema=schema, dialect="postgres", validate_qualify_columns=False, quote_identifiers=True)
+            # the catalog's names are as they are: normalized, "Name" would become name
+            q = qualify(q, schema=MappingSchema(schema, dialect="postgres", normalize=False), dialect="postgres",
+                        validate_qualify_columns=False, quote_identifiers=True)
             for node in list(q.find_all(exp.Table)):
                 if not node.db:
                     continue

@@ -65,6 +65,8 @@ def test_a_row_of_a_model_is_traced_through_a_view_to_the_mirrors_and_proven(sho
     assert made(answer) == {"raw_shop.orders": [(10,), (11,)], "raw_shop.customers": [(1,), (2,)],
                             "raw_shop.rates": [("USD",)]}
     assert "stored" not in answer and answer["notes"] == []
+    shop.target("drop table marts.revenue")  # not built, or ephemeral: its SQL is enough
+    assert shop.why("revenue", {"country": "DE"})["rows"] == answer["rows"]
     json.dumps(answer, default=str)
 
 
@@ -154,6 +156,38 @@ def test_the_command_answers_a_person_and_a_program(shop):
                        (["raw_shop.orders", "id=x"], "the target: invalid input syntax for type integer: \"x\"\n")]:
         r = shop.run("why", *args)
         assert r.returncode == 1 and says in r.stderr and "Traceback" not in r.stderr, r.stderr
+
+
+def test_a_reader_with_other_settings_and_few_rights_gets_the_same_answer(shop):
+    start = moment(shop)
+    shop.source("update orders set amount = 330 where id = 10")
+    shop.load()
+    shop.target(r"""create view marts.odd as select p.*, c.name, date '2026-03-04' as day, now() - now() as "Dauer", 'a\b' as slash
+        from marts.paid p join raw_shop.customers c on c.id = customer_id where name ~ '^\w+$' and name <> 'it''s'""")
+    want = shop.why("marts.odd", {"id": 10}, since=start)
+    assert want["rows"][0]["proven"] and len(want["changes"]) == 1
+    role = "reader_" + shop.target("select current_database()")[0][0]
+    try:
+        shop.target(f"""create role {role}; grant usage on schema marts, raw_shop to {role};
+            grant select on all tables in schema marts, raw_shop to {role};
+            alter role {role} set datestyle = 'German'; alter role {role} set timezone = 'Asia/Kathmandu';
+            alter role {role} set quote_all_identifiers = on;
+            alter role {role} set standard_conforming_strings = off; alter role {role} set escape_string_warning = off;
+            alter role {role} set search_path = 'raw_shop'; alter role {role} set extra_float_digits = -5;
+            alter role {role} set default_transaction_isolation = 'serializable'; alter role {role} set work_mem = '64kB';
+            alter role {role} set enable_hashjoin = off; alter role {role} set bytea_output = 'escape'""")
+        with psycopg.connect(shop.target_url, options=f"-c role={role}") as conn:
+            for setting, value in shop.target("select split_part(s, '=', 1), split_part(s, '=', 2) from pg_db_role_setting, "
+                                              f"unnest(setconfig) s where setrole = '{role}'::regrole"):
+                conn.execute("select set_config(%s, %s, false)", (setting, value))
+            conn.commit()
+            got = why(conn, "marts.odd", {"id": 10}, start)
+            assert got["notes"].pop().startswith("this role may not read _rowvioli.tables")
+            assert got == want
+            conn.rollback()
+            assert conn.execute("show enable_nestloop").fetchone() == ("on",)  # nothing of ours stays
+    finally:
+        shop.target(f"drop owned by {role}; drop role {role}")
 
 
 def test_a_failing_test_of_dbt_names_the_rows_of_the_source(shop):
