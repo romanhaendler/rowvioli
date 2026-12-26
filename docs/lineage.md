@@ -54,6 +54,17 @@ What the proof does not say: that every maker was needed. A row that a sum adds 
 
 The answer is computed from the base tables as they are now. A dbt table or a materialized view that was built earlier may say something else, itself or below the view you ask about, and then the answer shows that too (`the database itself says otherwise`): it needs a `dbt build` or a refresh, or its SQL changed since.
 
+### From a red test to the rows of the source
+
+After a `dbt build` with failures, for example at the end of a nightly job:
+
+```bash
+jq -r '.results[] | select(.status == "fail") | .unique_id | split(".")[2]' target/run_results.json |
+while read -r test; do rowvioli why "$test" < /dev/null; done
+```
+
+dbt writes into the manifest the compiled SQL of what it ran last. After `dbt test`, or `dbt run --select`, that of the other models is missing: run `dbt compile` before you ask. It writes `run_results.json` anew too, so read the failures first.
+
 ## What moved it
 
 With `--since` (a moment, or a time ago such as `7d`) the SQL is run over the base tables as they were after each publish since then, put together from the [change logs](target.md#history). A publish after which the row was another is shown, with its run and the changed rows that did it. Where one publish changed several rows, up to twenty are each tried on their own (`alone it gives …`), and those that changed nothing are left out. The time is that of the publish: when the mirror got the change, not when somebody made it at the source.

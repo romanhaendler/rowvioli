@@ -268,7 +268,7 @@ def test_what_cannot_be_answered_says_why(shop):
     shop.target("create table marts.grown as select * from raw_shop.orders")
     assert "`dbt compile --full-refresh`" in said("grown")
     nodes["i"]["compiled_code"] = None
-    assert "`dbt compile` writes it" in said("grown")
+    assert "`dbt compile` that of all" in said("grown")
 
 
 def test_what_the_review_found(shop):

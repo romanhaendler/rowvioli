@@ -657,7 +657,8 @@ def compiled(node):
     if not (text := node.get("compiled_code")):
         if node.get("language") == "python":
             raise Unknown(f"the dbt model {node['name']} is written in Python, which has no SQL to follow")
-        raise Unknown(f"dbt's manifest.json has no compiled SQL of {node['name']}: `dbt compile` writes it")
+        raise Unknown(f"dbt's manifest.json has no compiled SQL of {node['name']}: dbt writes that of what "
+                      "it ran last, and `dbt compile` that of all")
     return text
 
 
