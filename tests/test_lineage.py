@@ -258,6 +258,11 @@ def test_what_cannot_be_answered_says_why(shop):
     assert "`dbt compile` writes it" in said("grown")
 
 
+def test_lag_looks_at_two_rows_and_not_at_the_whole_partition(shop):
+    shop.target("create view marts.steps as select id, amount - lag(amount) over (order by id) as step from raw_shop.orders")
+    assert made(shop.why("marts.steps", {"id": 12})) == {"raw_shop.orders": [(11,), (12,)]}
+
+
 def test_a_shape_without_a_rule_still_tells_its_changes(shop):
     shop.target("create view marts.odd as with recursive t as (select customer_id, sum(amount) as s from raw_shop.orders group by 1 union select customer_id, s from t) select * from t")
     start = moment(shop)
@@ -330,6 +335,9 @@ SHAPES = {
 "intersect with nulls": "select customer_id, amount from base.orders intersect select customer_id, amount from base.orders where id < 15",
 "union limit with nulls": "select customer_id, amount from base.orders union select customer_id, null from base.orders order by 1 nulls first, 2 nulls first limit 5",
 "union of types": "with a as (select id, 1 as v, null as w from base.customers union all select id, amount, day from base.orders) select v, max(w) m, count(*) n from a group by v",
+"lag of groups": "select customer_id, day, sum(amount) - lag(sum(amount)) over (partition by customer_id order by day) as d from base.orders group by 1, 2",
+"lead by two": "select id, lead(amount, 2, -1) over (order by day desc nulls last, id) as d, lag(id) over w as w from base.orders window w as (partition by customer_id order by id)",
+"lead by one": "select id, lead(amount, 1, -1) over (partition by customer_id order by day desc nulls last, amount) as d, lag(id) over w as w, lag(day) over (w order by id) as v from base.orders window w as (partition by customer_id)",
 "distinct limit": "select distinct customer_id from base.orders order by customer_id limit 2",
 }
 

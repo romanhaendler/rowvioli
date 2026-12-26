@@ -6,7 +6,7 @@ One rule per shape of a SELECT (Cui and Widom 2000, and Perm after them):
 
   plain        a row carries the place from the part it was joined from
   aggregated   the original beside its plain form, the same FROM and WHERE, joined on the group
-  windowed     the same, joined on the partition of a window
+  windowed     the same, joined on the partition of a window; for lag and lead by one on the row and that one
   limited      the same, joined on the row
   UNION        the rows of the side that has the table
   a subquery in an expression is joined for its places; NOT IN, NOT EXISTS and EXCEPT have none, as they say what is
@@ -163,23 +163,25 @@ class Follow:
             return self.select(split(q, aggregates), ctes, known)
         on = distinct.args.get("on") if distinct else None
 
-        # what a row has in common with its makers, for each window on its own
+        # what a row has in common with its makers: pairs of an expression over the row and one over the maker, and for
+        # each window on its own
         if aggregated:
-            shared = [grouped(q)]
+            shared = [[(e, e) for e in grouped(q)]]
         elif windows:
             named_windows = {w.name: w for w in q.args.get("windows") or []}
-            shared = {tuple(e.sql() for e in p): p for p in [partition(w, named_windows) for w in windows]}.values()
+            shared = [pairs for w in windows for pairs in seen(w, named_windows)]
+            shared = {tuple(e.sql() for pair in pairs for e in pair): pairs for pairs in shared}.values()
         elif on:
-            shared = [[at(q, e) for e in (on.expressions if isinstance(on, exp.Tuple) else [on])]]
+            shared = [[(e, e) for e in (at(q, e) for e in (on.expressions if isinstance(on, exp.Tuple) else [on]))]]
         elif any(q.args.get(k) for k in ("limit", "offset", "fetch")):
-            shared = [[e.unalias() for e in q.expressions]]
+            shared = [[(e.unalias(), e.unalias()) for e in q.expressions]]
         else:
             shared = None
 
         out, given = [], {e.alias_or_name: e.unalias() for e in q.expressions}
         for keys in [None] if shared is None else shared:
             # a known value holds for the makers too where the column is one they have in common
-            mine = {k.sql("postgres") for k in keys or []}
+            mine = {k.sql("postgres") for k, its in keys or [] if k is its}
             same = [(e, known[n]) for n, e in given.items() if n in known and (
                 keys is None or e.sql("postgres") in mine and not sets(group))]
             for plain, place in self.parts(q, ctes, same):
@@ -188,18 +190,18 @@ class Follow:
                     out.append(plain)
                     continue
                 o, p, original = self.fresh("o"), self.fresh("p"), q.copy()
-                ks = [(self.fresh("k"), e) for e in ([record(keys)] if keys and not sets(group) else
-                                                     [record([k]) for k in keys])]
-                match = [exp.EQ(this=column(o, k), expression=column(p, k)) for k, _ in ks]
-                added = [aliased(e, k) for k, e in ks]
+                ks = [(self.fresh("k"), record(e), record(its)) for e, its in (
+                    [zip(*keys)] if keys and not sets(group) else [([e], [its]) for e, its in keys])]
+                match = [exp.EQ(this=column(o, k), expression=column(p, k)) for k, _, _ in ks]
+                added = [aliased(e, k) for k, e, _ in ks]
                 if sets(group):  # a row of one grouping set has only the columns of that set in common
                     gs = [self.fresh("g") for _ in keys]
-                    added += [aliased(exp.Anonymous(this="GROUPING", expressions=[k.copy()]), g) for g, k in zip(gs, keys)]
+                    added += [aliased(exp.Anonymous(this="GROUPING", expressions=[k.copy()]), g) for g, (k, _) in zip(gs, keys)]
                     match = [exp.paren(exp.or_(exp.EQ(this=column(o, g), expression=exp.Literal.number(1)), m))
                              for g, m in zip(gs, match)]
                 # DISTINCT over the added keys returns a row per partition; together they have the same makers
                 original.set("expressions", original.expressions + [a.copy() for a in added])
-                plain.set("expressions", [aliased(e.copy(), k) for k, e in ks] + [aliased(place.copy(), PLACE)])
+                plain.set("expressions", [aliased(e.copy(), k) for k, _, e in ks] + [aliased(place.copy(), PLACE)])
                 out.append(exp.select(*[aliased(column(o, n), n) for n in named(q)], column(p, PLACE)).from_(
                     original.subquery(name(o))).join(plain.subquery(name(p)), on=exp.and_(*match) if match else exp.true()))
         return united(out)
@@ -351,6 +353,24 @@ def partition(window, named_windows):
         return by
     other = named_windows.get(window.alias)
     return partition(other, named_windows) if other is not None and other is not window else []
+
+
+def seen(window, named_windows):
+    """What a row has in common with the rows a window function looks at, once for each way there is one."""
+    by = [(e, e) for e in partition(window, named_windows)]
+    source = window if window.args.get("order") else named_windows.get(window.alias, window)
+    f, order = window.this, source.args.get("order")
+    # only for the next row: further away it is found by counting those between, which are then makers too
+    if not isinstance(f, (exp.Lag, exp.Lead)) or not order or (f.args.get("offset") or exp.Literal.number(1)).sql() != "1":
+        return [by]
+    order = [e.this if isinstance(e, exp.Ordered) else e for e in order.expressions]
+
+    def there(e):
+        other = window.copy()
+        other.set("this", type(f)(this=e.copy()))
+        return other
+    # by the order, so with the rows of the same rank
+    return [by + [(e, e) for e in order], by + [(there(e), e) for e in order]]
 
 
 def split(q, aggregates):
