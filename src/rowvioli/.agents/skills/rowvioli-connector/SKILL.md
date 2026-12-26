@@ -104,6 +104,7 @@ A database gives tuples: `batch([dict(zip(names, row)) for row in cursor.fetchma
 A failed run is harmless: the mirror stays as it was and the next run tries again. Wrong rows are not. So whatever is not as the documentation says, raise.
 
 - **Make every batch with `batch(rows, schema, left_out)`**, not with Arrow's `from_pylist` or `pa.array`: those fill a missing field with null, make 12 of 12.5 and cut times, without a word. `batch` raises. A null always passes; `left_out` is only for a field that is missing from a row, and one named there is never noticed when the source renames it. `batch` takes text for a date, a timestamp and a decimal, and seconds since 1970 for `pa.timestamp("s", tz="UTC")` (milliseconds for `"ms"`).
+- **What you translate needs an else that raises**: `{"Y": True, "N": False}[value]`, not `value == "Y"`, which makes false of a value nobody knew.
 - **Money is `pa.decimal128(p, s)`**, not a float.
 - **Check the status of every answer** before its body, and end only where the documentation says the pages end.
 - **Yield one batch per page, or 10,000 rows, not the whole table**, and at least one, empty with the schema when there are no rows.
