@@ -6,7 +6,8 @@ a nested call while the batches are read; `unreadable` raises an exception whose
 `odd` it delivers what the contract does not allow: `list` a list for a batch, `schemas` two batches of two schemas, `again` the same batch twice.
 With the option `print` it writes the connection to stderr, as a chatty driver might, and a progress bar to stdout, as DuckDB does. With the option `threads` it writes the thread that calls it,
 reads each batch and closes it to the file it names. With the option `days` it delivers them as dates, days since 1970,
-in each of 1000 batches. With the option `meta` the column `n` carries it as its Arrow field's metadata, as the
+in each of 1000 batches, each a day
+later. With the option `meta` the column `n` carries it as its Arrow field's metadata, as the
 contract's `rowvioli:type` and `rowvioli:infinity`."""
 import os
 import re
@@ -41,7 +42,8 @@ def read(connection, table, options):
         said(options["threads"], "read")
         return watched(options["threads"])
     if "days" in options:  # one before 4713 BC is a value the target refuses
-        return (pa.record_batch({"n": pa.array(options["days"], pa.date32())}) for _ in range(1000))
+        return (pa.record_batch({"n": pa.array([d + i for d in options["days"]], pa.date32())})
+                for i in range(1000))
     return batches(connection, options)
 
 
