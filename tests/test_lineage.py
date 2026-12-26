@@ -115,6 +115,47 @@ def test_a_row_that_appeared_and_one_that_went(shop):
     assert gone["changes"][-1]["before"] == [] and gone["changes"][-1]["after"][0]["total"] == 9
 
 
+def test_a_change_log_that_forgets_is_not_asked_about_before(shop):
+    start = moment(shop)
+    shop.source("update orders set amount = 330 where id = 10")
+    shop.load()
+    shop.target("update _rowvioli.tables set log_keep = interval '1 microsecond' where target_table = 'orders'")
+    answer = shop.why("revenue", {"country": "DE"}, since=start)
+    assert answer["changes"] == [] and "the change log of raw_shop.orders forgets" in answer["notes"][0]
+
+
+def test_more_rows_than_one_reads_are_refused_with_an_example(shop):
+    shop.target("create view marts.many as select o.id from raw_shop.orders o, generate_series(1, 3) union all "
+                "select -n from generate_series(1, 20) n")
+    with pytest.raises(Unknown, match=r'more than 10 rows of marts.many match: pick with column=value, .*"id"'):
+        shop.why("marts.many")
+
+
+def test_the_command_answers_a_person_and_a_program(shop):
+    start = moment(shop)
+    shop.source("update orders set amount = 330 where id = 10")
+    shop.load()
+    (shop.dir / "target").mkdir()
+    (shop.dir / "target/manifest.json").write_text(json.dumps(shop.manifest))
+    r = shop.run("why", "revenue", "country=DE", "--since", start)
+    assert (r.returncode, r.stderr) == (0, "")
+    assert "country=DE total=350.000000 orders=2\n  made of 2 of raw_shop.customers, 2 of raw_shop.orders" in r.stdout
+    assert "    raw_shop.orders: id=10; id=11\n" in r.stdout and ": proven" in r.stdout
+    assert "it was built before a change or by other SQL: country=DE total=120.000000 orders=2\nchanged once\n" in r.stdout
+    assert "total 120.000000 -> 350.000000\n    raw_shop.orders, run " in r.stdout
+    assert "      id=10: amount 100.00 -> 330.00\n" in r.stdout
+    r = shop.run("why", "revenue", "country=DE", "--json", "--since", "1h")
+    assert json.loads(r.stdout)["rows"][0]["row"]["total"] == "350.000000"  # not a float, which would round
+    answer = json.loads(r.stdout)
+    assert len(answer["changes"]) == 1  # the first load is none: what was before it, nobody knows
+    assert answer["notes"][0].startswith("changes are known from ") and answer["notes"][0].endswith(" begins then")
+    for args, says in [(["nothing"], "nothing is no table or view"), (["revenue", "land=DE"], "has no column land"),
+                       (["revenue", "DE"], "say which row as column=value"), (["revenue", "--manifest", "x"], "x: No such file"),
+                       (["raw_shop.orders", "id=x"], "the target: invalid input syntax for type integer: \"x\"\n")]:
+        r = shop.run("why", *args)
+        assert r.returncode == 1 and says in r.stderr and "Traceback" not in r.stderr, r.stderr
+
+
 def test_a_failing_test_of_dbt_names_the_rows_of_the_source(shop):
     start = moment(shop)
     assert shop.why("no_large")["rows"] == []

@@ -50,6 +50,12 @@ def main():
                     "without loading (the grace time applies to the last only); exit 1 if any")
     sp.add_argument("--grace", help="with --check: how long a table may be due without loading, a whole number with "
                                     "s, m, h or d (default 5m)")
+    yp = sub.add_parser("why", help="say which rows of the base tables a row was made from, and what changed it")
+    yp.add_argument("relation", help="a table or view (schema.name), or the name of a dbt model or test")
+    yp.add_argument("where", nargs="*", metavar="column=value", help="which row")
+    yp.add_argument("--since", help="also the runs that changed it since then: a moment, or 7d for the last 7 days")
+    yp.add_argument("--manifest", help="dbt's manifest.json (default: target/manifest.json, if it is here)")
+    yp.add_argument("--json", action="store_true", help="the whole answer as JSON")
     sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4,
                                                                          help=slots)
     a = p.parse_args()
@@ -95,7 +101,7 @@ def command(a):
     if from_target and not os.environ.get("ROWVIOLI_TARGET_URL"):
         raise SystemExit("list reads the source from a definition directory (sources/ here, or --definition <dir>) "
                          "or from the target (ROWVIOLI_TARGET_URL and the key file); neither is here")
-    needs_target = a.command in ("init", "status", "run", "work")
+    needs_target = a.command in ("init", "status", "run", "work", "why")
     if needs_target and not os.environ.get("ROWVIOLI_TARGET_URL"):
         raise SystemExit("ROWVIOLI_TARGET_URL is not set")
     if needs_target or from_target:
@@ -137,6 +143,8 @@ def command(a):
         sys.exit(read_tables(a.definition, a.source, a.table))
     elif a.command == "status":
         sys.exit(work.ask(print_status, a.source or "", a.table or "", (a.grace or "5m") if a.check else None))
+    elif a.command == "why":
+        sys.exit(print_why(a))
     elif a.command in ("run", "work"):
         if a.command == "work":
             work.loop(a.slots)
@@ -208,6 +216,81 @@ def print_status(source, table, grace=None):
     for line in lines:
         print(("  ".join(c.ljust(w) for c, w in zip(line, widths)) + "  " + line[9]).rstrip())
     return 1 if grace else 0
+
+
+LISTED = 5  # rows of a table that `why` prints; --json has them all
+
+
+def print_why(a):
+    """`rowvioli why` (decision 66): the answer of lineage.why as text or JSON. It reads any Postgres, also one without
+    `_rowvioli`. Returns 1 where a row could not be proven, so that a script can rely on the answer."""
+    try:
+        from .lineage import Unknown, why
+    except ModuleNotFoundError as e:
+        raise SystemExit(f'{e}; pip install "rowvioli[lineage]" installs it') from None
+    if wrong := [w for w in a.where if "=" not in w]:
+        raise SystemExit(f"{wrong[0]}: say which row as column=value")
+    path = Path(a.manifest or "target/manifest.json")
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8")) if a.manifest or path.is_file() else None
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"{path}: {getattr(e, 'strerror', None) or e}") from None
+    with target.unquoted(os.environ["ROWVIOLI_TARGET_URL"], autocommit=True) as conn:
+        try:
+            answer = why(conn, a.relation, dict(w.split("=", 1) for w in a.where), a.since, manifest)
+        except Unknown as e:
+            raise SystemExit(str(e)) from None
+        except adbc.Error as e:  # shown, unlike a run's: the answer itself holds the row's values
+            text = reason.WRAPPER.sub("", str(e)).split("\nLINE ")[0].split("\n\nQuery was")[0]
+            raise SystemExit("the target: " + reason.scrub(reason.target_secrets(), text)) from None
+    if a.json:
+        print(json.dumps(answer, default=str, ensure_ascii=False))
+    else:
+        for line in why_lines(answer):
+            print(reason.plain(line))
+    return 0 if all(r["proven"] for r in answer["rows"]) else 1
+
+
+def why_lines(answer):
+    def values(row):
+        return " ".join(f"{k}={'null' if v is None else v}" for k, v in row.items())
+
+    def both(before, after):
+        return ", ".join(f"{k} {'null' if before.get(k) is None else before[k]} -> "
+                         f"{'null' if after.get(k) is None else after[k]}" for k in after if after[k] != before.get(k))
+
+    def turned(before, after):
+        """A line for a row that changed, went or came: rows are paired only where there is one on each side."""
+        if len(before) == len(after) == 1:
+            return [both(before[0], after[0])]
+        return [f"gone: {values(r)}" for r in before] + [f"new: {values(r)}" for r in after]
+    if not answer["rows"]:
+        yield "no such row now"
+    for r in answer["rows"]:
+        yield values(r["row"])
+        if r["made_of"] is not None:
+            yield "  made of " + (", ".join(f"{m['count']:,} of {m['table']}" for m in r["made_of"]) or "no row") + (
+                ": proven, the same SQL over these rows alone gives this row" if r["proven"] else
+                ": NOT proven, the same SQL over these rows alone gives another row")
+            for m in r["made_of"]:
+                more = m["count"] - LISTED
+                yield f"    {m['table']}: " + "; ".join(map(values, m["rows"][:LISTED])) + (
+                    f"; and {more:,} more" if more > 0 else "")
+    if "stored" in answer:
+        yield "the table itself says otherwise, it was built before a change or by other SQL: " + (
+            "; ".join(map(values, answer["stored"])) or "it has no such row")
+    if "changes" in answer:
+        yield f"changed {len(answer['changes'])} times" if len(answer["changes"]) != 1 else "changed once"
+    for c in answer.get("changes", []):
+        yield f"  {c['at']}  " + "; ".join(turned(c["before"], c["after"]))
+        for by in c["by"]:
+            yield f"    {by['table']}, run {by['run']}: {by['count']:,} row{'s' if by['count'] != 1 else ''}"
+            for row in by["rows"]:
+                did = {"I": "came", "D": "went"}.get(row["op"]) or both(row["before"], row["after"])
+                alone = row.get("alone")
+                yield f"      {values(row['key'])}: {did}" + (f"; alone it gives {'; '.join(map(values, alone))}" if alone else "")
+    for note in answer["notes"]:
+        yield f"note: {note}"
 
 
 def shown(text):

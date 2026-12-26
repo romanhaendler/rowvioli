@@ -17,7 +17,7 @@ from sqlglot.optimizer.scope import traverse_scope
 from .makers import PLACE, Unsupported, makers, name
 
 SHOWN = 20    # changed rows of one change that are listed, and tried alone
-ROWS = 10     # rows explained at once
+ROWS = 10     # rows explained at once; more are refused, each has its own makers and past
 MOMENTS = 200  # publishes looked at, the newest
 
 # to_regclass finds a name as the session does; a primary key is what names a row, and what rowvioli gives a mirror
@@ -53,6 +53,7 @@ def why(connection, relation, where=None, since=None, manifest=None):
             # the planner takes a row's makers for one row, and would compute the query again for each of them
             cursor.execute("SET LOCAL enable_nestloop = off")
             cursor.execute("SET LOCAL jit = off")
+            cursor.execute("SET LOCAL quote_all_identifiers = off")  # on, the catalog quotes the names of types too
             return Question(ask, cursor.execute, manifest).answer(relation, where or {}, since)
         finally:
             cursor.execute("ROLLBACK")
@@ -182,15 +183,16 @@ class Question:
             ", ".join(f"t.{quote(k)}" for k in r["key"]),
             ", ".join(f"({PLACE} ->> {literal(k)})::{types[k]}" for k in r["key"]), found)
 
-    def rows(self, contents=None):
-        """The rows asked for over `contents`, as texts of jsonb."""
-        return {r for r, in self.ask(f"SELECT DISTINCT {ROW} FROM ({self.whole(self.query, contents)}) z {self.cond}")}
+    def rows(self, contents=None, limit=None):
+        """The rows asked for over `contents`, as texts of json."""
+        return {r for r, in self.ask(f"SELECT DISTINCT {ROW} FROM ({self.whole(self.query, contents)}) z {self.cond}"
+                                     + (f" LIMIT {limit}" if limit else ""))}
 
     def found(self, use, contents=None):
         """The rows asked for as `row`, once for each maker from one use of a table, its `_place`, which an outer
         join leaves null."""
         columns = ", ".join(f"z.{quote(c)}" for c in self.columns)
-        return (f"SELECT DISTINCT (SELECT to_jsonb(r) FROM (SELECT {columns}) r)::text AS row, z.{PLACE} FROM "
+        return (f"SELECT DISTINCT (SELECT to_json(r) FROM (SELECT {columns}) r)::text AS row, z.{PLACE} FROM "
                 f"({self.whole(use.query, contents)}) z {self.cond}")
 
     def places_of(self, leaf, contents):
@@ -212,17 +214,16 @@ class Question:
         self.cond = "WHERE " + " AND ".join(
             f"z.{quote(c)} " + ("IS NULL" if v is None else f"= {literal(v)}") for c, v in where.items()) if where else ""
         self.columns, self.where = columns, where
-        now = sorted(self.rows())
-        out = {"relation": relation, "where": where, "rows": []}
+        now = sorted(self.rows(limit=ROWS + 1))
         if len(now) > ROWS:
-            self.notes.append(f"{len(now)} rows match, the first {ROWS} are explained")
+            raise Unknown(f"more than {ROWS} rows of {relation} match: pick with column=value, the first is {now[0]}")
         made = self.made_of()
-        for row in now[:ROWS]:
-            out["rows"].append({"row": loads(row), **made(row)})
+        out = {"relation": relation, "where": where, "rows": [{"row": loads(row), **made(row)} for row in now]}
         if table and "sql" in table:
-            stored = {r for r, in self.ask(f"SELECT DISTINCT {ROW} FROM {quoted(table)} z {self.cond}")}
-            if stored != set(now):  # built before the last change below it, or by another SQL
-                out["stored"] = [loads(r) for r in sorted(stored - set(now))[:ROWS]]
+            stored = {r for r, in self.ask(f"SELECT DISTINCT {ROW} FROM {quoted(table)} z {self.cond} LIMIT {ROWS + 1}")}
+            stored, true = [loads(r) for r in sorted(stored)], [r["row"] for r in out["rows"]]
+            if any(r not in true for r in stored) or any(r not in stored for r in true):
+                out["stored"] = [r for r in stored if r not in true]  # built before the last change below it, or by another SQL
         if since is not None:
             out["changes"] = self.changes(set(now), since)
         return {**out, "notes": self.notes}
@@ -273,10 +274,13 @@ class Question:
         if silent := sorted(set(self.leaves) - set(self.logs)):
             self.notes.append(f"without a change log, so taken as {'it is' if not silent[1:] else 'they are'} now: "
                               + ", ".join(silent))
-        for n in self.logs:  # before its first row a log knows nothing
-            [(first,)] = self.ask(f"SELECT {MOMENT.format('min(_loaded_at)')} FROM {self.log(n)}")
-            if first and first > start:
-                self.notes.append(f"the change log of {n} begins at {first}")
+        # further back a log knows nothing, or lacks rows without a sign, and a past put together from it would be wrong
+        begins = [(first, n, "begins then") for n in self.logs for first, in self.ask(
+            f"SELECT {MOMENT.format('min(_loaded_at)')} FROM {self.log(n)}") if first]
+        begins += [(first, n, "forgets what ended before (log_keep)") for n, first in self.forgotten().items()]
+        if begins and max(begins)[0] > start:
+            start, n, does = max(begins)
+            self.notes.append(f"changes are known from {start} on: the change log of {n} {does}")
         moments = {}
         for n in self.logs:
             for moment, run in self.ask(f"SELECT DISTINCT {MOMENT.format('_loaded_at')}, _run FROM {self.log(n)} "
@@ -297,6 +301,21 @@ class Question:
                 out.append(self.change(moment, before_it, moments[moment], before, after))
             after = before
         return out
+
+    def forgotten(self):
+        """{leaf: the moment before which its change log is not complete}, for the leaves with `log_keep`."""
+        # asked of the catalog first: an error would end the transaction
+        [(allowed,)] = self.ask("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE "
+                                "n.nspname = '_rowvioli' AND c.relname = 'tables' AND "
+                                "has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')")
+        if not allowed:
+            if self.logs:
+                self.notes.append("this role may not read _rowvioli.tables: where a table has log_keep, changes before "
+                                  "it may be missing")
+            return {}
+        return {n: first for s, t, first in self.ask(
+            f"SELECT target_schema, target_table, {MOMENT.format('now() - log_keep')} FROM _rowvioli.tables "
+            "WHERE log_keep IS NOT NULL") if (n := f"{s}.{t}") in self.logs}
 
     def log(self, leaf):
         r = self.leaves[leaf]
@@ -374,8 +393,8 @@ class Question:
             f"ORDER BY 2 LIMIT {SHOWN}")
 
 
-ROW = "to_jsonb(z)::text"
-MOMENT = "to_char({} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
+ROW = "to_json(z)::text"  # keeps the order of the columns
+MOMENT = "to_char(({}) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
 
 
 def changed(op, key, new, old):
