@@ -31,20 +31,22 @@ class Use(NamedTuple):
     query: exp.Query   # the columns of the original and _place, a row for each maker, some more than once
 
 
-def makers(query, place, known=None):
+def makers(query, place, known=None, only=None):
     """The uses of base tables in `query`, whose columns must name their tables (sqlglot's `qualify`), each with the
     query that gives the makers. A use whose rows make none, as in NOT EXISTS, is left out. `place(table)` gives the
     expression that identifies a row of a base table.
 
     `known` has values of columns, {column: text or None}, where only the rows with them are asked for. They are taken
     down to the tables as far as groups and windows let them, which makes the time one of the answer and not of the
-    tables; the rows with other values are then not whole, so filter them out."""
+    tables; the rows with other values are then not whole, so filter them out.
+
+    `only(table)` gives a condition on a base table where only the makers that meet it are asked for."""
     known = {c: exp.null() if v is None else exp.Literal.string(str(v)) for c, v in (known or {}).items()}
     query = query.copy()
     tables = list(query.find_all(exp.Table))
     for n, table in enumerate(tables):
         table.meta["use"] = n
-    found = ((n, Follow(n, place).query(query, {}, known)) for n, t in enumerate(tables) if isinstance(t.this, exp.Identifier))
+    found = ((n, Follow(n, place, only).query(query, {}, known)) for n, t in enumerate(tables) if isinstance(t.this, exp.Identifier))
     return [Use(n, bare(tables[n]), q) for n, q in found if q is not None]
 
 
@@ -74,8 +76,8 @@ def bare(table):
 class Follow:
     """Rewrites queries for one use of a table. Each method returns None where the use is not in reach."""
 
-    def __init__(self, use, place):
-        self.use, self.place, self.n = use, place, 0
+    def __init__(self, use, place, only=None):
+        self.use, self.place, self.only, self.n = use, place, only, 0
 
     def fresh(self, prefix):
         self.n += 1
@@ -228,7 +230,8 @@ class Follow:
                         new.set("joins", s.args.get("joins"))
                 elif s.meta.get("use") == self.use:
                     # inside, where a system column can be read
-                    new = exp.select(exp.Star(), aliased(self.place(bare(s)), PLACE)).from_(bare(s)).subquery(name(alias))
+                    new = exp.select(exp.Star(), aliased(self.place(bare(s)), PLACE)).from_(bare(s))
+                    new = (new.where(self.only(bare(s))) if self.only else new).subquery(name(alias))
                     new.set("joins", s.args.get("joins"))
                 if new is not None and s.args.get("alias") and s.args["alias"].args.get("columns"):
                     raise Unsupported(f"an alias with names for columns, {alias}(...)")

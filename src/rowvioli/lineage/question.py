@@ -1,10 +1,11 @@
 """Why does this row say this? The rows of the base tables it was made from, proven, and the changes of them that moved
-it, each with its run (decision 66).
+it, each with its run. And the other way round: what does this row of a base table touch? (Decision 66.)
 
 The views in the database and the models of a dbt project are put together to one query from the base tables to the row.
 That query is run three ways: rewritten, which gives the makers (`makers`); over the makers alone, which must give the
 same row again and is the proof; and over the base tables as they were after each run, from rowvioli's change logs,
 which shows the run that moved the row. Everything is asked in one read-only transaction, and nothing is written."""
+import contextlib
 import json
 import re
 from decimal import Decimal
@@ -44,6 +45,20 @@ def why(connection, relation, where=None, since=None, manifest=None):
     `relation` is a table or view, `schema.name`, or the name of a model or test in `manifest`, the dict read from dbt's
     target/manifest.json. `where` picks the row, {column: value}. `since`, a moment as Postgres reads one, or a time
     ago such as 7d, asks for the changes from then on."""
+    with asked(connection, manifest) as question:
+        return question.answer(relation, where or {}, since)
+
+
+def touches(connection, table, where, manifest=None):
+    """What the rows of a base table with the values `where` are makers of, as a dict that json can write: the rows of
+    every view above the table, and with dbt's `manifest` of every model and test. A test's rows are its failures."""
+    with asked(connection, manifest) as question:
+        return question.touched(table, where)
+
+
+@contextlib.contextmanager
+def asked(connection, manifest):
+    """A Question in a read-only transaction of its own."""
     with connection.cursor() as cursor:
         def ask(query):
             cursor.execute(query)
@@ -57,7 +72,7 @@ def why(connection, relation, where=None, since=None, manifest=None):
             # so that the catalog writes SQL in one way: other settings quote the names of types and double a backslash
             cursor.execute("SET LOCAL quote_all_identifiers = off")
             cursor.execute("SET LOCAL standard_conforming_strings = on")
-            return Question(ask, cursor.execute, manifest).answer(relation, where or {}, since)
+            yield Question(ask, cursor.execute, manifest)
         finally:
             cursor.execute("ROLLBACK")
 
@@ -270,6 +285,62 @@ class Question:
                 {"table": leaf, "count": len(places), "rows": [loads(p) for p in sorted(places)]}
                 for leaf, places in sorted(by_leaf.items())]}
         return made
+
+    # the other way round
+
+    def touched(self, table, where):
+        leaf = self.relation(table)
+        if leaf is None or "sql" in leaf:
+            raise Unknown(f"{table} is " + ("made by SQL: ask about a row of a table it is made from" if leaf else
+                                            "no table that this role sees"))
+        if gone := [c for c in where if c not in dict(leaf["columns"])]:
+            raise Unknown(f"{table} has no column {', '.join(gone)}")
+        full = f"{leaf['schema']}.{leaf['name']}"
+        cond = " AND ".join(f"{quote(c)} " + ("IS NULL" if v is None else f"= {literal(v)}") for c, v in where.items())
+        if not cond:
+            raise Unknown("say which row as column=value")
+        [(count,)] = self.ask(f"SELECT count(*) FROM {quoted(leaf)} WHERE {cond}")
+        out = []
+        for kind, text, query in self.above(quoted(leaf)):
+            self.leaves, self.cond = {}, ""
+            try:
+                self.query = self.together(query() if callable(query) else query)
+                if full not in self.leaves:
+                    continue
+                uses = makers(self.query, lambda t: parse_one(self.place(t.name), read="postgres"),
+                              only=lambda t: parse_one(cond if t.name == full else "false", read="postgres"))
+            except (Unknown, Unsupported, SqlglotError) as e:
+                self.notes.append(f"{text} is not looked at: " + ("no rule for " if isinstance(e, Unsupported) else "")
+                                  + str(e).splitlines()[0])
+                continue
+            self.columns = self.query.named_selects
+            if rows := [u for u in uses if u.table.name == full]:
+                rows = self.ask(f"SELECT row, count(*) OVER () FROM ({' UNION '.join(self.touched_by(u) for u in rows)}) t "
+                                f"ORDER BY 1 LIMIT {ROWS}")
+            if rows:
+                out.append({"relation": text, "kind": kind, "count": rows[0][1], "rows": [loads(r) for r, _ in rows]})
+        return {"table": table, "where": where, "count": count, "touches": out, "notes": self.notes}
+
+    def touched_by(self, use):
+        return f"SELECT row FROM ({self.found(use)}) f WHERE {PLACE} IS NOT NULL"
+
+    def above(self, table):
+        """(kind, name, query) of what may be made from a table: the models and tests of dbt, and the views."""
+        for nodes in self.named.values():
+            for node in nodes:
+                if node.get("config", {}).get("materialized") != "ephemeral":  # those are inside the others
+                    test = node["resource_type"] == "test"
+                    text = node["name"] if test else f"{node['schema']}.{node.get('alias') or node['name']}"
+                    yield node["resource_type"], text, lambda node=node, text=text: parse(compiled(node), text)
+        for schema, view in self.ask(f"""WITH RECURSIVE above(oid) AS (
+                SELECT {literal(table)}::regclass::oid UNION SELECT r.ev_class FROM above a JOIN pg_depend d
+                    ON d.refobjid = a.oid AND d.refclassid = 'pg_class'::regclass AND d.classid = 'pg_rewrite'::regclass
+                  JOIN pg_rewrite r ON r.oid = d.objid)
+                SELECT n.nspname, c.relname FROM above a JOIN pg_class c ON c.oid = a.oid JOIN pg_namespace n
+                    ON n.oid = c.relnamespace WHERE c.relkind IN ('v', 'm') ORDER BY 1, 2"""):
+            if (schema, view) not in self.built:
+                yield "view", f"{schema}.{view}", exp.select("*").from_(
+                    exp.to_table(quoted({"schema": schema, "name": view}), dialect="postgres"))
 
     # the past
 

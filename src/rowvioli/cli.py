@@ -53,9 +53,13 @@ def main():
     yp = sub.add_parser("why", help="say which rows of the base tables a row was made from, and what changed it")
     yp.add_argument("relation", help="a table or view (schema.name), or the name of a dbt model or test")
     yp.add_argument("where", nargs="*", metavar="column=value", help="which row")
+    tp = sub.add_parser("touches", help="say which rows of the views and dbt models a row of a base table is part of")
+    tp.add_argument("table", help="a base table, such as a mirror (schema.name)")
+    tp.add_argument("where", nargs="+", metavar="column=value", help="which row, or rows")
+    for q in (yp, tp):
+        q.add_argument("--manifest", help="dbt's manifest.json (default: target/manifest.json, if it is here)")
+        q.add_argument("--json", action="store_true", help="the whole answer as JSON")
     yp.add_argument("--since", help="also the runs that changed it since then: a moment, or 7d for the last 7 days")
-    yp.add_argument("--manifest", help="dbt's manifest.json (default: target/manifest.json, if it is here)")
-    yp.add_argument("--json", action="store_true", help="the whole answer as JSON")
     sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4,
                                                                          help=slots)
     a = p.parse_args()
@@ -101,7 +105,7 @@ def command(a):
     if from_target and not os.environ.get("ROWVIOLI_TARGET_URL"):
         raise SystemExit("list reads the source from a definition directory (sources/ here, or --definition <dir>) "
                          "or from the target (ROWVIOLI_TARGET_URL and the key file); neither is here")
-    needs_target = a.command in ("init", "status", "run", "work", "why")
+    needs_target = a.command in ("init", "status", "run", "work", "why", "touches")
     if needs_target and not os.environ.get("ROWVIOLI_TARGET_URL"):
         raise SystemExit("ROWVIOLI_TARGET_URL is not set")
     if needs_target or from_target:
@@ -143,8 +147,8 @@ def command(a):
         sys.exit(read_tables(a.definition, a.source, a.table))
     elif a.command == "status":
         sys.exit(work.ask(print_status, a.source or "", a.table or "", (a.grace or "5m") if a.check else None))
-    elif a.command == "why":
-        sys.exit(print_why(a))
+    elif a.command in ("why", "touches"):
+        sys.exit(print_lineage(a))
     elif a.command in ("run", "work"):
         if a.command == "work":
             work.loop(a.slots)
@@ -221,11 +225,12 @@ def print_status(source, table, grace=None):
 LISTED = 5  # rows of a table that `why` prints; --json has them all
 
 
-def print_why(a):
-    """`rowvioli why` (decision 66): the answer of lineage.why as text or JSON. It reads any Postgres, also one without
-    `_rowvioli`. Returns 1 where a row could not be proven, so that a script can rely on the answer."""
+def print_lineage(a):
+    """`rowvioli why` and `rowvioli touches` (decision 66): the answer of the lineage functions as text or JSON. They
+    read any Postgres, also one without `_rowvioli`. Returns 1 where a row could not be proven, so that a script can
+    rely on the answer."""
     try:
-        from .lineage import Unknown, why
+        from .lineage import Unknown, touches, why
     except ModuleNotFoundError as e:
         raise SystemExit(f'{e}; pip install "rowvioli[lineage]" installs it') from None
     if wrong := [w for w in a.where if "=" not in w]:
@@ -237,7 +242,9 @@ def print_why(a):
         raise SystemExit(f"{path}: {getattr(e, 'strerror', None) or e}") from None
     with target.unquoted(os.environ["ROWVIOLI_TARGET_URL"], autocommit=True) as conn:
         try:
-            answer = why(conn, a.relation, dict(w.split("=", 1) for w in a.where), a.since, manifest)
+            where = dict(w.split("=", 1) for w in a.where)
+            answer = why(conn, a.relation, where, a.since, manifest) if a.command == "why" else touches(
+                conn, a.table, where, manifest)
         except Unknown as e:
             raise SystemExit(str(e)) from None
         except adbc.Error as e:  # shown, unlike a run's: the answer itself holds the row's values
@@ -246,15 +253,30 @@ def print_why(a):
     if a.json:
         print(json.dumps(answer, default=str, ensure_ascii=False))
     else:
-        for line in why_lines(answer):
+        for line in (why_lines if a.command == "why" else touches_lines)(answer):
             print(reason.plain(line))
-    return 0 if all(r["proven"] for r in answer["rows"]) else 1
+    return 0 if all(r["proven"] for r in answer.get("rows", [])) else 1
+
+
+def values(row):
+    return " ".join(f"{k}={'null' if v is None else v}" for k, v in row.items())
+
+
+def touches_lines(answer):
+    yield f"{answer['count']:,} row{'s' if answer['count'] != 1 else ''} of {answer['table']}, part of" + (
+        "" if answer["touches"] else " no row of a view or model")
+    for t in answer["touches"]:
+        failed = " it makes fail" if t["kind"] == "test" else ""
+        yield f"  {t['kind']} {t['relation']}{failed}: {t['count']:,} row{'s' if t['count'] != 1 else ''}"
+        for row in t["rows"][:LISTED]:
+            yield f"    {values(row)}"
+        if (more := t["count"] - LISTED) > 0:
+            yield f"    and {more:,} more"
+    for note in answer["notes"]:
+        yield f"note: {note}"
 
 
 def why_lines(answer):
-    def values(row):
-        return " ".join(f"{k}={'null' if v is None else v}" for k, v in row.items())
-
     def both(before, after):
         return ", ".join(f"{k} {'null' if before.get(k) is None else before[k]} -> "
                          f"{'null' if after.get(k) is None else after[k]}" for k in after if after[k] != before.get(k))

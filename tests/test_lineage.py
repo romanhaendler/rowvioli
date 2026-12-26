@@ -8,7 +8,7 @@ import pytest
 from sqlglot import exp, parse_one
 from sqlglot.optimizer.qualify import qualify
 
-from rowvioli.lineage import Unknown, Unsupported, makers, why
+from rowvioli.lineage import Unknown, Unsupported, makers, touches, why
 
 
 @pytest.fixture
@@ -151,6 +151,11 @@ def test_the_command_answers_a_person_and_a_program(shop):
     answer = json.loads(r.stdout)
     assert len(answer["changes"]) == 1  # the first load is none: what was before it, nobody knows
     assert answer["notes"][0].startswith("changes are known from ") and answer["notes"][0].endswith(" begins then")
+    r = shop.run("touches", "raw_shop.orders", "id=10")
+    assert (r.returncode, r.stdout) == (0, "1 row of raw_shop.orders, part of\n  model marts.revenue: 1 row\n"
+                                        "    country=DE total=350.000000 orders=2\n  view marts.paid: 1 row\n"
+                                        "    id=10 customer_id=1 eur=330.00\n"), r.stderr
+    assert shop.run("touches", "raw_shop.orders", "id=99").stdout == "0 rows of raw_shop.orders, part of no row of a view or model\n"
     for args, says in [(["nothing"], "nothing is no table or view"), (["revenue", "land=DE"], "has no column land"),
                        (["revenue", "DE"], "say which row as column=value"), (["revenue", "--manifest", "x"], "x: No such file"),
                        (["raw_shop.orders", "id=x"], "the target: invalid input syntax for type integer: \"x\"\n")]:
@@ -207,6 +212,35 @@ def test_nothing_is_written_and_the_connection_is_left_as_it_was(shop):
         with pytest.raises(Unknown):
             why(conn, "marts.nothing")
         assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+
+
+def test_a_row_of_a_source_names_what_it_touches(shop):
+    nodes = shop.manifest["nodes"]
+    nodes["e"] = {**node("model", "between", "select 1 as x"), "config": {"materialized": "ephemeral"}}
+    nodes["p"] = {**node("model", "guess", None), "language": "python"}
+    nodes["o"] = node("model", "other", "select name from raw_shop.customers")
+    shop.target("create view marts.top as select country, total from marts.paid p join raw_shop.customers c "
+                "on c.id = p.customer_id cross join lateral (select p.eur as total) x where total > 60")
+
+    def ask(*args):
+        with psycopg.connect(shop.target_url) as conn:
+            answer = touches(conn, *args, manifest=shop.manifest)
+            return answer, {t["relation"]: t["rows"] for t in answer["touches"]}
+    answer, found = ask("raw_shop.orders", {"id": 12})
+    assert found == {"marts.revenue": [{"country": "FR", "total": 70, "orders": 1}], "marts.paid": [
+        {"id": 12, "customer_id": 3, "eur": 70}], "marts.top": [{"country": "FR", "total": 70}]}
+    assert {t["relation"]: t["kind"] for t in answer["touches"]} == {
+        "marts.revenue": "model", "marts.paid": "view", "marts.top": "view"}
+    assert answer["count"] == 1 and "marts.guess is not looked at: the dbt model guess is written in Python" in answer["notes"][0]
+    assert ask("raw_shop.orders", {"id": 13})[1] == {}  # cancelled, so in nothing
+    assert set(ask("raw_shop.customers", {"country": "DE"})[1]) == {"marts.revenue", "marts.top", "marts.other"}
+    shop.source("update orders set amount = 9999 where id = 12")
+    shop.load()
+    assert ask("raw_shop.orders", {"id": 12})[1]["no_large"] == [{"country": "FR"}]  # the test it makes fail
+    for args, said in [(("marts.paid", {"id": 1}), "made by SQL"), (("raw_shop.orders", {}), "column=value"),
+                       (("raw_shop.orders", {"no": 1}), "no column no"), (("raw_shop.no", {"id": 1}), "no table")]:
+        with pytest.raises(Unknown, match=said):
+            ask(*args)
 
 
 def test_what_cannot_be_answered_says_why(shop):
@@ -362,6 +396,13 @@ def test_every_rule_proves_itself_and_leaves_no_maker_out(base):
                       for *same, at in base.execute(u.query.sql("postgres")).fetchall() if at and tuple(same) == row}
             if narrow != rows:
                 wrong.append((shape, "known values change the makers", row, narrow ^ rows))
+        # the other way round, one row of a table names the rows it makes
+        for table, at in sorted({(tables[n], at) for rows in found.values() for n, at in rows})[::7]:
+            ways = makers(q, lambda t: parse_one("ctid::text", read="postgres"), only=lambda t: parse_one(
+                f"ctid::text = '{at}'" if t.name == table else "false", read="postgres"))
+            to = {tuple(row) for u in ways for *row, place in base.execute(u.query.sql("postgres")).fetchall() if place}
+            if to != {row for row, rows in found.items() if (table, at) in {(tables[n], a) for n, a in rows}}:
+                wrong.append((shape, "the other way round", table, at))
     assert wrong == []
 
 
