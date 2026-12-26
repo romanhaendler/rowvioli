@@ -178,13 +178,14 @@ def read(connection: dict, table: str, options: dict) -> Iterator[pyarrow.Record
 
 ```
 $ rowvioli why revenue month=2026-03-01 country=DE --since 7d
-month=2026-03-01 country=DE total=1051058.78 orders=10437
+month=2026-03-01 country=DE total=1052228.45 orders=10437
   made of 4,408 of raw_shop.customers, 10,437 of raw_shop.orders, 62 of raw_shop.rates: proven, the same SQL over these rows alone gives this row
     ...
-changed once
-  2026-12-26T22:13:26.784570Z  total 1041343.38 -> 1051058.78
+changed 3 times
+    ...
+  published 2026-12-26 22:13:26 UTC  total 1041343.38 -> 1051058.78 (+9715.40)
     raw_shop.orders, run 29: 1 row
-      id=23419: amount 34.15 -> 9000
+      id=23419: amount 34.15 -> 9000 (+8965.85)
 ```
 
 `git blame` for a number: from a row of a view or dbt model to the rows of the mirrors it was made from, and to the run that changed it. `rowvioli touches raw_shop.orders id=23419` goes the other way, to every view, model and test that order is part of. Nothing is installed in the database or recorded beforehand. The extra `lineage` brings it, as commands and as Python functions: [docs/lineage.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/lineage.md).

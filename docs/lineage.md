@@ -9,15 +9,15 @@ month=2026-03-01 country=DE total=1052228.45 orders=10437
     raw_shop.orders: id=100029; id=100112; id=100122; id=10034; id=100351; and 10,432 more
     ...
 changed 3 times
-  2026-12-26T22:13:44.894319Z  total 1052227.45 -> 1052228.45
+  published 2026-12-26 22:13:44 UTC  total 1052227.45 -> 1052228.45 (+1.00)
     raw_shop.orders, run 47: 1 row
-      id=105: amount 68.93 -> 69.93
-  2026-12-26T22:13:40.208343Z  total 1051058.78 -> 1052227.45
+      id=105: amount 68.93 -> 69.93 (+1.00)
+  published 2026-12-26 22:13:40 UTC  total 1051058.78 -> 1052227.45 (+1168.67)
     raw_shop.rates, run 45: 1 row
-      day=2026-03-10 currency=GBP: rate 1.0333 -> 1.13663
-  2026-12-26T22:13:26.784570Z  total 1041343.38 -> 1051058.78
+      day=2026-03-10 currency=GBP: rate 1.0333 -> 1.13663 (+0.10333)
+  published 2026-12-26 22:13:26 UTC  total 1041343.38 -> 1051058.78 (+9715.40)
     raw_shop.orders, run 29: 1 row
-      id=23419: amount 34.15 -> 9000
+      id=23419: amount 34.15 -> 9000 (+8965.85)
 ```
 
 And the other way round:
@@ -47,7 +47,7 @@ What the proof does not say: that every maker was needed. A row that a sum adds 
 |---|---|---|
 | `marts.revenue` | A view or materialized view, through all views below it | only the database |
 | `revenue`, or the table `analytics_marts.revenue` | A model of dbt, also one stored as a table, ephemeral, or not built yet | `target/manifest.json` with compiled SQL, as `dbt build`, `run` and `compile` write it |
-| `no_jump`, `not_null_orders_id` | A test of dbt: its rows are its failures, so `why` leads from a red test to the rows of the source | the same |
+| `no_jump`, `not_null_orders_id` | A test of dbt: its rows are its failures, so `why` leads from a red test to the rows of the source. A test that passes has no rows | the same |
 | `raw_shop.orders` | A mirror, or any other table: it is made of itself | only the database |
 
 `column=value` picks the row. More than ten matching rows are refused, with an example. `--manifest` names another manifest than `target/manifest.json`, `--json` prints the whole answer.
@@ -56,7 +56,7 @@ The answer is computed from the base tables as they are now. A dbt table that wa
 
 ## What moved it
 
-With `--since` (a moment, or a time ago such as `7d`) the SQL is run over the base tables as they were after each publish since then, put together from the [change logs](target.md#history). A publish after which the row was another is shown, with its run and the changed rows that did it. Where one publish changed several rows, each is tried on its own (`alone it gives …`), and those that changed nothing are left out.
+With `--since` (a moment, or a time ago such as `7d`) the SQL is run over the base tables as they were after each publish since then, put together from the [change logs](target.md#history). A publish after which the row was another is shown, with its run and the changed rows that did it. Where one publish changed several rows, each is tried on its own (`alone it gives …`), and those that changed nothing are left out. The time is that of the publish: when the mirror got the change, not when somebody made it at the source.
 
 It uses the SQL of today for the past as well. So it says what the data did, not what a change of your SQL did.
 
@@ -66,7 +66,7 @@ This is not a way to read a table as of a moment; for that the [history view](ta
 
 ## From another program
 
-The same answers as a dict, from any DB-API connection to Postgres (psycopg, ADBC):
+The same answers as a dict, from any DB-API connection to Postgres. The ADBC driver comes with rowvioli (`adbc_driver_postgresql.dbapi.connect(url, autocommit=True)`); psycopg, as here, you install yourself:
 
 ```python
 import json, psycopg
@@ -88,7 +88,19 @@ with psycopg.connect(url) as connection:
 | `changes` | Only with `since`, newest first: `at`, `before` and `after` (lists of rows), and `by`, a list of `{"table", "run", "count", "rows"}`. A changed row has `op` (`I`, `U`, `D`), `key`, `before`, `after`, and `alone` where several were tried: the rows its change gives by itself |
 | `notes` | What the answer leaves out, as sentences |
 
-`touches` returns `table`, `where`, `count` (the matching rows of the base table), `touches`, a list of `{"relation", "kind", "count", "rows"}` with at most ten rows each, and `notes`. `kind` is `model`, `test` or `view`.
+One of `changes`:
+
+```python
+{"at": "2026-12-26T22:13:26.784570Z",
+ "before": [{"month": "2026-03-01", "country": "DE", "total": Decimal("1041343.38"), "orders": 10437}],
+ "after": [{"month": "2026-03-01", "country": "DE", "total": Decimal("1051058.78"), "orders": 10437}],
+ "by": [{"table": "raw_shop.orders", "run": 29, "count": 1, "rows": [
+     {"op": "U", "key": {"id": 23419}, "before": {"amount": Decimal("34.15")}, "after": {"amount": 9000}}]}]}
+```
+
+An update has only the columns that differ, an insert has no `before` and a delete no `after`.
+
+`touches` returns `table`, `where`, `count` (the matching rows of the base table), `touches`, a list of `{"relation", "kind", "count", "rows"}` with at most ten rows each, and `notes`. `kind` is `model`, `test` or `view`. A test is there when the row is part of its failures, so one that passes is not; an ephemeral model is not listed itself, the models that use it are.
 
 Numbers are `Decimal`, never floats. A row of a table without a primary key is named by `_table` and `_ctid`, where it lies now. `Unknown` is raised where a question cannot be answered; its message says what to do. `--json` prints the same with decimals as text. `run` is the number of the row in `_rowvioli.runs`.
 

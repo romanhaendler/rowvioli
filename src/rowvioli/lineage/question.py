@@ -354,7 +354,7 @@ class Question:
             self.notes.append(f"without a change log, so taken as {'it is' if not silent[1:] else 'they are'} now: "
                               + ", ".join(silent))
         # further back a log knows nothing, or lacks rows without a sign, and a past put together from it would be wrong
-        begins = [(first, n, "begins then") for n in self.logs for first, in self.ask(
+        begins = [(first, n, "has its first row then") for n in self.logs for first, in self.ask(
             f"SELECT {MOMENT.format('min(_loaded_at)')} FROM {self.log(n)}") if first]
         begins += [(first, n, "forgets what ended before (log_keep)") for n, first in self.forgotten().items()]
         if begins and max(begins)[0] > start:

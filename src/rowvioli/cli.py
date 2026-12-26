@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+from decimal import Decimal
 from pathlib import Path
 
 import adbc_driver_postgresql.dbapi as adbc
@@ -277,15 +278,27 @@ def touches_lines(answer):
 
 
 def why_lines(answer):
+    def number(v):
+        return isinstance(v, (int, Decimal)) and not isinstance(v, bool)
+
     def both(before, after):
         return ", ".join(f"{k} {'null' if before.get(k) is None else before[k]} -> "
-                         f"{'null' if after.get(k) is None else after[k]}" for k in after if after[k] != before.get(k))
+                         f"{'null' if after.get(k) is None else after[k]}"
+                         + (f" ({after[k] - before[k]:+})" if number(after[k]) and number(before.get(k)) else "")
+                         for k in after if after[k] != before.get(k))
 
     def turned(before, after):
-        """A line for a row that changed, went or came: rows are paired only where there is one on each side."""
-        if len(before) == len(after) == 1:
+        """What rows became. Of several, those are taken for the same row that differ in numbers alone."""
+        if len(before) == len(after) == 1 and len(answer["rows"]) < 2:
             return [both(before[0], after[0])]
-        return [f"gone: {values(r)}" for r in before] + [f"new: {values(r)}" for r in after]
+        sides = [{}, {}]
+        for side, rows in zip(sides, (before, after)):
+            for r in rows:
+                side.setdefault(values({k: v for k, v in r.items() if not number(v)}), []).append(r)
+        same = [k for k in sides[0] if len(sides[0][k]) == len(sides[1].get(k, [])) == 1]
+        return [f"{k}: {both(sides[0][k][0], sides[1][k][0])}" for k in same] + [
+            f"{did}: {values(r)}" for did, side in zip(("gone", "new"), sides) for k, rows in side.items()
+            if k not in same for r in rows]
     if not answer["rows"]:
         yield "no such row now"
     for r in answer["rows"]:
@@ -304,7 +317,9 @@ def why_lines(answer):
     if "changes" in answer:
         yield f"changed {len(answer['changes'])} times" if len(answer["changes"]) != 1 else "changed once"
     for c in answer.get("changes", []):
-        yield f"  {c['at']}  " + "; ".join(turned(c["before"], c["after"]))
+        head = f"  published {c['at'][:10]} {c['at'][11:19]} UTC  "
+        for i, line in enumerate(turned(c["before"], c["after"])):
+            yield (" " * len(head) if i else head) + line
         for by in c["by"]:
             yield f"    {by['table']}, run {by['run']}: {by['count']:,} row{'s' if by['count'] != 1 else ''}"
             for row in by["rows"]:

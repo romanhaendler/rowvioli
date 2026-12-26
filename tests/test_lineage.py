@@ -1,6 +1,7 @@
 """Where a row of the target comes from (decision 66): the makers of a row, the proof, and the publishes that moved it."""
 import json
 import random
+import re
 from decimal import Decimal
 
 import psycopg
@@ -144,13 +145,23 @@ def test_the_command_answers_a_person_and_a_program(shop):
     assert "country=DE total=350.000000 orders=2\n  made of 2 of raw_shop.customers, 2 of raw_shop.orders" in r.stdout
     assert "    raw_shop.orders: id=10; id=11\n" in r.stdout and ": proven" in r.stdout
     assert "it was built before a change or by other SQL: country=DE total=120.000000 orders=2\nchanged once\n" in r.stdout
-    assert "total 120.000000 -> 350.000000\n    raw_shop.orders, run " in r.stdout
-    assert "      id=10: amount 100.00 -> 330.00\n" in r.stdout
+    assert "UTC  total 120.000000 -> 350.000000 (+230.000000)\n    raw_shop.orders, run " in r.stdout
+    assert "      id=10: amount 100.00 -> 330.00 (+230.00)\n" in r.stdout
+    shop.source("insert into customers values (5, 'Eve', 'AT')")
+    shop.load()
+    shop.source("update orders set amount = amount + 1 where id in (10, 12); insert into orders values (31, 5, 1, 'EUR', 'paid')")
+    shop.load()
+    r = shop.run("why", "revenue", "--since", start)  # of several rows each is named
+    assert "country=DE: total 350.000000 -> 351.000000 (+1.000000)\n" in r.stdout
+    assert re.search(r"country=FR: total 70\.0+ -> 71\.0+ \(\+1\.0+\)\n", r.stdout), r.stdout
+    assert "new: country=AT total=1.00" in r.stdout
+    shop.source("delete from orders where id = 31; update orders set amount = 330 where id = 10")
+    shop.load()
     r = shop.run("why", "revenue", "country=DE", "--json", "--since", "1h")
     assert json.loads(r.stdout)["rows"][0]["row"]["total"] == "350.000000"  # not a float, which would round
     answer = json.loads(r.stdout)
-    assert len(answer["changes"]) == 1  # the first load is none: what was before it, nobody knows
-    assert answer["notes"][0].startswith("changes are known from ") and answer["notes"][0].endswith(" begins then")
+    assert len(answer["changes"]) >= 3  # the first load is none: what was before it, nobody knows
+    assert answer["notes"][0].startswith("changes are known from ") and answer["notes"][0].endswith(" has its first row then")
     r = shop.run("touches", "raw_shop.orders", "id=10")
     assert (r.returncode, r.stdout) == (0, "1 row of raw_shop.orders, part of\n  model marts.revenue: 1 row\n"
                                         "    country=DE total=350.000000 orders=2\n  view marts.paid: 1 row\n"
