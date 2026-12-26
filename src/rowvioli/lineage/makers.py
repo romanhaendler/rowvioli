@@ -7,7 +7,7 @@ One rule per shape of a SELECT (Cui and Widom 2000, and Perm after them):
   plain        a row carries the place from the part it was joined from
   aggregated   the original beside its plain form, the same FROM and WHERE, joined on the group
   windowed     the same, joined on the partition of a window; for lag and lead by one on the row and that one
-  limited      the same, joined on the row
+  limited      the same, joined on the row; under OFFSET every row counts
   UNION        the rows of the side that has the table
   a subquery in an expression is joined for its places; NOT IN, NOT EXISTS and EXCEPT have none, as they say what is
   absent
@@ -149,8 +149,8 @@ class Follow:
             return None
         o, a = self.fresh("o"), self.fresh("u")
         return exp.select(*[aliased(column(o, n), n) for n in named(q)], column(a, PLACE)).from_(
-            q.copy().subquery(name(o))).join(self.typed(q, [(plus, side)]).subquery(name(a)), on=exp.EQ(
-                this=record([column(o, n) for n in named(q)]), expression=record([column(a, n) for n in named(q)])))
+            q.copy().subquery(name(o))).join(self.typed(q, [(plus, side)]).subquery(name(a)), on=exp.true() if q.args.get(
+                "offset") else exp.EQ(this=record([column(o, n) for n in named(q)]), expression=record([column(a, n) for n in named(q)])))
 
     def select(self, q, ctes, known):
         def own(*kinds):
@@ -173,7 +173,9 @@ class Follow:
             shared = {tuple(e.sql() for pair in pairs for e in pair): pairs for pairs in shared}.values()
         elif on:
             shared = [[(e, e) for e in (at(q, e) for e in (on.expressions if isinstance(on, exp.Tuple) else [on]))]]
-        elif any(q.args.get(k) for k in ("limit", "offset", "fetch")):
+        elif q.args.get("offset"):  # what it skips counts too
+            shared = [[]]
+        elif any(q.args.get(k) for k in ("limit", "fetch")):
             shared = [[(e.unalias(), e.unalias()) for e in q.expressions]]
         else:
             shared = None
@@ -216,10 +218,10 @@ class Follow:
             if not e.find(exp.Query, exp.AggFunc, exp.Window):
                 plain = plain.where(exp.Is(this=exp.paren(e.copy()), expression=v.copy()) if isinstance(v, exp.Null) else
                                     exp.EQ(this=exp.paren(e.copy()), expression=v.copy()), copy=False)
-        below = {}  # what is known of the columns of each part
+        below = {}  # what is known of the columns of each part; sqlglot 30 has IS NOT NULL as a negated IS
         for e in plain.args["where"].this.flatten() if isinstance(plain.args.get("where") and plain.args["where"].this,
                                                                   exp.And) else [w.this for w in [plain.args.get("where")] if w]:
-            left, right = (e.this.unnest(), e.expression.unnest()) if isinstance(e, (exp.EQ, exp.Is)) else (None, None)
+            left, right = (e.this.unnest(), e.expression.unnest()) if isinstance(e, (exp.EQ, exp.Is)) and not e.args.get("negate") else (None, None)
             if isinstance(left, exp.Column) and (isinstance(right, exp.Null) if isinstance(e, exp.Is) else not list(
                     right.find_all(exp.Column, exp.Query, exp.Null, exp.Anonymous))):
                 below.setdefault(left.table, {})[left.name] = right
@@ -253,7 +255,7 @@ class Follow:
             if not isinstance(inner, exp.Query) or isinstance(node.parent, (
                     exp.From, exp.Join, exp.Lateral, exp.Subquery, exp.Exists, exp.In, exp.Any, exp.All)):
                 continue  # a list, a source of its own, or the inside of a test that has its own turn
-            if tested and isinstance(node.parent, exp.Not) or (plus := self.query(inner, ctes, {})) is None:
+            if tested and (isinstance(node.parent, exp.Not) or node.args.get("negate")) or (plus := self.query(inner, ctes, {})) is None:
                 continue
             a, on, variant = self.fresh("s"), exp.true(), plain.copy()
             if isinstance(node, exp.In):

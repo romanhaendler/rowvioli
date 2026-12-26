@@ -349,6 +349,9 @@ SHAPES = {
 "lag of groups": "select customer_id, day, sum(amount) - lag(sum(amount)) over (partition by customer_id order by day) as d from base.orders group by 1, 2",
 "lead by two": "select id, lead(amount, 2, -1) over (order by day desc nulls last, id) as d, lag(id) over w as w from base.orders window w as (partition by customer_id order by id)",
 "lead by one": "select id, lead(amount, 1, -1) over (partition by customer_id order by day desc nulls last, amount) as d, lag(id) over w as w, lag(day) over (w order by id) as v from base.orders window w as (partition by customer_id)",
+"offset": "select id, amount from base.orders order by amount nulls last, id limit 2 offset 3",
+"offset of union": "select id from base.customers union select customer_id from base.orders order by id nulls last limit 2 offset 1",
+"is not null": "select customer_id, sum(amount) s from (select customer_id, amount from base.orders where customer_id is not null) o group by 1",
 "distinct limit": "select distinct customer_id from base.orders order by customer_id limit 2",
 }
 
