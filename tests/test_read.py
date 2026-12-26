@@ -2,10 +2,12 @@
 a connector whose source gives dicts."""
 import datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pytest
 
+from rowvioli import stage
 from rowvioli.contract import batch
 
 UTC = pa.timestamp("us", tz="UTC")
@@ -61,7 +63,7 @@ def test_an_unknown_type_leads_to_the_skill(rv):
     rv.definition({"erp.toml": '[erp]\ntype = "weather"\nmax_age = "1h"\n[erp.connection]\nurl = "x"\n[erp.tables]\na = {}\n'})
     r = rv.run("read", "erp")
     assert r.returncode == 1 and "/.agents/skills/rowvioli-connector/SKILL.md shows how to write one" in r.stderr
-    assert "rowvioli-connector/SKILL.md" in "".join(rv.run("--help").stdout.split())
+    assert any(line.endswith("/skills/rowvioli-connector/SKILL.md") for line in rv.run("--help", env={"COLUMNS": "60"}).stdout.split("\n"))
 
 
 def test_a_run_ends_when_the_source_gives_the_same_page_again(rv):
@@ -81,7 +83,13 @@ def test_a_run_ends_when_the_source_gives_the_same_page_again(rv):
     ("2026-01-02", pa.date32(), datetime.date(2026, 1, 2)), (None, pa.int64(), None), ([1, 2], pa.list_(pa.int64()), [1, 2]),
     ("2026-01-01T02:00:00+02:00", UTC, datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)),
     ("2026-01-01T00:00:00", UTC, datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)),
-    (1767225600, pa.timestamp("s", tz="UTC"), datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc))])
+    (1767225600, pa.timestamp("s", tz="UTC"), datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)),
+    # in the hour that comes twice in autumn Python takes no two zones for equal
+    (datetime.datetime(2025, 10, 26, 2, 30, tzinfo=ZoneInfo("Europe/Berlin"), fold=1), UTC,
+     datetime.datetime(2025, 10, 26, 1, 30, tzinfo=datetime.timezone.utc)),
+    ("2026-01-01T00:00:00.1234567Z", UTC, datetime.datetime(2026, 1, 1, 0, 0, 0, 123456, tzinfo=datetime.timezone.utc)),
+    (datetime.time(10, 0, 0, 5), pa.time64("us"), datetime.time(10, 0, 0, 5)), (float("inf"), pa.float32(), float("inf")),
+    ((1, 2), pa.list_(pa.int64()), [1, 2]), (datetime.timedelta(seconds=1), pa.duration("s"), datetime.timedelta(seconds=1))])
 def test_batch_takes_what_fits(value, type, arrives):
     assert batch([{"c": value, "left out": 1}], pa.schema([("c", type)])).to_pylist() == [{"c": arrives}]
 
@@ -92,11 +100,44 @@ def test_batch_takes_what_fits(value, type, arrives):
     ("n/a", pa.decimal128(10, 2)), ("1.234", pa.decimal128(10, 2)), (True, pa.decimal128(10, 2)),
     (datetime.datetime(2026, 1, 1, 5), pa.date32()), ("2026-01-01T10:00:00Z", pa.timestamp("us")),
     (datetime.datetime(2026, 1, 1, 0, 0, 0, 500000), pa.timestamp("s")), (1767225600, UTC), (True, pa.timestamp("s")),
+    (datetime.time(10, 0, 0, 5), pa.time32("ms")), (datetime.time(10, tzinfo=datetime.timezone.utc), pa.time64("us")),
+    (datetime.timedelta(seconds=1, microseconds=5), pa.duration("s")), (1e40, pa.float32()), (1e6, pa.float16()),
+    (12.5, pa.dictionary(pa.int32(), pa.int64())), (b"x", pa.string_view()),
     ([1, 2.5], pa.list_(pa.int64())), ({"a": 1, "b": 2}, pa.struct([("a", pa.int64())]))])
 def test_batch_refuses_what_arrow_would_bend_and_does_not_say_the_value(value, type):
     with pytest.raises(Exception, match="column c") as e:
         batch([{"c": value}], pa.schema([("c", type)]))
     assert e.type is Exception and repr(value) not in str(e.value) and str(value) not in str(e.value)
+
+
+def test_batch_checks_each_value_and_names_the_row():
+    at = pa.schema([("at", pa.timestamp("s"))])
+    with pytest.raises(Exception, match="column at, row 2 of the batch"):
+        batch([{"at": 5}, {"at": datetime.datetime(2026, 1, 1, 0, 0, 0, 900000)}], at)
+    with pytest.raises(Exception, match="column n, row 3 of the batch: a value that does not fit int64"):
+        batch(({"n": n, "m": 1} for n in (1, None, 2**70)), pa.schema([("n", pa.int64()), ("m", pa.int64())]))
+    [row] = batch([{"n": [1.5, float("nan")]}], pa.schema([("n", pa.list_(pa.float64()))])).to_pylist()
+    assert row["n"][0] == 1.5 and row["n"][1] != row["n"][1]
+    with pytest.raises(Exception, match="left_out is a list of names"):
+        batch([{}], at, left_out="attached")
+
+
+def test_read_agrees_with_a_run_on_an_empty_table_and_on_keys_arrow_cannot_group(rv):
+    rv.source("create table empty(id int primary key, v text); create table u(id uuid primary key); "
+              "insert into u values (gen_random_uuid()), (gen_random_uuid()); create table l(id int[] primary key); insert into l values ('{1}')")
+    rv.definition({"pg.toml": f'[pg]\ntype = "postgres"\nmax_age = "1h"\n[pg.connection]\nurl = "{rv.source_url}"\n[pg.tables]\n'
+                   + "".join(f'"public.{t}" = {{ key = ["id"] }}\n' for t in ("empty", "u", "l"))})
+    r = rv.run("read", "pg")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "public.empty: 0 rows in 0 batch" in r.stdout and "public.u: 2 rows in 1 batch; the key (id) is unique" in r.stdout
+    assert "public.l: 1 rows in 1 batch; the key (id) is " in r.stdout
+
+
+def test_a_page_that_repeats_is_found_by_its_keys_also_with_a_nan_in_it():
+    page = pa.record_batch({"n": [1, 2], "temp": [1.5, float("nan")]})
+    with pytest.raises(Exception, match="the same 2 rows twice in a row"):
+        list(stage.stream(iter([page, page]), "x", ["n"]))
+    assert len(list(stage.stream(iter([page, page]), "x"))) == 2
 
 
 def test_batch_refuses_a_missing_field_unless_it_is_named_as_left_out():

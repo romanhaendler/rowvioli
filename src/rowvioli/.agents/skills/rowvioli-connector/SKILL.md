@@ -63,7 +63,7 @@ def pages(connection, table):
             answer = get(client, f"/v2/{table}", {"limit": 200, **({"cursor": cursor} if cursor else {})})
             yield batch([flat(row) for row in answer["data"]], TABLES[table], LEFT_OUT)  # an empty page too
             cursor = answer["next_cursor"]
-            if cursor is None:
+            if not cursor:
                 return
 
 

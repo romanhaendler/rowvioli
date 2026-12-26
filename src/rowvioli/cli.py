@@ -16,9 +16,10 @@ from . import apply, contract, definition, reason, seal, stage, target, work
 
 
 def main():
-    p = argparse.ArgumentParser(prog="rowvioli", epilog="ROWVIOLI_TARGET_URL: the target, a postgresql:// URL. "
-                                "ROWVIOLI_KEY_FILE: the private key of run, work and list, without it worker.key here. "
-                                f"A source no connector reads: {contract.SKILL} shows how to write one.")
+    # raw, with the path on a line of its own: wrapped at a hyphen it could not be copied
+    p = argparse.ArgumentParser(prog="rowvioli", formatter_class=argparse.RawDescriptionHelpFormatter, epilog="ROWVIOLI_TARGET_URL: the target, a postgresql:// URL.\n"
+                                "ROWVIOLI_KEY_FILE: the private key of run, work and list, without it worker.key here.\n"
+                                f"A source no connector reads: this shows how to write one:\n{contract.SKILL}")
     p.add_argument("--version", action="version", version=importlib.metadata.version("rowvioli"))
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="create the schema _rowvioli in the target")
@@ -237,6 +238,7 @@ def read_tables(directory, name, table=None):
         options = definition.unordered({**s["options"], **t["options"]})
         options.pop("renamed", None)  # the run's, not the connector's (decision 54)
         try:
+            stage.agreed(connector, t := {"type": s["type"], **t})
             for line in arriving(connector.read(reason.Connection(s["connection"]), t["source_table"],
                                                 reason.Options(options)), s["type"], t):
                 print(reason.plain(line), flush=True)
@@ -255,26 +257,41 @@ def arriving(batches, type, t):
     if batches is None:
         raise Exception("the connector delivered nothing, not even the columns")
     schema, rows, count, largest, nulls, keys = batches.schema, 0, 0, 0, [0] * len(batches.schema), []
+    stage.short(schema.names)
+    batches = stage.whole(batches, t)
     stage.named(t["key"], t["source_table"], schema.names)
     for b in batches:
         rows, count, largest = rows + b.num_rows, count + 1, max(largest, b.nbytes)
         nulls = [n + c.null_count for n, c in zip(nulls, b.columns)]
         if t["key"]:  # shortcut: the key columns of the whole table in memory, when that is too much ask the target
-            keys.append(b.select(t["key"]))
+            keys.append(pa.record_batch([key_column(b.column(k)) for k in t["key"]], names=t["key"]))
     if t["key"]:
         if empty := [k for k in t["key"] if nulls[schema.names.index(k)]]:
             raise Exception(f"a key column of ({', '.join(map(target.quote, t['key']))}) is null in a row of the source: "
                             f"{', '.join(empty)}")
-        if rows > pa.Table.from_batches(keys).group_by(t["key"]).aggregate([]).num_rows:
+        try:
+            unique = not keys or rows == pa.Table.from_batches(keys).group_by(t["key"]).aggregate([]).num_rows
+        except pa.ArrowNotImplementedError:  # a list, say, which Postgres can compare
+            unique = None
+        if unique is False:
             raise Exception(stage.TWICE.format(", ".join(map(target.quote, t["key"]))))
     yield (f"{t['source_table']}: {rows:,} rows in {count:,} batch{'es' if count > 1 else ''}"
            + (f", the largest of {largest / 2**20:,.0f} MB; " if largest >= 2**20 else "; ")
-           + (f"the key ({', '.join(t['key'])}) is unique" if t["key"] else "no key"))
+           + (f"the key ({', '.join(t['key'])}) is " + ("unique" if unique else "not checked, its type only the target "
+                                                        "compares") if t["key"] else "no key"))
     width = max(map(len, schema.names), default=0)
     for f, n in zip(schema, nulls):
         named = (f.metadata or {}).get(contract.TYPE)  # the type the target casts the text to
         yield (f"  {f.name.ljust(width)}  {named.decode(errors='replace') if named else f.type}"
                + ("  null in every row" if rows and n == rows else f"  null in {n:,}" if n else ""))
+
+
+def key_column(c):
+    """A key's column in a type Arrow groups, copied: a part of a batch that came through Arrow's C interface keeps
+    all its columns in memory."""
+    c = c.storage if isinstance(c.type, pa.BaseExtensionType) else c
+    c = c.dictionary_decode() if pa.types.is_dictionary(c.type) else c
+    return c.take(pa.array(range(len(c)), pa.int64()))
 
 
 def print_tables(directory, name):

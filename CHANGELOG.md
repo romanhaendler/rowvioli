@@ -12,7 +12,7 @@ Added:
 
 Changed:
 
-- **A run fails when a connector delivers the same batch twice in a row** for a table with a key. A source that ignores the page number was read until `max_seconds` ended the run.
+- **A run fails when a connector delivers the same rows twice in a row**, by their keys, for a table with a key. A source that ignores the page number was read until `max_seconds` ended the run.
 - The example in the documents checks the status of every answer and uses `batch`. **If you wrote a connector after the old one, look at yours**: a server's error with an empty body on a later page ended the read as if that were the last page, and a renamed field arrived as null.
 
 ## 0.11.1 (2026-12-25)

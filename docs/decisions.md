@@ -1014,13 +1014,13 @@ What holds for the target as a whole has a file of its own, `rowvioli.toml` in t
 **Decision.** Four things, each where the mistake was made:
 
 - `rowvioli.contract.batch(rows, schema, left_out=())` makes a batch of dicts and raises where one does not fit, naming the column and the row. `rest` uses the same code, and the documents show no other way.
-- A run fails when a connector delivers the same batch twice in a row for a table with a key.
+- A run fails when a connector delivers a batch with the keys of the one before.
 - `rowvioli read <source> [<table>]` reads as a run reads, without a target, and holds the rows against the contract and the key.
 - The package brings a skill (`.agents/skills/rowvioli-connector/SKILL.md`), one page with a whole example. Tests run its code, and that of `docs/connectors.md`, against an API that misbehaves.
 
 **Why.** It was measured, with coding agents that wrote connectors for SQLite and three HTTP APIs from the documents alone, and with a source that was then made to fail in ways the agent did not know. Asked to be careful, all nine wrote a connector that stopped every time. Asked in passing, three of six did not: two published nulls for a field the source had renamed and `12` for `12.5`, two read the same page without end. Both came from the documents' own example, `RecordBatch.from_pylist`. More rules in the documents would have asked the reader to know what the example got wrong. With the four things, asked in passing, all eight were clean; for an API no text of ours resembles it was none of three before and one of three after, and three of three once the skill said to count the rows against the source's `total`.
 
-**Price.** `rowvioli.contract` is an interface now: a connector may import `batch` from it. `batch` handles every value in Python, as `from_pylist` does not; a connector whose library delivers Arrow does without it. A page that repeats is found only where it follows itself, and not without a key, where equal rows are allowed.
+**Price.** `rowvioli.contract` is an interface now: a connector may import `batch` from it. `batch` handles every value in Python, as `from_pylist` does not; a connector whose library delivers Arrow does without it. A page that repeats is found only where it follows itself, not without a key, where equal rows are allowed, and not in a `RecordBatchReader`, which a driver makes.
 
 **Rejected.**
 - *An MCP server.* Every agent of the measurement had a shell, and the command line answered what it asked. A server would be a second interface to the same commands, with its own version and its own rights.

@@ -8,7 +8,8 @@ for either; without the entry the source has a catalog, as a database has. Conne
 entry point group `rowvioli.connectors` under their `type`; the shipped ones do the same. A connector whose source
 gives rows as dicts makes its batches with `batch` (decision 65)."""
 import importlib.metadata
-from datetime import date, datetime, timezone
+import math
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -71,13 +72,17 @@ def batch(rows, schema, left_out=()):
     """The dicts `rows` as a batch of `schema`, or an exception that names the column and the row, never the value.
     Arrow's own from_pylist fills a field that is missing with null, makes 12 of 12.5 and drops a time zone, each
     without a word (decision 65). A null always passes; `left_out` names the fields the source leaves out of a row
-    where they are empty. A field the schema does not name is ignored. Beside its own type a column takes text for a date, a timestamp (ISO 8601) and a
-    decimal, and a whole number for a timestamp of seconds or milliseconds."""
+    where they are empty. A field the schema does not name is ignored. Beside its own type a column takes text for a
+    date, a timestamp (ISO 8601, cut to the microsecond, the finest Postgres holds) and a decimal, and a whole number
+    for a timestamp of seconds or milliseconds."""
+    if isinstance(left_out, str):  # `in` would find a part of its name
+        raise Exception(f"left_out is a list of names: [{left_out!r}]")
+    rows = list(rows)
     return pa.record_batch([column(rows, field, field.name in left_out) for field in schema], schema=schema)
 
 
 def column(rows, field, left_out=False):
-    values, take = [], taker(field.type)
+    values, take = [], taker(field)
     for n, row in enumerate(rows, 1):
         if field.name not in row and not left_out:
             raise Exception(f"column {field.name}: row {n} of the batch has no such field; if the source leaves it out "
@@ -88,15 +93,28 @@ def column(rows, field, left_out=False):
         except Exception:
             raise Exception(f"column {field.name}, row {n} of the batch: {article(value)} that {field.type} does not "
                             "take") from None
-    try:
-        array = pa.array(values, field.type)
-        whole = array.to_pylist() == values if pa.types.is_nested(field.type) or pa.types.is_timestamp(field.type) \
-            and not any(v.__class__ is int for v in values) else True
-    except Exception:  # Arrow's message holds the value: a number too large, a decimal of more places
-        whole = False
-    if not whole:
-        raise Exception(f"column {field.name}: a value of the batch does not fit {field.type}")
+    if (array := held(values, field.type)) is None:  # Arrow's own message holds the value
+        n = next((n for n, value in enumerate(values, 1) if held([value], field.type) is None), None)
+        raise Exception(f"column {field.name}{f', row {n}' if n else ''} of the batch: a value that does not fit {field.type}")
     return array
+
+
+def held(values, type):
+    """The values as an array, or None where Arrow refuses one (a number too large, a decimal of more places) or, in a
+    list or struct, would give another back."""
+    try:
+        array = pa.array(values, type)
+    except Exception:
+        return None
+    return array if not pa.types.is_nested(type) or same(values, array.to_pylist()) else None
+
+
+def same(a, b):
+    if isinstance(a, (list, tuple)) and isinstance(b, list):
+        return len(a) == len(b) and all(map(same, a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    return a == b or a != a and b != b  # NaN
 
 
 def article(value):
@@ -104,8 +122,12 @@ def article(value):
     return f"{'an' if name[0] in 'aeiou' else 'a'} {name}"
 
 
-def taker(type):
-    """The function that gives a value as Arrow takes it whole for `type`, or raises."""
+def taker(field):
+    """The function that gives a value as Arrow takes it whole for the type of `field`, or raises."""
+    type, of = field.type, pa.types
+    # a time finer than its column is cut without a word
+    finest = timedelta(microseconds={"s": 10**6, "ms": 1000}.get(getattr(type, "unit", None), 1))
+
     def only(*classes):
         def take(value):
             if value.__class__ not in classes:  # exactly: a bool is an int, a datetime a date
@@ -119,23 +141,47 @@ def taker(type):
         value = datetime.fromisoformat(value) if value.__class__ is str else only(datetime)(value)
         if type.tz is None and value.tzinfo:
             raise ValueError("carries a zone")
+        if timedelta(microseconds=value.microsecond) % finest:
+            raise ValueError("finer than the column")
         # shortcut: no zone means UTC, when sources differ add an option
-        return value.replace(tzinfo=timezone.utc) if type.tz and not value.tzinfo else value
-    of = pa.types
+        return value if type.tz is None else (value.replace(tzinfo=timezone.utc) if value.tzinfo is None else
+                                              value.astimezone(timezone.utc))
+
+    def clock(value):
+        if only(time)(value).tzinfo or timedelta(microseconds=value.microsecond) % finest:
+            raise ValueError("carries a zone, or finer than the column")
+        return value
+
+    def span(value):
+        if only(timedelta)(value) % finest:
+            raise ValueError("finer than the column")
+        return value
+
+    def number(value):
+        if type.bit_width < 64 and math.isfinite(only(float, int)(value)) and abs(value) > (
+                65504 if type.bit_width == 16 else 3.4028234663852886e38):
+            raise ValueError("would become infinite")
+        return only(float, int)(value)
     if of.is_integer(type):
         return only(int)
     if of.is_floating(type):
-        return only(float, int)
+        return number
     if of.is_boolean(type):
         return only(bool)
     if of.is_string(type) or of.is_large_string(type):
         return only(str)
-    if of.is_binary(type) or of.is_large_binary(type):
+    if of.is_binary(type) or of.is_large_binary(type) or of.is_fixed_size_binary(type):
         return only(bytes)
     if of.is_date(type):
         return lambda value: date.fromisoformat(value) if value.__class__ is str else only(date)(value)
     if of.is_timestamp(type):
         return moment
+    if of.is_time(type):
+        return clock
+    if of.is_duration(type):
+        return span
     if of.is_decimal(type):  # a float by its shortest text, which is what JSON had
         return lambda value: Decimal(str(only(Decimal, int, str, float)(value)))
-    return lambda value: value
+    if of.is_nested(type) or of.is_null(type):  # column() compares what came out
+        return lambda value: value
+    raise Exception(f"column {field.name}: batch does not know the type {type}; make its array with pyarrow yourself")
