@@ -1,0 +1,111 @@
+# Lineage: why a number is what it is
+
+`git blame` for a number. A report says 1,052,228.45. Which rows is that made of? Why was it 1,041,343.38 yesterday? And when an order was wrong, which numbers was it in? rowvioli knows every row of the mirrors and every change of them, and the SQL above them is in the database or in dbt's `manifest.json`. Put together they answer, to the row:
+
+```
+$ rowvioli why revenue month=2026-03-01 country=DE --since 7d
+month=2026-03-01 country=DE total=1052228.45 orders=10437
+  made of 4,408 of raw_shop.customers, 10,437 of raw_shop.orders, 62 of raw_shop.rates: proven, the same SQL over these rows alone gives this row
+    raw_shop.orders: id=100029; id=100112; id=100122; id=10034; id=100351; and 10,432 more
+    ...
+changed 3 times
+  2026-12-26T22:13:44.894319Z  total 1052227.45 -> 1052228.45
+    raw_shop.orders, run 47: 1 row
+      id=105: amount 68.93 -> 69.93
+  2026-12-26T22:13:40.208343Z  total 1051058.78 -> 1052227.45
+    raw_shop.rates, run 45: 1 row
+      day=2026-03-10 currency=GBP: rate 1.0333 -> 1.13663
+  2026-12-26T22:13:26.784570Z  total 1041343.38 -> 1051058.78
+    raw_shop.orders, run 29: 1 row
+      id=23419: amount 34.15 -> 9000
+```
+
+And the other way round:
+
+```
+$ rowvioli touches raw_shop.orders id=23419
+1 row of raw_shop.orders, part of
+  model analytics_staging.stg_orders: 1 row
+    order_id=23419 customer_id=17508 amount=9000 currency=USD day=2026-03-05
+  model analytics_marts.revenue: 1 row
+    month=2026-03-01 country=DE total=1052228.45 orders=10437
+  test no_jump it makes fail: 1 row
+    month=2026-03-01 country=DE total=1052228.45
+```
+
+It needs the extra: `pip install "rowvioli[lineage]"`, and the target's address in `ROWVIOLI_TARGET_URL`. Nothing is installed in the database, nothing is recorded while dbt or a view runs, and nothing is written: the question is asked when you have it, of what is there.
+
+## The proof
+
+A **maker** of a row is a row of a base table it was made from. rowvioli finds the makers by rewriting the SQL, and rewriting can be wrong. So it does not ask to be believed: it runs your SQL again over the makers alone, and compares. `proven` means that the same row came out, to the last digit. Where another came out, the answer says `NOT proven` and the exit code is 1.
+
+What the proof does not say: that every maker was needed. A row that a sum adds as zero is a maker too.
+
+## What you can ask about
+
+| You name | It is | Needs |
+|---|---|---|
+| `marts.revenue` | A view or materialized view, through all views below it | only the database |
+| `revenue`, or the table `analytics_marts.revenue` | A model of dbt, also one stored as a table, ephemeral, or not built yet | `target/manifest.json` with compiled SQL, as `dbt build`, `run` and `compile` write it |
+| `no_jump`, `not_null_orders_id` | A test of dbt: its rows are its failures, so `why` leads from a red test to the rows of the source | the same |
+| `raw_shop.orders` | A mirror, or any other table: it is made of itself | only the database |
+
+`column=value` picks the row. More than ten matching rows are refused, with an example. `--manifest` names another manifest than `target/manifest.json`, `--json` prints the whole answer.
+
+The answer is computed from the base tables as they are now. A dbt table that was built earlier may say something else, and then the answer shows that too (`the table itself says otherwise`): it needs a `dbt build`, or its SQL changed since.
+
+## What moved it
+
+With `--since` (a moment, or a time ago such as `7d`) the SQL is run over the base tables as they were after each publish since then, put together from the [change logs](target.md#history). A publish after which the row was another is shown, with its run and the changed rows that did it. Where one publish changed several rows, each is tried on its own (`alone it gives …`), and those that changed nothing are left out.
+
+It uses the SQL of today for the past as well. So it says what the data did, not what a change of your SQL did.
+
+How far back: as far as every change log below the row goes, and no further than `log_keep`; a note says where it stopped. At most the newest 200 publishes. A base table without a change log is taken as it is now, and a note names it.
+
+This is not a way to read a table as of a moment; for that the [history view](target.md#history) is there.
+
+## From another program
+
+The same answers as a dict, from any DB-API connection to Postgres (psycopg, ADBC):
+
+```python
+import json, psycopg
+from rowvioli.lineage import why, touches
+
+manifest = json.load(open("target/manifest.json"))
+with psycopg.connect(url) as connection:
+    why(connection, "revenue", {"month": "2026-03-01", "country": "DE"}, since="7d", manifest=manifest)
+    touches(connection, "raw_shop.orders", {"id": 23419}, manifest=manifest)
+```
+
+`why` returns:
+
+| Key | Holds |
+|---|---|
+| `relation`, `where` | What was asked |
+| `rows` | For each matching row: `row`, `proven`, and `made_of`, a list of `{"table", "count", "rows"}` with the key of every maker. `made_of` is `None` where a shape of SQL has no rule |
+| `stored` | Only where a table says otherwise: its rows |
+| `changes` | Only with `since`, newest first: `at`, `before` and `after` (lists of rows), and `by`, a list of `{"table", "run", "count", "rows"}`. A changed row has `op` (`I`, `U`, `D`), `key`, `before`, `after`, and `alone` where several were tried: the rows its change gives by itself |
+| `notes` | What the answer leaves out, as sentences |
+
+`touches` returns `table`, `where`, `count` (the matching rows of the base table), `touches`, a list of `{"relation", "kind", "count", "rows"}` with at most ten rows each, and `notes`. `kind` is `model`, `test` or `view`.
+
+Numbers are `Decimal`, never floats. A row of a table without a primary key is named by `_table` and `_ctid`, where it lies now. `Unknown` is raised where a question cannot be answered; its message says what to do. `--json` prints the same with decimals as text. `run` is the number of the row in `_rowvioli.runs`.
+
+`makers(query, place)` is the rewriting alone: a sqlglot query in, one query per use of a table out, each with the column `_place`. It knows no connection and nothing of rowvioli.
+
+The functions need no rowvioli in the database: without it there are no change logs, so no `changes`, and everything else works.
+
+## Rights
+
+The role needs `SELECT` on the base tables, their `__log` and `__history`, and on a dbt table to compare it. With `SELECT` on `_rowvioli.tables` it sees `log_keep`; without, a note says so. The answer holds the keys of the makers and the values of changed rows, so show it only to who may read the mirrors.
+
+## Limits
+
+- **What has no rule**: `WITH RECURSIVE`, and a base table with names for its columns (`orders o(a, b)`). The answer then has no makers and says why; the changes are found all the same. Models in Python have no SQL to follow.
+- **What is absent has no maker.** For `NOT EXISTS`, `NOT IN` and the right side of `EXCEPT` the reason is a row that is not there. `--since` does find the run that added or removed it.
+- **Windows.** `lag` and `lead` by one have the row and its neighbour as makers. Every other window function has the whole partition, so a running total is made of the rows after it too.
+- **What is not the same twice.** SQL with `random()`, or `LIMIT` and `row_number()` over ties, may give another row over the makers, and is then not proven. `now()` is the moment of the question, also for the past.
+- **Incremental models** of dbt need `dbt compile --full-refresh` first, so that the manifest has the SQL that builds the table whole.
+- **It costs what your SQL costs.** `why` runs it a few times, and once more for each publish since `--since`; `touches` once for each model and view above the table. Values that a `GROUP BY` or a `PARTITION BY` has are taken down to the base tables, so one group out of many is quick ([measured](measurements.md)). A statement_timeout of the role holds.
+- **Postgres 14 or later**, SQL as Postgres writes it.

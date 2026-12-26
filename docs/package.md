@@ -46,6 +46,7 @@ Two points:
 | `duckdb` | extra `file` | MIT |
 | `arrow-odbc` | extra `odbc` | MIT |
 | `httpx` | extra `rest` | BSD-3-Clause |
+| `sqlglot` | extra `lineage` | MIT |
 
 All are compatible with an MIT project.
 

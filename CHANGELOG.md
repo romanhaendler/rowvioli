@@ -2,12 +2,13 @@
 
 ## Unreleased
 
-Writing a connector for a source of your own is easier, for a person and for a coding agent, and one that is wrong stops sooner.
+A number in a report can be asked where it comes from. And writing a connector for a source of your own is easier, for a person and for a coding agent, and one that is wrong stops sooner.
 
 Added:
 
 - **`rowvioli read erp [public.orders]`** reads the tables of a source as a run does and says what would arrive: rows, columns, types, nulls and whether the key holds, or why a run would fail. It writes nothing and needs no target and no key pair.
 - **`batch(rows, schema, left_out=())`** in `rowvioli.contract` makes the Arrow batch of a connector whose source gives dicts. It raises where Arrow's `from_pylist` says nothing: a field that is missing, which became null, `12.5` for an integer, which became `12`, a time that is cut or loses its zone. It names the column and the row, never the value.
+- **`rowvioli why revenue country=DE --since 7d`** says why a number is what it is: which rows of the mirrors it was made from, through views and dbt models, and which runs changed it, by which rows. It proves the rows: the same SQL over them alone gives the same number. A failing test of dbt can be asked the same way. **`rowvioli touches raw_shop.orders id=23419`** goes the other way: the rows of every view, model and test that a row is part of. Both write nothing, need nothing installed in the database, and are functions too (`rowvioli.lineage`). They need the extra: `pip install "rowvioli[lineage]"` ([docs/lineage.md](docs/lineage.md)).
 - **A skill for coding agents in the package**, `rowvioli-connector`: one page with a whole example and the rules. `rowvioli --help` prints where it lies.
 
 Changed:

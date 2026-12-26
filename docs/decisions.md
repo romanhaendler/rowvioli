@@ -1030,6 +1030,31 @@ What holds for the target as a whole has a file of its own, `rowvioli.toml` in t
 
 **Evidence.** `tests/test_connector_examples.py`, `tests/test_read.py`; `.scratch/connector-agents/measurement.md`.
 
+## 66. A row says what it was made from, and proves it
+
+**Decision.** `rowvioli why <relation> column=value` names the rows of the base tables a row was made from, its *makers*, and with `--since` the runs that changed it, with the rows that did. `rowvioli touches <table> column=value` goes the other way. Both are functions of `rowvioli.lineage` that take a connection and return a dict; the commands only print it. The code is in the package behind the extra `lineage`, whose one dependency is sqlglot (MIT).
+
+- **Computed when asked, never recorded.** The views in the catalog and the compiled SQL in dbt's `manifest.json` are put together to one query from the base tables to the row, and that query is rewritten so that it returns the makers.
+- **The answer proves itself.** The same SQL is run over the makers alone and must give the same row. What does not is shown as not proven.
+- **The past is the change logs'.** The query runs over the base tables as they were after each publish, and a publish that moved the row is named with its run.
+- **One read-only transaction**, no object in the database, no right beyond reading.
+
+**Why.** Lineage tools draw which table feeds which. Whoever stands before a wrong number knows that already; they need the row and the change. rowvioli is the one place that has both: every row of the source and every change of it with the run that brought it, in the same database as the SQL above it. The theory is old (Cui and Widom 2000; Perm and ProvSQL built it into Postgres), but as an extension or a changed server, which nobody may install in a managed database, and without the time.
+
+Rewriting SQL has many cases, and a wrong lineage is worse than none. The proof turns a mistake of ours into a visible one. It found every mistake made while this was built: joins in parentheses, nulls in a comparison, the same table used twice.
+
+**Price.** It costs what the query costs, several times. It follows the SQL of today, also into the past. sqlglot changes fast: the range is bounded, and the tests run the shapes against real Postgres.
+
+**Rejected.**
+- *A user interface, a server, a catalogue.* The answer is a dict; what shows it is another product.
+- *Recording lineage while dbt runs.* It would need a hook in every project, and know nothing of the runs before it.
+- *An extension of Postgres* (ProvSQL): not in managed databases.
+- *A package of its own.* It would have rowvioli's change log as an interface between two versions. `makers` knows nothing of rowvioli, so the split stays possible.
+- *Lineage of columns.* Other tools have it, and it does not explain a value. A graph for them is ticket 02 of `.scratch/lineage/`.
+- *Reading any table as of a moment.* The past is used only to explain a row.
+
+**Evidence.** `tests/test_lineage.py` runs 63 shapes of queries and checks for each by brute force that a row's makers give it again and that no row outside them is needed; `docs/measurements.md` has TPC-H, TPC-DS and the times.
+
 ## Corrections after the prototype
 
 | Point | Before | Now |

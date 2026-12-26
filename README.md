@@ -174,6 +174,21 @@ def read(connection: dict, table: str, options: dict) -> Iterator[pyarrow.Record
 
 [docs/connectors.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connectors.md) has the options of each connector, licences, a custom connector complete, and the column types in the target. [docs/connector-guide.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connector-guide.md) walks through one of your own, also for a source whose driver is under a vendor licence. The package brings a skill for coding agents that write one; `rowvioli --help` prints where it lies.
 
+## Why is this number what it is?
+
+```
+$ rowvioli why revenue month=2026-03-01 country=DE --since 7d
+month=2026-03-01 country=DE total=1051058.78 orders=10437
+  made of 4,408 of raw_shop.customers, 10,437 of raw_shop.orders, 62 of raw_shop.rates: proven, the same SQL over these rows alone gives this row
+    ...
+changed once
+  2026-12-26T22:13:26.784570Z  total 1041343.38 -> 1051058.78
+    raw_shop.orders, run 29: 1 row
+      id=23419: amount 34.15 -> 9000
+```
+
+`git blame` for a number: from a row of a view or dbt model to the rows of the mirrors it was made from, and to the run that changed it. `rowvioli touches raw_shop.orders id=23419` goes the other way, to every view, model and test that order is part of. Nothing is installed in the database or recorded beforehand. The extra `lineage` brings it, as commands and as Python functions: [docs/lineage.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/lineage.md).
+
 ## Operation and security
 
 The same command at every size: cron starting `rowvioli run` every minute, `rowvioli work` as a service, or the same on more machines. The definition lives in a repository whose pipeline runs `apply`. A worker has no checkout and no file that describes a source; it brings its connectors, `ROWVIOLI_TARGET_URL` and a copy of `worker.key`. Connections are stored in the target encrypted to that key, so source passwords are on no worker and in no backup in clear text.
@@ -196,6 +211,7 @@ There is no web UI; everything a UI needs is in `_rowvioli`: the views `status` 
 | [docs/definition.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/definition.md) | Defining a source: every setting (`log_keep` too) |
 | [docs/loading.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/loading.md) | When a table is loaded, a run, checks, what a person does by hand, workers |
 | [docs/target.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/target.md) | Target schema, freshness, history, the notification on a publish, comparing, how Postgres counts, failures |
+| [docs/lineage.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/lineage.md) | Which rows a number was made from and which run changed it, through views and dbt |
 | [docs/connections.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connections.md) | Connections, TLS, encryption and keys |
 | [docs/commands.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/commands.md) | Every command |
 | [docs/operation.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/operation.md) | The definition's repository, workers, the target and its rights, deploying |
