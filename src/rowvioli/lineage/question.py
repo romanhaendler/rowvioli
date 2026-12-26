@@ -252,22 +252,23 @@ class Question:
                 t.set("this", name(own))
                 contents[own] = f"SELECT * FROM ({self.table(leaf)}) t WHERE " + (
                     self.among(leaf, f"_made{n}") if n in followed else "false")
-        answer = self.ask(
-            "WITH " + "".join(f"_made{u.number} AS MATERIALIZED ({self.found(u)}), " for u in self.uses)
-            + f"_proof AS MATERIALIZED (SELECT {ROW} AS row FROM ({self.whole(alone, contents)}) z {self.cond}) "
-            "SELECT NULL, row, NULL FROM _proof" + "".join(
-                f" UNION ALL SELECT {literal(u.table.name)}, row, {PLACE}::text FROM _made{u.number} "
-                "WHERE _place IS NOT NULL" for u in self.uses))
-        proven = {row for leaf, row, _ in answer if leaf is None}
-        by_row = {}
-        for leaf, row, place in answer:
-            if leaf is not None:
-                by_row.setdefault(row, {}).setdefault(leaf, set()).add(place)
+        proof = f"SELECT {ROW} AS row FROM ({self.whole(alone, contents)}) z {self.cond}"
 
-        def made(row):
-            return {"proven": row in proven, "made_of": [
+        def made(row):  # each on its own: among the makers of another row a missing one would go unseen
+            found = "".join(f"_made{u.number} AS MATERIALIZED (SELECT * FROM ({self.found(u)}) f WHERE row = {literal(row)} "
+                            f"AND {PLACE} IS NOT NULL), " for u in self.uses)
+            by_leaf, proven = {}, False
+            for leaf, place in self.ask(f"WITH {found} _proof AS MATERIALIZED ({proof}) SELECT DISTINCT NULL, NULL FROM "
+                                        f"_proof WHERE row = {literal(row)}" + "".join(
+                                            f" UNION ALL SELECT {literal(u.table.name)}, {PLACE}::text FROM _made{u.number}"
+                                            for u in self.uses)):
+                if leaf is None:
+                    proven = True
+                else:
+                    by_leaf.setdefault(leaf, set()).add(place)
+            return {"proven": proven, "made_of": [
                 {"table": leaf, "count": len(places), "rows": [loads(p) for p in sorted(places)]}
-                for leaf, places in sorted(by_row.get(row, {}).items())]}
+                for leaf, places in sorted(by_leaf.items())]}
         return made
 
     # the past
