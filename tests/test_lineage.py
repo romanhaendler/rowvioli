@@ -280,6 +280,13 @@ def test_every_rule_proves_itself_and_leaves_no_maker_out(base):
             of = {(tables[n], at) for n, at in rows}
             if needed := [one for one in sorted(everything - of) if row not in over(rows, but=one)]:
                 wrong.append((shape, "a maker is missing", row, needed[0]))
+        # what is known of a row takes nothing from it
+        for row, rows in list(found.items())[:3]:
+            known = dict(zip(q.named_selects, row))
+            narrow = {(u.number, at) for u in makers(q, lambda t: parse_one("ctid::text", read="postgres"), known)
+                      for *same, at in base.execute(u.query.sql("postgres")).fetchall() if at and tuple(same) == row}
+            if narrow != rows:
+                wrong.append((shape, "known values change the makers", row, narrow ^ rows))
     assert wrong == []
 
 

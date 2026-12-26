@@ -31,15 +31,20 @@ class Use(NamedTuple):
     query: exp.Query   # the columns of the original and _place, a row for each maker, some more than once
 
 
-def makers(query, place):
+def makers(query, place, known=None):
     """The uses of base tables in `query`, whose columns must name their tables (sqlglot's `qualify`), each with the
     query that gives the makers. A use whose rows make none, as in NOT EXISTS, is left out. `place(table)` gives the
-    expression that identifies a row of a base table."""
+    expression that identifies a row of a base table.
+
+    `known` has values of columns, {column: text or None}, where only the rows with them are asked for. They are taken
+    down to the tables as far as groups and windows let them, which makes the time one of the answer and not of the
+    tables; the rows with other values are then not whole, so filter them out."""
+    known = {c: exp.null() if v is None else exp.Literal.string(str(v)) for c, v in (known or {}).items()}
     query = query.copy()
     tables = list(query.find_all(exp.Table))
     for n, table in enumerate(tables):
         table.meta["use"] = n
-    found = ((n, Follow(n, place).query(query, {})) for n, t in enumerate(tables) if isinstance(t.this, exp.Identifier))
+    found = ((n, Follow(n, place).query(query, {}, known)) for n, t in enumerate(tables) if isinstance(t.this, exp.Identifier))
     return [Use(n, bare(tables[n]), q) for n, q in found if q is not None]
 
 
@@ -76,24 +81,28 @@ class Follow:
         self.n += 1
         return f"_{prefix}{self.n}"
 
-    def query(self, q, ctes):
-        """`ctes` has for every name of a WITH in reach the name of its rewritten one, or None."""
+    def query(self, q, ctes, known):
+        """`ctes` has for every name of a WITH in reach a function of what is known that gives the rewritten one, or
+        None. `known` has the values of columns of `q`."""
         if isinstance(q, exp.Subquery) and not q.alias:
-            return self.query(q.this, ctes)
+            return self.query(q.this, ctes, known)
         if with_ := q.args.get("with_"):
             if with_.args.get("recursive"):
                 raise Unsupported("WITH RECURSIVE")
             ctes, both = dict(ctes), []
             for cte in with_.expressions:
                 both.append(cte.copy())
-                ctes[cte.alias] = None
-                if (plus := self.query(cte.this, ctes)) is not None:
-                    ctes[cte.alias] = self.fresh("w")
-                    both.append(exp.CTE(this=plus, alias=exp.TableAlias(this=name(ctes[cte.alias])),
-                                        materialized=False))  # so that a condition reaches the tables
+                if sum(t.name == cte.alias and not t.db for t in q.find_all(exp.Table)) == 1:  # it may be told what is known
+                    ctes[cte.alias] = lambda known, body=cte.this, reach=dict(ctes): self.query(body, reach, known)
+                elif (plus := self.query(cte.this, ctes, {})) is not None:  # once for all who read it
+                    shared = self.fresh("w")
+                    both.append(exp.CTE(this=plus, alias=exp.TableAlias(this=name(shared)), materialized=False))
+                    ctes[cte.alias] = lambda known, shared=shared: exp.select("*").from_(exp.Table(this=name(shared)))
+                else:
+                    ctes[cte.alias] = lambda known: None
             q = q.copy()
             q.set("with_", None)
-            if (out := self.query(q, ctes)) is not None:
+            if (out := self.query(q, ctes, known)) is not None:
                 own = out.args.get("with_")
                 out.set("with_", exp.With(expressions=both + (own.expressions if own else [])))
             return out
@@ -101,14 +110,14 @@ class Follow:
             whole = q.copy()
             for k in ("order", "limit", "offset", "fetch"):
                 whole.set(k, None)
-            return self.beside(q, self.query(whole, ctes), whole)
+            return self.beside(q, self.query(whole, ctes, known), whole)
         if isinstance(q, exp.Union):
-            return self.typed(q, [(self.query(side, ctes), side) for side in (q.left, q.right)])
+            return self.typed(q, [(self.query(side, ctes, of(side, q, known)), side) for side in (q.left, q.right)])
         if isinstance(q, (exp.Except, exp.Intersect)):  # the rows of EXCEPT are made by its left side alone
-            return united([self.beside(q, self.query(side, ctes), side)
+            return united([self.beside(q, self.query(side, ctes, of(side, q, known)), side)
                            for side in (q.left, q.right)[:2 if isinstance(q, exp.Intersect) else 1]])
         if isinstance(q, exp.Select):
-            return self.select(q, ctes)
+            return self.select(q, ctes, known)
         raise Unsupported(type(q).__name__.upper())
 
     def typed(self, q, sides):
@@ -141,7 +150,7 @@ class Follow:
             q.copy().subquery(name(o))).join(self.typed(q, [(plus, side)]).subquery(name(a)), on=exp.EQ(
                 this=record([column(o, n) for n in named(q)]), expression=record([column(a, n) for n in named(q)])))
 
-    def select(self, q, ctes):
+    def select(self, q, ctes, known):
         def own(*kinds):
             return [n for n in q.find_all(*kinds) if n.parent_select is q]
         group, distinct, windows = q.args.get("group"), q.args.get("distinct"), own(exp.Window)
@@ -149,7 +158,7 @@ class Follow:
         aggregates = [a for a in own(exp.AggFunc, exp.Grouping) if id(a) not in in_window]
         aggregated = bool(group or aggregates or q.args.get("having"))
         if aggregated and windows:
-            return self.select(split(q, aggregates), ctes)
+            return self.select(split(q, aggregates), ctes, known)
         on = distinct.args.get("on") if distinct else None
 
         # what a row has in common with its makers, for each window on its own
@@ -165,14 +174,18 @@ class Follow:
         else:
             shared = None
 
-        out = []
-        for plain, place in self.parts(q, ctes):
-            if shared is None:
-                plain.set("expressions", plain.expressions + [aliased(place, PLACE)])
-                out.append(plain)
-                continue
-            for keys in shared:
-                o, p, original, plain = self.fresh("o"), self.fresh("p"), q.copy(), plain.copy()
+        out, given = [], {e.alias_or_name: e.unalias() for e in q.expressions}
+        for keys in [None] if shared is None else shared:
+            # a known value holds for the makers too where the column is one they have in common
+            mine = {k.sql("postgres") for k in keys or []}
+            same = [(e, known[n]) for n, e in given.items() if n in known and (
+                keys is None or e.sql("postgres") in mine and not sets(group))]
+            for plain, place in self.parts(q, ctes, same):
+                if keys is None:
+                    plain.set("expressions", plain.expressions + [aliased(place, PLACE)])
+                    out.append(plain)
+                    continue
+                o, p, original = self.fresh("o"), self.fresh("p"), q.copy()
                 ks = [(self.fresh("k"), e) for e in ([record(keys)] if keys and not sets(group) else
                                                      [record([k]) for k in keys])]
                 match = [exp.EQ(this=column(o, k), expression=column(p, k)) for k, _ in ks]
@@ -189,26 +202,37 @@ class Follow:
                     original.subquery(name(o))).join(plain.subquery(name(p)), on=exp.and_(*match) if match else exp.true()))
         return united(out)
 
-    def parts(self, q, ctes):
-        """The plain form of `q` once for each of its parts the use is in, with that part rewritten, and its place."""
+    def parts(self, q, ctes, same):
+        """The plain form of `q` once for each of its parts the use is in, with that part rewritten, and its place.
+        `same` has expressions over the parts whose value is known."""
         plain = q.copy()
         for k in ("group", "having", "distinct", "order", "limit", "offset", "fetch", "windows"):
             plain.set(k, None)
+        for e, v in same:
+            if not e.find(exp.Query, exp.AggFunc, exp.Window):
+                plain = plain.where(exp.Is(this=exp.paren(e.copy()), expression=v.copy()) if isinstance(v, exp.Null) else
+                                    exp.EQ(this=exp.paren(e.copy()), expression=v.copy()), copy=False)
+        below = {}  # what is known of the columns of each part
+        for e in plain.args["where"].this.flatten() if isinstance(plain.args.get("where") and plain.args["where"].this,
+                                                                  exp.And) else [w.this for w in [plain.args.get("where")] if w]:
+            left, right = (e.this.unnest(), e.expression.unnest()) if isinstance(e, (exp.EQ, exp.Is)) else (None, None)
+            if isinstance(left, exp.Column) and (isinstance(right, exp.Null) if isinstance(e, exp.Is) else not list(
+                    right.find_all(exp.Column, exp.Query, exp.Null, exp.Anonymous))):
+                below.setdefault(left.table, {})[left.name] = right
         for i, s in enumerate(sources(plain)):
             new, alias = None, s.alias_or_name
             if isinstance(s, exp.Table) and isinstance(s.this, exp.Identifier):
                 if not s.db and s.name in ctes:
-                    if ctes[s.name]:
-                        new = s.copy()
-                        new.set("this", name(ctes[s.name]))
-                        new.set("alias", s.args.get("alias") or exp.TableAlias(this=name(alias)))
+                    if (plus := ctes[s.name](below.get(alias, {}))) is not None:
+                        new = plus.subquery(name(alias))
+                        new.set("joins", s.args.get("joins"))
                 elif s.meta.get("use") == self.use:
                     # inside, where a system column can be read
                     new = exp.select(exp.Star(), aliased(self.place(bare(s)), PLACE)).from_(bare(s)).subquery(name(alias))
                     new.set("joins", s.args.get("joins"))
                 if new is not None and s.args.get("alias") and s.args["alias"].args.get("columns"):
                     raise Unsupported(f"an alias with names for columns, {alias}(...)")
-            elif isinstance(s.this, exp.Query) and (plus := self.query(s.this, ctes)) is not None:
+            elif isinstance(s.this, exp.Query) and (plus := self.query(s.this, ctes, below.get(alias, {}))) is not None:
                 new = s.copy()
                 new.set("this", plus.subquery() if isinstance(s, exp.Lateral) else plus)
                 if columns := s.args["alias"].args.get("columns"):  # names for the columns: one for the place
@@ -224,7 +248,7 @@ class Follow:
             if not isinstance(inner, exp.Query) or isinstance(node.parent, (
                     exp.From, exp.Join, exp.Lateral, exp.Subquery, exp.Exists, exp.In, exp.Any, exp.All)):
                 continue  # a list, a source of its own, or the inside of a test that has its own turn
-            if tested and isinstance(node.parent, exp.Not) or (plus := self.query(inner, ctes)) is None:
+            if tested and isinstance(node.parent, exp.Not) or (plus := self.query(inner, ctes, {})) is None:
                 continue
             a, on, variant = self.fresh("s"), exp.true(), plain.copy()
             if isinstance(node, exp.In):
@@ -238,6 +262,11 @@ class Follow:
             variant.append("joins", exp.Join(this=exp.Lateral(
                 this=plus.subquery(), alias=exp.TableAlias(this=name(a))), on=on))
             yield variant, column(a, PLACE)
+
+
+def of(side, q, known):
+    """What is known of the columns of a set operation, by the names of one side."""
+    return {o: known[n] for n, o in zip(named(q), named(side)) if n in known}
 
 
 def sources(q):

@@ -171,15 +171,27 @@ class Question:
         return "jsonb_build_object({})".format(", ".join(f"{literal(k)}, {t}{quote(k)}" for k in key) if key else
                                                f"'_table', {t}_table, '_ctid', {t}_ctid")
 
+    def among(self, leaf, found):
+        """That a row `t` of a leaf is one of the places in `found`; by the key's own types, which are faster and have
+        the index."""
+        r = self.leaves[leaf]
+        types = dict(map(tuple, r["columns"]))
+        if not r["key"]:
+            return f"{self.place(leaf, 't')} IN (SELECT {PLACE} FROM {found})"
+        return "({}) IN (SELECT {} FROM {})".format(
+            ", ".join(f"t.{quote(k)}" for k in r["key"]),
+            ", ".join(f"({PLACE} ->> {literal(k)})::{types[k]}" for k in r["key"]), found)
+
     def rows(self, contents=None):
         """The rows asked for over `contents`, as texts of jsonb."""
         return {r for r, in self.ask(f"SELECT DISTINCT {ROW} FROM ({self.whole(self.query, contents)}) z {self.cond}")}
 
     def found(self, use, contents=None):
-        """The rows asked for as `row`, once for each maker from one use of a table, its `_place`."""
+        """The rows asked for as `row`, once for each maker from one use of a table, its `_place`, which an outer
+        join leaves null."""
         columns = ", ".join(f"z.{quote(c)}" for c in self.columns)
         return (f"SELECT DISTINCT (SELECT to_jsonb(r) FROM (SELECT {columns}) r)::text AS row, z.{PLACE} FROM "
-                f"({self.whole(use.query, contents)}) z {self.cond or 'WHERE true'} AND z.{PLACE} IS NOT NULL")
+                f"({self.whole(use.query, contents)}) z {self.cond}")
 
     def places_of(self, leaf, contents):
         """The places of a leaf's rows that are makers over `contents`."""
@@ -199,7 +211,7 @@ class Question:
             raise Unknown(f"{relation} has no column {', '.join(gone)}; it has {', '.join(columns)}")
         self.cond = "WHERE " + " AND ".join(
             f"z.{quote(c)} " + ("IS NULL" if v is None else f"= {literal(v)}") for c, v in where.items()) if where else ""
-        self.columns = columns
+        self.columns, self.where = columns, where
         now = sorted(self.rows())
         out = {"relation": relation, "where": where, "rows": []}
         if len(now) > ROWS:
@@ -218,7 +230,7 @@ class Question:
     def made_of(self):
         """A function that gives for a row its makers and whether they prove it."""
         try:
-            self.uses = makers(self.query, lambda t: parse_one(self.place(t.name), read="postgres"))
+            self.uses = makers(self.query, lambda t: parse_one(self.place(t.name), read="postgres"), self.where)
         except Unsupported as e:
             self.uses = []
             self.notes.append(f"the rows it was made from cannot be told: no rule for {e}")
@@ -230,13 +242,14 @@ class Question:
             if t.name in self.leaves:
                 leaf, own = t.name, f"{t.name}#{n}"
                 t.set("this", name(own))
-                contents[own] = (f"SELECT * FROM ({self.table(leaf)}) t WHERE " + (
-                    f"{self.place(leaf, 't')} IN (SELECT {PLACE} FROM _made{n})" if n in followed else "false"))
+                contents[own] = f"SELECT * FROM ({self.table(leaf)}) t WHERE " + (
+                    self.among(leaf, f"_made{n}") if n in followed else "false")
         answer = self.ask(
             "WITH " + "".join(f"_made{u.number} AS MATERIALIZED ({self.found(u)}), " for u in self.uses)
             + f"_proof AS MATERIALIZED (SELECT {ROW} AS row FROM ({self.whole(alone, contents)}) z {self.cond}) "
             "SELECT NULL, row, NULL FROM _proof" + "".join(
-                f" UNION ALL SELECT {literal(u.table.name)}, row, {PLACE}::text FROM _made{u.number}" for u in self.uses))
+                f" UNION ALL SELECT {literal(u.table.name)}, row, {PLACE}::text FROM _made{u.number} "
+                "WHERE _place IS NOT NULL" for u in self.uses))
         proven = {row for leaf, row, _ in answer if leaf is None}
         by_row = {}
         for leaf, row, place in answer:
@@ -289,8 +302,8 @@ class Question:
         r = self.leaves[leaf]
         return f"{quote(r['schema'])}.{quote(r['name'] + '__log')}"
 
-    def state(self, moment, moved=None):
-        """The leaves as they were right after `moment`; `moved` = (leaf, place, moment) takes one row from another."""
+    def state(self, moment, moved=(), then=None):
+        """The leaves as they were right after `moment`, but the rows `moved`, (leaf, place), as they were after `then`."""
         out = {}
         for n, r in self.logs.items():
             history = f"{quote(r['schema'])}.{quote(r['name'] + '__history')}"
@@ -310,39 +323,55 @@ class Question:
                 if values:
                     body += (f" WHERE ({key}) NOT IN ({values}) UNION ALL "
                              f"SELECT {typed} FROM {history} WHERE {at(moment)} AND ({key}) IN ({values})")
-            if moved and moved[0] == n:
-                mine = f"{self.place(n)} = {literal(moved[1])}::jsonb"
+            if places := [place for leaf, place in moved if leaf == n]:
+                mine = f"{self.place(n)} IN ({', '.join(literal(place) + '::jsonb' for place in places)})"
                 body = (f"SELECT * FROM ({body}) b WHERE NOT ({mine}) UNION ALL "
-                        f"SELECT {typed} FROM {history} WHERE {at(moved[2])} AND {mine}")
+                        f"SELECT {typed} FROM {history} WHERE {at(then)} AND {mine}")
             out[n] = body
         return out
 
     def change(self, moment, before_it, runs, before, after):
         """What one publish did to the rows asked for, and the changed rows of the leaves that did it."""
-        out = {"at": moment, "before": [loads(r) for r in sorted(before - after)],
-               "after": [loads(r) for r in sorted(after - before)], "by": []}
-        for n, run in runs.items():
-            history = f"{quote(self.leaves[n]['schema'])}.{quote(self.leaves[n]['name'] + '__history')}"
-            ask = (f"SELECT l._op, {self.place(n, 'l')}::text, (to_jsonb(l) - '{{_run,_op,_loaded_at}}'::text[])::text, "
-                   f"(SELECT to_jsonb(h) - '{{_valid_from,_valid_to}}'::text[] FROM {history} h WHERE "
-                   f"{self.place(n, 'h')} = {self.place(n, 'l')} AND h._valid_to = l._loaded_at LIMIT 1)::text, "
-                   f"count(*) OVER () FROM {self.log(n)} l WHERE l._loaded_at = {literal(moment)}")
-            rows = []
-            if any(u.table.name == n for u in self.uses):  # the changed rows that were makers before it, or are after it
-                rows = self.ask(f"{ask} AND {self.place(n, 'l')} IN ({self.places_of(n, self.state(before_it))} UNION ALL "
-                                f"{self.places_of(n, self.state(moment))}) ORDER BY 2 LIMIT {SHOWN}")
-            # one whose absence counted is no maker (NOT EXISTS): then all of the publish may be it
-            rows = rows or self.ask(f"{ask} ORDER BY 2 LIMIT {SHOWN}")
-            if rows:
-                out["by"].append({"table": n, "run": run, "count": rows[0][4],
-                                  "rows": [changed(*row[:4]) for row in rows]})
-        # which of several did it: each alone, on what was before
-        listed = [(b["table"], row) for b in out["by"] for row in b["rows"]]
-        if 1 < sum(b["count"] for b in out["by"]) <= SHOWN:
-            for n, row in listed:
-                alone = self.rows(self.state(before_it, (n, json.dumps(row["key"], default=str), moment)))
-                row["alone"] = [loads(r) for r in sorted(alone - before)] if alone != before else None
-        return out
+        listed, counts = [], {}
+        for n in runs:
+            [(count,)] = self.ask(f"SELECT count(*) FROM {self.log(n)} WHERE _loaded_at = {literal(moment)}")
+            makers_only = ""
+            if count > SHOWN and any(u.table.name == n for u in self.uses):
+                makers_only = (f"AND {self.place(n, 'l')} IN ({self.places_of(n, self.state(before_it))} UNION ALL "
+                               f"{self.places_of(n, self.state(moment))})")
+            rows = self.logged(n, moment, makers_only)
+            if not rows and makers_only:  # one whose absence counted is no maker (NOT EXISTS): it may be any
+                rows = self.logged(n, moment)
+            counts[n] = rows[0][4] if rows else 0
+            listed += [(n, row[1], changed(*row[:4])) for row in rows]
+        # which of them did it: each alone, on what was before; and those that did, together, must give what came after
+        if len(listed) == sum(counts.values()) > 1:
+            did = []
+            for n, place, row in listed:
+                alone = self.rows(self.state(before_it, [(n, place)], moment))
+                row["alone"] = [loads(r) for r in sorted(alone - before)]
+                if alone != before:
+                    did.append((n, place, row))
+            if did and (len(did) == len(listed) or self.rows(
+                    self.state(before_it, [(n, place) for n, place, _ in did], moment)) == after):
+                listed, counts = did, {n: sum(leaf == n for leaf, _, _ in did) for n in runs}
+            if len(listed) == 1:
+                del listed[0][2]["alone"]  # what came after says it
+        return {"at": moment, "before": [loads(r) for r in sorted(before - after)],
+                "after": [loads(r) for r in sorted(after - before)],
+                "by": [{"table": n, "run": run, "count": counts[n], "rows": [row for leaf, _, row in listed if leaf == n]}
+                       for n, run in runs.items() if counts[n]]}
+
+    def logged(self, leaf, moment, condition=""):
+        """Rows a publish wrote to a change log: what, the place, the row after and before, and how many there are."""
+        r = self.leaves[leaf]
+        history = f"{quote(r['schema'])}.{quote(r['name'] + '__history')}"
+        return self.ask(
+            f"SELECT l._op, {self.place(leaf, 'l')}::text, (to_jsonb(l) - '{{_run,_op,_loaded_at}}'::text[])::text, "
+            f"(SELECT to_jsonb(h) - '{{_valid_from,_valid_to}}'::text[] FROM {history} h WHERE "
+            f"{' AND '.join(f'h.{quote(k)} = l.{quote(k)}' for k in r['key'])} AND h._valid_to = l._loaded_at LIMIT 1)::text, "
+            f"count(*) OVER () FROM {self.log(leaf)} l WHERE l._loaded_at = {literal(moment)} {condition} "
+            f"ORDER BY 2 LIMIT {SHOWN}")
 
 
 ROW = "to_jsonb(z)::text"
