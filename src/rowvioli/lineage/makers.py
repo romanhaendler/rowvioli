@@ -172,8 +172,10 @@ class Follow:
             for k in ("limit", "offset", "fetch"):
                 whole.set(k, None)
             return self.beside(q, self.query(whole, ctes, {} if q.args.get("offset") else known), whole)
-        # Postgres takes the name of a table for its whole row, which here would have the place in it
-        parts = {s.alias_or_name for s in sources(q)}
+        # Postgres takes the name of a table for its whole row, which here would have the place in it; that of a function
+        # such as generate_series is its value
+        parts = {s.alias_or_name for s in sources(q) if isinstance(s, exp.Subquery)
+                 or isinstance(s, exp.Table) and isinstance(s.this, exp.Identifier)}
         for c in own(exp.Column, exp.TableColumn):
             if isinstance(c.this, exp.Star) or c.name in parts and not (isinstance(c, exp.Column) and c.table):
                 raise Unsupported(f"a whole row, {c.table if isinstance(c.this, exp.Star) else c.name}")
