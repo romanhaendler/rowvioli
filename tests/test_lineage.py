@@ -1,0 +1,274 @@
+"""Where a row of the target comes from (decision 66): the makers of a row, the proof, and the publishes that moved it."""
+import json
+import random
+from decimal import Decimal
+
+import psycopg
+import pytest
+from sqlglot import exp, parse_one
+from sqlglot.optimizer.qualify import qualify
+
+from rowvioli.lineage import Unknown, Unsupported, makers, why
+
+
+@pytest.fixture
+def shop(rv):
+    """Orders, customers and rates mirrored into raw_shop, and a table of revenue built from them as dbt would."""
+    rv.source("""create table orders(id int primary key, customer_id int, amount numeric(10,2), currency text, status text);
+        create table customers(id int primary key, name text, country text);
+        create table rates(currency text primary key, rate numeric(8,4));
+        insert into customers values (1, 'Anna', 'DE'), (2, 'Ben', 'DE'), (3, 'Cleo', 'FR');
+        insert into rates values ('USD', 0.5), ('GBP', 2);
+        insert into orders values (10, 1, 100, 'EUR', 'paid'), (11, 2, 40, 'USD', 'paid'), (12, 3, 70, 'EUR', 'paid'),
+                                  (13, 1, 5, 'EUR', 'cancelled')""")
+    rv.run("init"), rv.run("key", "new")
+    rv.definition({"shop.toml": f'[shop]\ntype = "postgres"\nmax_age = "1h"\n[shop.connection]\nurl = "{rv.source_url}"\n'
+                                '[shop.tables]\n"public.orders" = { key = ["id"] }\n"public.customers" = { key = ["id"] }\n"public.rates" = { key = ["currency"] }\n'})
+    assert rv.run("apply", "sources").returncode == 0
+    rv.load = lambda: rv.run("run", "shop")
+    assert rv.load().returncode == 0, rv.load().stderr
+    rv.target("""create schema marts;
+        create view marts.paid as select o.id, o.customer_id, o.amount * coalesce(r.rate, 1) as eur
+          from raw_shop.orders o left join raw_shop.rates r using (currency) where o.status <> 'cancelled'""")
+    rv.manifest = {"nodes": {
+        "model.shop.revenue": node("model", "revenue", """with p as (select * from "marts"."paid")
+            select c.country, sum(p.eur) as total, count(*) as orders from p join raw_shop.customers c on c.id = p.customer_id
+            group by 1"""),
+        "test.shop.no_large": node("test", "no_large", 'select country from "marts"."revenue" where total > 1000')}}
+    rv.build = lambda: rv.target("drop table if exists marts.revenue; create table marts.revenue as "
+                                 + rv.manifest["nodes"]["model.shop.revenue"]["compiled_code"])
+    rv.build()
+
+    def ask(*args, **options):
+        with psycopg.connect(rv.target_url) as conn:
+            return why(conn, *args, **{"manifest": rv.manifest, **options})
+    rv.why = ask
+    return rv
+
+
+def node(kind, name, sql):
+    return {"resource_type": kind, "name": name, "alias": name, "schema": "marts", "compiled_code": sql}
+
+
+def made(answer, row=0):
+    return {m["table"]: [tuple(r.values()) for r in m["rows"]] for m in answer["rows"][row]["made_of"]}
+
+
+def moment(rv):
+    return rv.target("select now()")[0][0].isoformat()
+
+
+def test_a_row_of_a_model_is_traced_through_a_view_to_the_mirrors_and_proven(shop):
+    answer = shop.why("revenue", {"country": "DE"})
+    assert answer["rows"][0]["row"] == {"country": "DE", "total": Decimal("120.000000"), "orders": 2}
+    assert answer["rows"][0]["proven"] is True
+    assert made(answer) == {"raw_shop.orders": [(10,), (11,)], "raw_shop.customers": [(1,), (2,)],
+                            "raw_shop.rates": [("USD",)]}
+    assert "stored" not in answer and answer["notes"] == []
+    json.dumps(answer, default=str)
+
+
+def test_a_view_needs_no_manifest_and_a_mirror_is_made_of_itself(shop):
+    answer = shop.why("marts.paid", {"id": "11"}, manifest=None)
+    assert made(answer) == {"raw_shop.orders": [(11,)], "raw_shop.rates": [("USD",)]}
+    assert made(shop.why("raw_shop.orders", {"id": 13})) == {"raw_shop.orders": [(13,)]}
+
+
+def test_the_publish_that_moved_a_number_is_named_with_the_rows_that_did_it(shop):
+    start = moment(shop)
+    shop.source("update customers set name = 'Bea' where id = 2")  # moves nothing
+    shop.load()
+    shop.source("update orders set amount = 330 where id = 10; update orders set amount = 71 where id = 12")
+    shop.load()
+    shop.source("update rates set rate = 1 where currency = 'USD'")
+    shop.load()
+    answer = shop.why("revenue", {"country": "DE"}, since=start)
+    assert answer["stored"][0]["total"] == Decimal("120.000000")  # the table was built before
+    newest, older = answer["changes"]
+    assert (older["before"][0]["total"], older["after"][0]["total"]) == (120, 350)
+    [by] = older["by"]
+    assert by["table"] == "raw_shop.orders" and by["count"] == 1  # order 12 is of another country
+    assert by["rows"] == [{"op": "U", "key": {"id": 10}, "before": {"amount": 100}, "after": {"amount": 330}}]
+    assert (newest["before"][0]["total"], newest["after"][0]["total"]) == (350, 370)
+    assert newest["by"][0]["rows"][0]["before"] == {"rate": Decimal("0.5000")} and newest["by"][0]["run"] > by["run"]
+
+
+def test_of_several_changed_rows_each_is_tried_alone(shop):
+    start = moment(shop)
+    shop.source("update orders set amount = 110 where id = 10; delete from orders where id = 11; "
+                "insert into orders values (20, 2, 7, 'EUR', 'paid')")
+    shop.load()
+    [change] = shop.why("revenue", {"country": "DE"}, since=start)["changes"]
+    alone = {r["key"]["id"]: (r["op"], r["alone"][0]["total"]) for r in change["by"][0]["rows"]}
+    assert alone == {10: ("U", 130), 11: ("D", 100), 20: ("I", 127)}
+    assert change["after"][0]["total"] == 117
+
+
+def test_a_row_that_appeared_and_one_that_went(shop):
+    start = moment(shop)
+    shop.source("insert into customers values (4, 'Dora', 'IT'); insert into orders values (21, 4, 9, 'EUR', 'paid')")
+    shop.load()
+    shop.source("delete from orders where id = 21")
+    shop.load()
+    gone = shop.why("revenue", {"country": "IT"}, since=start)
+    assert gone["rows"] == [] and [bool(c["before"]) for c in gone["changes"]][0] is True
+    assert gone["changes"][-1]["before"] == [] and gone["changes"][-1]["after"][0]["total"] == 9
+
+
+def test_a_failing_test_of_dbt_names_the_rows_of_the_source(shop):
+    start = moment(shop)
+    assert shop.why("no_large")["rows"] == []
+    shop.source("update orders set amount = 9999 where id = 12")
+    shop.load()
+    answer = shop.why("no_large", since=start)
+    assert answer["rows"][0]["row"] == {"country": "FR"} and made(answer)["raw_shop.orders"] == [(12,)]
+    assert answer["changes"][0]["by"][0]["rows"][0]["after"] == {"amount": Decimal("9999.00")}
+
+
+def test_nothing_is_written_and_the_connection_is_left_as_it_was(shop):
+    with psycopg.connect(shop.target_url, autocommit=True) as conn:
+        why(conn, "marts.paid", {"id": 10})
+        assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+        with pytest.raises(Unknown):
+            why(conn, "marts.nothing")
+        assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+
+
+def test_what_cannot_be_answered_says_why(shop):
+    def said(*args, **options):
+        with pytest.raises(Unknown) as e:
+            shop.why(*args, **options)
+        return str(e.value)
+    assert said("marts.nothing").startswith("marts.nothing is no table or view that this role sees")
+    assert said("revenue", {"land": "DE"}) == "revenue has no column land; it has country, total, orders"
+    nodes = shop.manifest["nodes"]
+    nodes["i"] = node("model", "grown", "select * from raw_shop.orders where id > (select max(id) from marts.grown)")
+    shop.target("create table marts.grown as select * from raw_shop.orders")
+    assert "`dbt compile --full-refresh`" in said("grown")
+    nodes["i"]["compiled_code"] = None
+    assert "`dbt compile` writes it" in said("grown")
+
+
+def test_a_shape_without_a_rule_still_tells_its_changes(shop):
+    shop.target("create view marts.cube as select customer_id, sum(amount) as s from raw_shop.orders group by rollup(customer_id)")
+    start = moment(shop)
+    shop.source("update orders set amount = 1 where id = 12")
+    shop.load()
+    answer = shop.why("marts.cube", {"customer_id": 3}, since=start)
+    assert answer["rows"][0]["made_of"] is None and "ROLLUP" in answer["notes"][0]
+    assert answer["changes"][0]["by"][0]["rows"][0]["key"] == {"id": 12}
+
+
+# the rules, by brute force: over the makers alone every row comes again, and no row that is no maker is needed for it
+
+SHAPES = {
+"agg join": "with o as (select * from base.orders where amount>0) select c.name, sum(o.amount) as total, count(*) n from o join base.customers c on c.id=o.customer_id group by 1",
+"left join": "select c.id, c.name, o.id as order_id from base.customers c left join base.orders o on o.customer_id=c.id and o.amount>50",
+"dedupe": "select id, customer_id, amount from (select *, row_number() over (partition by customer_id order by day desc, id desc) rn from base.orders) x where rn=1",
+"distinct": "select distinct customer_id, amount>50 as big from base.orders",
+"distinct on": "select distinct on (customer_id) customer_id, id, amount from base.orders order by customer_id, day desc, id",
+"union all": "select id, 'c' as k from base.customers union all select customer_id, 'o' from base.orders where amount>80",
+"union": "select id from base.customers union select customer_id from base.orders",
+"except": "select id from base.customers except select customer_id from base.orders",
+"intersect": "select id from base.customers intersect select customer_id from base.orders",
+"exists": "select c.name from base.customers c where exists (select 1 from base.orders o where o.customer_id=c.id and o.amount>70)",
+"not exists": "select c.name from base.customers c where not exists (select 1 from base.orders o where o.customer_id=c.id and o.amount>70)",
+"in": "select c.name from base.customers c where c.id in (select customer_id from base.orders where amount>70)",
+"not in": "select c.name from base.customers c where c.id not in (select customer_id from base.orders where amount>70 and customer_id is not null)",
+"scalar": "select c.name, (select max(amount) from base.orders o where o.customer_id=c.id) as top from base.customers c",
+"scalar global": "select id, amount/(select sum(amount) from base.orders) as share from base.orders",
+"window lag": "select id, amount - lag(amount) over (partition by customer_id order by id) as d from base.orders",
+"window sum": "select customer_id, day, sum(amount) over (partition by customer_id order by id) as running from base.orders",
+"agg+window": "select customer_id, sum(amount) as s, rank() over (order by sum(amount) desc) as r from base.orders group by customer_id",
+"having": "select customer_id, count(*) n from base.orders group by customer_id having count(*)>3",
+"global agg": "select count(*) n, sum(amount) s from base.orders where amount > 1000",
+"filter": "select customer_id, sum(amount) filter (where day>'2026-01-05') as s from base.orders group by 1",
+"limit": "select id, amount from base.orders order by amount desc nulls last, id limit 3",
+"cte twice": "with t as (select customer_id, sum(amount) s from base.orders group by 1) select a.customer_id, a.s, b.s as o from t a join t b on b.customer_id=a.customer_id+1",
+"case": "select c.name, coalesce(sum(case when o.amount>50 then 1 else 0 end),0) as big from base.customers c left join base.orders o on o.customer_id=c.id group by c.name",
+"group expr": "select date_trunc('month', day)::date as m, count(distinct customer_id) as buyers from base.orders group by date_trunc('month', day)::date",
+"nested": "with a as (select customer_id, day, sum(amount) s from base.orders group by customer_id, day), b as (select customer_id, avg(s) m from a group by 1) select c.name, b.m from base.customers c join b on b.customer_id=c.id where b.m > 30",
+"lateral": "select c.id, x.id as last_order from base.customers c cross join lateral (select o.id from base.orders o where o.customer_id=c.id order by o.day desc, o.id limit 1) x",
+"values join": "select o.id, v.label from base.orders o join (values (true,'big'),(false,'small')) v(b,label) on v.b=(o.amount>50)",
+"generate_series": "select d::date as day, count(o.id) n from generate_series('2026-01-01'::date,'2026-01-10'::date,'1 day') d left join base.orders o on o.day=d::date group by 1",
+"string_agg": "select customer_id, string_agg(id::text, ',' order by id) as ids from base.orders group by customer_id",
+"self join": "select a.id, b.id as other from base.orders a join base.orders b on a.customer_id=b.customer_id and a.id<b.id",
+"keyless dup": "select what, count(*) n from base.events group by what",
+"full join": "select coalesce(c.id,o.customer_id) id, count(o.id) n from base.customers c full join base.orders o on o.customer_id=c.id group by 1",
+"distinct window": "select distinct customer_id, first_value(amount) over (partition by customer_id order by id) f from base.orders",
+"group alias": "select customer_id as cust, day as d, count(*) from base.orders group by cust, d",
+"agg of window": "select customer_id, max(rn) m from (select customer_id, row_number() over (partition by customer_id order by id) rn from base.orders) z group by customer_id",
+"any": "select name from base.customers where id = any (select customer_id from base.orders where amount > 70)",
+"or exists": "select name from base.customers c where id=1 or exists (select 1 from base.orders o where o.customer_id=c.id and amount>90)",
+"running all": "select day, sum(sum(amount)) over (order by day) as cum from base.orders group by day",
+"select star": "select * from base.orders",
+"named window": "select id, sum(amount) over w as s from base.orders window w as (partition by customer_id)",
+"window over group": "select customer_id, day, sum(sum(amount)) over w as s from base.orders group by 1, 2 window w as (partition by customer_id order by day)",
+"in pair": "select id from base.orders where (customer_id, day) in (select customer_id, max(day) from base.orders group by 1)",
+"union in cte": "with a as (select id from base.customers union all select customer_id from base.orders) select id, count(*) n from a group by id",
+"join of groups": "select a.customer_id, a.n, b.n as m from (select customer_id, count(*) n from base.orders where amount > 50 group by 1) a full join (select customer_id, count(*) n from base.orders where amount <= 50 group by 1) b using (customer_id)",
+"parentheses": "select c.name, o.id, e.what from ((base.customers c left join base.orders o on o.customer_id = c.id) join base.events e on e.what = 'a')",
+"distinct limit": "select distinct customer_id from base.orders order by customer_id limit 2",
+}
+
+
+@pytest.fixture
+def base(rv):
+    dice = random.Random(1)
+    orders = [(i, dice.choice([1, 2, 3, 4, 5, None]), dice.choice([None, 0, *[dice.randint(1, 99) for _ in range(6)]]),
+               f"2026-0{dice.randint(1, 2)}-0{dice.randint(1, 9)}") for i in range(1, 25)]
+    with psycopg.connect(rv.target_url, autocommit=True) as conn, conn.cursor() as c:
+        c.execute("create schema base; create table base.orders(id int, customer_id int, amount numeric, day date);"
+                  "create table base.customers(id int, name text); create table base.events(what text, at date)")
+        c.executemany("insert into base.orders values (%s, %s, %s, %s)", orders)
+        c.execute("insert into base.customers select i, 'N' || i % 6 from generate_series(1, 7) i;"
+                  "insert into base.events select case when i % 2 = 0 then 'a' else 'b' end, '2026-01-01' from generate_series(1, 9) i")
+        yield c
+
+
+COLUMNS = {"base": {"orders": {"id": "int", "customer_id": "int", "amount": "numeric", "day": "date"},
+                    "customers": {"id": "int", "name": "text"}, "events": {"what": "text", "at": "date"}}}
+
+
+def qualified(sql):
+    return qualify(parse_one(sql, read="postgres"), schema=COLUMNS, dialect="postgres", validate_qualify_columns=False,
+                   quote_identifiers=True)
+
+
+def test_every_rule_proves_itself_and_leaves_no_maker_out(base):
+    everything = {(t, at) for t in COLUMNS["base"] for at, in base.execute(f"select ctid::text from base.{t}").fetchall()}
+    wrong = []
+    for shape, sql in SHAPES.items():
+        q = qualified(sql)
+        plus, places = makers(q, lambda t: parse_one("to_jsonb(ctid::text)", read="postgres"))
+        tables, width = [t.name for t in places.values()], len(q.named_selects)
+        found = {}
+        for row in base.execute(plus.sql("postgres")).fetchall():
+            found.setdefault(row[:width], set()).update((t, at) for t, at in zip(tables, row[width:]) if at)
+
+        def over(rows):
+            part = q.copy()
+            for t in [t for t in part.find_all(exp.Table) if t.db == "base"]:
+                at = ", ".join(f"'{at}'" for n, at in rows if n == t.name) or "NULL"
+                only = parse_one(f"select * from base.{t.name} where ctid::text in ({at})", read="postgres").subquery(
+                    exp.to_identifier(t.alias_or_name, quoted=True))
+                only.set("joins", t.args.get("joins"))
+                t.replace(only)
+            return set(base.execute(part.sql("postgres")).fetchall())
+        if set(found) != set(base.execute(sql).fetchall()):
+            wrong.append((shape, "other rows"))
+        if lost := [row for row, rows in found.items() if row not in over(rows)]:
+            wrong.append((shape, "no proof", lost[0]))
+        for row, rows in list(found.items())[:4]:
+            if needed := [one for one in sorted(everything - rows) if row not in over(everything - {one})]:
+                wrong.append((shape, "a maker is missing", row, needed[0]))
+    assert wrong == []
+
+
+@pytest.mark.parametrize("sql, said", [
+    ("select customer_id, count(*) n from base.orders group by rollup(customer_id)", "ROLLUP"),
+    ("with recursive t as (select 1 as a union all select a + 1 from t where a < 3) select a from t", "RECURSIVE"),
+    ("select id from base.orders union all select id from base.customers limit 3", "LIMIT over a UNION")])
+def test_a_shape_without_a_rule_is_named(sql, said):
+    with pytest.raises(Unsupported, match=said):
+        makers(qualified(sql), lambda t: parse_one("to_jsonb(ctid::text)", read="postgres"))

@@ -1,0 +1,385 @@
+"""Why does this row say this? The rows of the base tables it was made from, proven, and the changes of them that moved
+it, each with its run (decision 66).
+
+The views in the database and the models of a dbt project are put together to one query from the base tables to the row.
+That query is run three ways: rewritten, which gives the makers (`makers`); over the makers alone, which must give the
+same row again and is the proof; and over the base tables as they were after each run, from rowvioli's change logs,
+which shows the run that moved the row. Everything is asked in one read-only transaction, and nothing is written."""
+import json
+import re
+from decimal import Decimal
+
+from sqlglot import exp, parse_one
+from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.scope import traverse_scope
+
+from .makers import Unsupported, makers, name
+
+SHOWN = 20    # changed rows of one change that are listed, and tried alone
+ROWS = 10     # rows explained at once
+MOMENTS = 200  # publishes looked at, the newest
+
+# to_regclass finds a name as the session does; a primary key is what names a row, and what rowvioli gives a mirror
+RELATION = """SELECT jsonb_build_object('schema', n.nspname, 'name', c.relname, 'kind', c.relkind,
+  'columns', (SELECT jsonb_agg(jsonb_build_array(attname, format_type(atttypid, atttypmod)) ORDER BY attnum)
+                FROM pg_attribute WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped),
+  'key', (SELECT jsonb_agg(a.attname ORDER BY k.n) FROM pg_index i, unnest(i.indkey::int2[]) WITH ORDINALITY k(attnum, n),
+                 pg_attribute a WHERE i.indrelid = c.oid AND i.indisprimary AND a.attrelid = c.oid AND a.attnum = k.attnum),
+  'logged', (SELECT jsonb_agg(attname) FROM pg_attribute WHERE attnum > 0 AND NOT attisdropped
+                AND attrelid = to_regclass(format('%I.%I', n.nspname, c.relname || '__history'))
+                AND to_regclass(format('%I.%I', n.nspname, c.relname || '__log')) IS NOT NULL))::text
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass({})"""
+
+
+class Unknown(Exception):
+    """What was asked for is not there, or cannot be read as asked. The message says what to do."""
+
+
+def why(connection, relation, where=None, since=None, manifest=None):
+    """The answer as a dict that json can write (docs/lineage.md has its form).
+
+    `connection` is any DB-API connection to the database (psycopg, ADBC) that is in no transaction of its own.
+    `relation` is a table or view, `schema.name`, or the name of a model or test in `manifest`, the dict read from dbt's
+    target/manifest.json. `where` picks the row, {column: value}. `since`, a moment as Postgres reads one, or a time
+    ago such as 7d, asks for the changes from then on."""
+    with connection.cursor() as cursor:
+        def ask(query):
+            cursor.execute(query)
+            return cursor.fetchall()
+        # one snapshot for all, so that the makers are those of the row; fails in a transaction that asked something
+        cursor.execute("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        try:
+            return Question(ask, cursor.execute, manifest).answer(relation, where or {}, since)
+        finally:
+            cursor.execute("ROLLBACK")
+
+
+class Question:
+    def __init__(self, ask, execute, manifest):
+        self.ask, self.execute = ask, execute
+        self.relations, self.leaves, self.models, self.notes = {}, {}, {}, []
+        nodes = [n for n in (manifest or {}).get("nodes", {}).values() if n["resource_type"] in ("model", "test")]
+        self.named = {}
+        for n in nodes:
+            self.named.setdefault(n["name"], []).append(n)
+        self.built = {(n["schema"], n.get("alias") or n["name"]): n for n in nodes if n["resource_type"] == "model"}
+
+    # what a name stands for
+
+    def relation(self, text):
+        """What the catalog knows of a table or view, None where there is none."""
+        if text not in self.relations:
+            found = self.ask(RELATION.format(literal(text)))
+            r = json.loads(found[0][0]) if found else None
+            if r and r["kind"] in "vm":
+                # without a search path the definition names every schema
+                [(path,)] = self.ask("SELECT current_setting('search_path')")
+                self.execute("SET LOCAL search_path = ''")
+                [(r["sql"],)] = self.ask(f"SELECT pg_get_viewdef({literal(quoted(r))}::regclass)")
+                self.execute(f"SELECT set_config('search_path', {literal(path)}, true)")
+            elif r and (node := self.built.get((r["schema"], r["name"]))):
+                r["sql"] = compiled(node)
+            self.relations[text] = r
+        return self.relations[text]
+
+    def start(self, text):
+        """(the query that gives what `text` names, the table it is stored in or None)."""
+        nodes = self.named.get(text, [])
+        if len(nodes) > 1:
+            raise Unknown(f"{text} is the name of {len(nodes)} nodes of the dbt project: give schema.table")
+        if nodes and nodes[0]["resource_type"] == "test":
+            return parse(compiled(nodes[0]), text), None
+        if nodes:
+            text = f"{quote(nodes[0]['schema'])}.{quote(nodes[0].get('alias') or text)}"
+        if (r := self.relation(text)) is None:
+            raise Unknown(f"{text} is no table or view that this role sees, and no model or test "
+                          + ("of the dbt project" if self.named else "is known without dbt's manifest.json"))
+        return exp.select("*").from_(exp.to_table(quoted(r), dialect="postgres")), r if r["kind"] != "v" else None
+
+    def together(self, query):
+        """`query` with its tables looked up: those with a definition are put into WITH, in the order they need each
+        other; the others are the leaves, which `whole` gives a content."""
+        ready, path = [], []
+
+        def need(q):
+            tables = [node for scope in traverse_scope(q) for node, source in scope.selected_sources.values()
+                      if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)]
+            found = []
+            for node in tables:
+                text = exp.Table(**{k: node.args[k].copy() for k in ("this", "db", "catalog") if node.args.get(k)}
+                                 ).sql("postgres")
+                if (r := self.relation(text)) is None:
+                    raise Unknown(f"{text}, which the SQL reads, is no table or view that this role sees")
+                node.set("this", name(r["name"]))
+                node.set("db", name(r["schema"]))
+                node.set("catalog", None)
+                found.append((r["schema"], r["name"], r))
+            schema = {}
+            for s, n, r in found:
+                schema.setdefault(s, {})[n] = dict(r["columns"] or [])
+            q = qualify(q, schema=schema, dialect="postgres", validate_qualify_columns=False, quote_identifiers=True)
+            for node in list(q.find_all(exp.Table)):
+                if not node.db:
+                    continue
+                full = f"{node.db}.{node.name}"
+                r = next(r for s, n, r in found if (s, n) == (node.db, node.name))
+                if "sql" not in r:
+                    self.leaves[full] = r
+                elif full in path:
+                    raise Unknown(f"the compiled SQL of {full} reads {full} itself, as an incremental model's does: "
+                                  "`dbt compile --full-refresh` writes the SQL that builds it whole")
+                elif full not in [n for n, _ in ready]:
+                    path.append(full)
+                    ready.append((full, need(parse(r["sql"], full))))
+                    path.pop()
+                node.set("this", name(full))
+                node.set("db", None)
+            return q
+        q = need(query)
+        # `ready` appends a definition after those it needs
+        own = q.args.get("with_")
+        q.set("with_", exp.With(expressions=[
+            exp.CTE(this=body, alias=exp.TableAlias(this=name(n)), materialized=False) for n, body in ready
+        ] + (own.expressions if own else [])) if ready or own else None)
+        return q
+
+    # the query over other contents of the leaves
+
+    def whole(self, query, contents=None):
+        """The text of `query` with each leaf in its WITH: the table, or the SELECT `contents` has for it."""
+        leaves = ", ".join(f"{quote(n)} AS NOT MATERIALIZED ({(contents or {}).get(n) or self.table(n)})"
+                           for n in self.leaves)
+        q = query.copy()
+        own = q.args.get("with_")
+        q.set("with_", None)
+        rest = ", ".join(c.sql("postgres") for c in own.expressions) if own else ""
+        both = ", ".join(filter(None, [leaves, rest]))
+        return (f"WITH {both} " if both else "") + q.sql("postgres")
+
+    def table(self, leaf):
+        r = self.leaves[leaf]
+        return f"SELECT *{'' if r['key'] else ', tableoid::regclass::text AS _table, ctid::text AS _ctid'} FROM {quoted(r)}"
+
+    def place(self, leaf, alias=None):
+        """What names a row of a leaf: its primary key, or where it lies."""
+        key = self.leaves[leaf]["key"]
+        t = f"{alias}." if alias else ""
+        return "jsonb_build_object({})".format(", ".join(f"{literal(k)}, {t}{quote(k)}" for k in key) if key else
+                                               f"'_table', {t}_table, '_ctid', {t}_ctid")
+
+    def rows(self, contents=None):
+        """The rows asked for over `contents`, as texts of jsonb."""
+        return {r for r, in self.ask(f"SELECT DISTINCT {ROW} FROM ({self.whole(self.query, contents)}) z {self.cond}")}
+
+    def found(self, contents=None):
+        """The rows asked for, once for each combination of makers."""
+        return f"SELECT * FROM ({self.whole(self.plus, contents)}) z {self.cond}"
+
+    def places_of(self, leaf, found="found"):
+        return " UNION ALL ".join(f"SELECT {quote(p)} FROM {found}" for p, l in self.places.items() if l == leaf)
+
+    # the answer
+
+    def answer(self, relation, where, since):
+        query, table = self.start(relation)
+        try:
+            self.query = self.together(query)
+        except SqlglotError as e:
+            raise Unknown(f"the SQL behind {relation} cannot be read: {str(e).splitlines()[0]}") from None
+        columns = self.query.named_selects
+        if gone := [c for c in where if c not in columns]:
+            raise Unknown(f"{relation} has no column {', '.join(gone)}; it has {', '.join(columns)}")
+        self.cond = "WHERE " + " AND ".join(
+            f"z.{quote(c)} " + ("IS NULL" if v is None else f"= {literal(v)}") for c, v in where.items()) if where else ""
+        self.columns = columns
+        now = sorted(self.rows())
+        out = {"relation": relation, "where": where, "rows": []}
+        if len(now) > ROWS:
+            self.notes.append(f"{len(now)} rows match, the first {ROWS} are explained")
+        made = self.made_of()
+        for row in now[:ROWS]:
+            out["rows"].append({"row": loads(row), **made(row)})
+        if table and "sql" in table:
+            stored = {r for r, in self.ask(f"SELECT DISTINCT {ROW} FROM {quoted(table)} z {self.cond}")}
+            if stored != set(now):  # built before the last change below it, or by another SQL
+                out["stored"] = [loads(r) for r in sorted(stored - set(now))[:ROWS]]
+        if since is not None:
+            out["changes"] = self.changes(set(now), since)
+        return {**out, "notes": self.notes}
+
+    def made_of(self):
+        """A function that gives for a row its makers and whether they prove it."""
+        try:
+            self.plus, places = makers(self.query, lambda t: parse_one(self.place(t.name), read="postgres"))
+        except Unsupported as e:
+            self.places = None
+            self.notes.append(f"the rows it was made from cannot be told: no rule for {e}")
+            return lambda row: {"proven": False, "made_of": None}
+        self.places = {p: t.name for p, t in places.items()}
+        used = [leaf for leaf in self.leaves if leaf in self.places.values()]
+        few = {n: f"SELECT * FROM ({self.table(n)}) t WHERE {self.place(n, 't')} IN ({self.places_of(n)})"
+               if n in used else f"{self.table(n)} WHERE false" for n in self.leaves}
+        output = ", ".join(f"z.{quote(c)}" for c in self.columns)
+        # the rows' makers, and the same rows out of the makers alone
+        answer = self.ask(
+            f"WITH found AS MATERIALIZED ({self.found()}), "
+            f"proof AS MATERIALIZED (SELECT * FROM ({self.whole(self.query, few)}) z {self.cond}) "
+            f"SELECT NULL, {ROW}, NULL FROM (SELECT * FROM proof) z" + "".join(
+                f" UNION ALL SELECT DISTINCT {literal(leaf)}, (SELECT to_jsonb(r) FROM (SELECT {output}) r)::text, "
+                f"z.{quote(p)}::text FROM found z WHERE z.{quote(p)} IS NOT NULL" for p, leaf in self.places.items()))
+        proven = {row for leaf, row, _ in answer if leaf is None}
+        by_row = {}
+        for leaf, row, place in answer:
+            if leaf is not None:
+                by_row.setdefault(row, {}).setdefault(leaf, set()).add(place)
+
+        def made(row):
+            return {"proven": row in proven, "made_of": [
+                {"table": leaf, "count": len(places), "rows": [loads(p) for p in sorted(places)]}
+                for leaf, places in sorted(by_row.get(row, {}).items())]}
+        return made
+
+    # the past
+
+    def changes(self, now, since):
+        """The publishes since `since` that changed the rows asked for, newest first."""
+        ago = re.fullmatch(r"\d+ ?(s|m|min|h|d|w)", str(since))
+        ago = f"now() - {literal(re.sub(r'm$', 'min', str(since)))}::interval" if ago else f"{literal(since)}::timestamptz"
+        [(start,)] = self.ask(f"SELECT {MOMENT.format(ago)}")
+        self.logs = {n: r for n, r in self.leaves.items() if r["logged"] and r["key"]}
+        if silent := sorted(set(self.leaves) - set(self.logs)):
+            self.notes.append(f"without a change log, so taken as {'it is' if not silent[1:] else 'they are'} now: "
+                              + ", ".join(silent))
+        for n in self.logs:  # before its first row a log knows nothing
+            [(first,)] = self.ask(f"SELECT {MOMENT.format('min(_loaded_at)')} FROM {self.log(n)}")
+            if first and first > start:
+                self.notes.append(f"the change log of {n} begins at {first}")
+        moments = {}
+        for n in self.logs:
+            for moment, run in self.ask(f"SELECT DISTINCT {MOMENT.format('_loaded_at')}, _run FROM {self.log(n)} "
+                                        f"WHERE _loaded_at > {literal(start)}"):
+                moments.setdefault(moment, {})[n] = run
+        order = sorted(moments)
+        if len(order) > MOMENTS:
+            self.notes.append(f"{len(order)} publishes since then, the newest {MOMENTS} are looked at")
+            order = order[-MOMENTS - 1:]
+            start = order.pop(0)
+        self.moved = {n: self.ask(f"SELECT DISTINCT {', '.join(quote(k) + '::text' for k in r['key'])} "
+                                  f"FROM {self.log(n)} WHERE _loaded_at > {literal(start)} LIMIT 1001")
+                      for n, r in self.logs.items()}
+        out, after = [], now
+        for moment, before_it in zip(reversed(order), reversed([start, *order[:-1]])):
+            before = self.rows(self.state(before_it))
+            if before != after:
+                out.append(self.change(moment, before_it, moments[moment], before, after))
+            after = before
+        return out
+
+    def log(self, leaf):
+        r = self.leaves[leaf]
+        return f"{quote(r['schema'])}.{quote(r['name'] + '__log')}"
+
+    def state(self, moment, moved=None):
+        """The leaves as they were right after `moment`; `moved` = (leaf, place, moment) takes one row from another."""
+        out = {}
+        for n, r in self.logs.items():
+            history = f"{quote(r['schema'])}.{quote(r['name'] + '__history')}"
+            typed = ", ".join(f"{quote(c)}::{type} AS {quote(c)}" if c in r["logged"] else f"NULL::{type} AS {quote(c)}"
+                              for c, type in r["columns"])
+
+            def at(m):
+                return f"_valid_from <= {literal(m)} AND (_valid_to > {literal(m)} OR _valid_to IS NULL)"
+            types = dict(map(tuple, r["columns"]))
+            if len(self.moved[n]) > 1000:
+                body = f"SELECT {typed} FROM {history} WHERE {at(moment)}"
+            else:  # the mirror has the rows that never changed since the start, the view is asked for the others' keys
+                key = ", ".join(quote(k) for k in r["key"])
+                values = ", ".join("(" + ", ".join(f"{literal(v)}::{types[k]}" for k, v in zip(r["key"], row)) + ")"
+                                   for row in self.moved[n])
+                body = f"SELECT {', '.join(quote(c) for c, _ in r['columns'])} FROM {quoted(r)}"
+                if values:
+                    body += (f" WHERE ({key}) NOT IN ({values}) UNION ALL "
+                             f"SELECT {typed} FROM {history} WHERE {at(moment)} AND ({key}) IN ({values})")
+            if moved and moved[0] == n:
+                mine = f"{self.place(n)} = {literal(moved[1])}::jsonb"
+                body = (f"SELECT * FROM ({body}) b WHERE NOT ({mine}) UNION ALL "
+                        f"SELECT {typed} FROM {history} WHERE {at(moved[2])} AND {mine}")
+            out[n] = body
+        return out
+
+    def change(self, moment, before_it, runs, before, after):
+        """What one publish did to the rows asked for, and the changed rows of the leaves that did it."""
+        out = {"at": moment, "before": [loads(r) for r in sorted(before - after)],
+               "after": [loads(r) for r in sorted(after - before)], "by": []}
+        for n, run in runs.items():
+            history = f"{quote(self.leaves[n]['schema'])}.{quote(self.leaves[n]['name'] + '__history')}"
+            ask = (f"SELECT l._op, {self.place(n, 'l')}::text, (to_jsonb(l) - '{{_run,_op,_loaded_at}}'::text[])::text, "
+                   f"(SELECT to_jsonb(h) - '{{_valid_from,_valid_to}}'::text[] FROM {history} h WHERE "
+                   f"{self.place(n, 'h')} = {self.place(n, 'l')} AND h._valid_to = l._loaded_at LIMIT 1)::text, "
+                   f"count(*) OVER () FROM {self.log(n)} l WHERE l._loaded_at = {literal(moment)}")
+            rows = []
+            if self.places and n in self.places.values():  # the changed rows that were makers before it, or are after it
+                rows = self.ask(f"WITH a AS MATERIALIZED ({self.found(self.state(before_it))}), b AS MATERIALIZED ("
+                                f"{self.found(self.state(moment))}) {ask} AND {self.place(n, 'l')} IN ({self.places_of(n, 'a')}"
+                                f" UNION ALL {self.places_of(n, 'b')}) ORDER BY 2 LIMIT {SHOWN}")
+            # one whose absence counted is no maker (NOT EXISTS): then all of the publish may be it
+            rows = rows or self.ask(f"{ask} ORDER BY 2 LIMIT {SHOWN}")
+            if rows:
+                out["by"].append({"table": n, "run": run, "count": rows[0][4],
+                                  "rows": [changed(*row[:4]) for row in rows]})
+        # which of several did it: each alone, on what was before
+        listed = [(b["table"], row) for b in out["by"] for row in b["rows"]]
+        if 1 < sum(b["count"] for b in out["by"]) <= SHOWN:
+            for n, row in listed:
+                alone = self.rows(self.state(before_it, (n, json.dumps(row["key"], default=str), moment)))
+                row["alone"] = [loads(r) for r in sorted(alone - before)] if alone != before else None
+        return out
+
+
+ROW = "to_jsonb(z)::text"
+MOMENT = "to_char({} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
+
+
+def changed(op, key, new, old):
+    """A row of the change log: for an update only the columns that differ."""
+    key, new, old = loads(key), loads(new), loads(old) if old else None
+    if op == "D":
+        return {"op": op, "key": key, "before": new, "after": None}
+    if old is None:
+        return {"op": op, "key": key, "before": None, "after": new}
+    differ = [c for c in new if new[c] != old.get(c)]
+    return {"op": op, "key": key, "before": {c: old.get(c) for c in differ}, "after": {c: new[c] for c in differ}}
+
+
+def compiled(node):
+    if not (text := node.get("compiled_code")):
+        if node.get("language") == "python":
+            raise Unknown(f"the dbt model {node['name']} is written in Python, which has no SQL to follow")
+        raise Unknown(f"dbt's manifest.json has no compiled SQL of {node['name']}: `dbt compile` writes it")
+    return text
+
+
+def parse(text, what):
+    try:
+        return parse_one(text, read="postgres")
+    except SqlglotError as e:
+        raise Unknown(f"the SQL of {what} cannot be read: {str(e).splitlines()[0]}") from None
+
+
+def loads(text):
+    return json.loads(text, parse_float=Decimal)
+
+
+def quote(text):
+    return '"' + text.replace('"', '""') + '"'
+
+
+def quoted(relation):
+    return f"{quote(relation['schema'])}.{quote(relation['name'])}"
+
+
+def literal(value):
+    """A value as text in quotes, which Postgres reads as the type it is compared with."""
+    text = str(value).replace("'", "''")
+    return f"E'{text}'".replace("\\", "\\\\") if "\\" in text else f"'{text}'"
