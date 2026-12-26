@@ -572,6 +572,29 @@ The program waited for the target 192 times in 0.10.1 and 111 times now, for the
 
 Limitations: a proxy, not a network; no loss, no limit of bandwidth.
 
+## 24. Why a row is what it is
+
+`rowvioli why` and `rowvioli touches` (decision 66), 2026-12-27, PostgreSQL 16 in a container on a laptop, the default settings, while other work ran on the machine.
+
+**Time.** Three mirrors made by rowvioli: 1,000,000 orders, 20,000 customers, 1,460 exchange rates, then 20 rounds of small changes (41 publishes). Above them a dbt project of seven models: two views, `orders_eur` (a row per order), `revenue` (by month and country, 96 rows of about 10,000 orders each), `growth` (`lag` over `revenue`), and three more. Median of three.
+
+| Question | Time |
+|---|---|
+| The SQL of `revenue` itself, over the built `orders_eur` | 0.19 s |
+| `why` for a row of `orders_eur`: 3 makers | 0.07 s |
+| `why` for a row of `revenue`: 14,907 makers, proven | 1.2 s |
+| `why` for a row of `growth`: 24,989 makers, proven | 4.9 s |
+| `why --since` for a row of `orders_eur`, 41 publishes | 0.9 s |
+| `why --since` for a row of `revenue`, 41 publishes, three of them moved it | 9.6 s |
+| `touches` for an order, through seven models and three tests | 2.9 s |
+
+**Whether it is right.**
+
+- TPC-H (scale 0.01) and TPC-DS (57 MB with indexes) as views, 120 queries that Postgres can run within 20 seconds: of the first five rows of each, every row was proven in 117; three ran into the time limit of 20 seconds, which `why` said. 27 queries have no rows at this size and show only that nothing breaks.
+- Random queries, 37 building blocks nested up to three deep (joins, groups, windows, set operations, subqueries, LIMIT), over small tables with nulls and duplicates. For each: the makers alone must give the row, a row that changes when a base row is deleted must have it as a maker, `touches` must be the inverse of `why`, and what is known of the row must not change its makers. They found two faults that the written shapes had not (`IS NOT NULL`, `OFFSET`), both mended. RANDOM
+
+Limitations: one machine, one shape of data, a target in memory. Deleting a base row can change a row that it did not make, by moving another row into its group; three of the random queries did that.
+
 ## Summary
 
 | Claim | Evidence |
@@ -597,3 +620,4 @@ Limitations: a proxy, not a network; no loss, no limit of bandwidth.
 | A decimal of more than 38 digits, as a `numeric` without precision arrives, costs the driver about 100 µs a value to write and 1.4 µs as text: 200,000 rows with three such columns take 2.2 s instead of 60 s since 0.9.3, with the same mirror; no other of some sixty types stands out | experiment 21 |
 | A run that reads what changed takes 0.1 to 0.24 s where 200 of 10⁶ rows changed, against 10 to 12 s for the whole table | experiment 22 |
 | At 10 ms to the target a run of a small table takes 2.0 s instead of 3.3 s, at 30 ms 4.4 s instead of 7.5 s | experiment 23 |
+| A row of a view or dbt model names the rows it was made from and proves them: 1.2 s for a sum over 10,437 of 10⁶ orders, 0.07 s for a single order, 9.6 s with what changed it in 41 publishes | experiment 24 |

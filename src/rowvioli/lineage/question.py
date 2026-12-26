@@ -253,7 +253,7 @@ class Question:
                                      + (f" LIMIT {limit}" if limit else ""))}
 
     def found(self, use, contents=None):
-        """The rows asked for as `row`, once for each maker from one use of a table, its `_place`, which an outer
+        """The rows asked for as `row`, once for each maker from one use of a table, its place, which an outer
         join leaves null."""
         columns = ", ".join(f"z.{quote(c)}" for c in self.columns)
         return (f"SELECT DISTINCT (SELECT to_json(r.*) FROM (SELECT {columns}) r)::text AS row, z.{PLACE} FROM "
@@ -650,7 +650,7 @@ def figured(e):
 
 def short(e):
     """The first line of an error, without what a driver puts before the server's message."""
-    return re.sub(r"^.*?ERROR:\s+", "", str(e).strip().splitlines()[0])
+    return re.sub(r"^.*?ERROR:\s+", "", (str(e).strip() or type(e).__name__).splitlines()[0])
 
 
 def compiled(node):

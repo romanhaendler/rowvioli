@@ -1053,7 +1053,7 @@ Rewriting SQL has many cases, and a wrong lineage is worse than none. The proof 
 - *Lineage of columns.* Other tools have it, and it does not explain a value. A graph for them is ticket 02 of `.scratch/lineage/`.
 - *Reading any table as of a moment.* The past is used only to explain a row.
 
-**Evidence.** `tests/test_lineage.py` runs 63 shapes of queries and checks for each by brute force that a row's makers give it again and that no row outside them is needed; `docs/measurements.md` has TPC-H, TPC-DS and the times.
+**Evidence.** `tests/test_lineage.py` runs some seventy shapes of queries and checks for each by brute force that a row's makers give it again and that no row outside them is needed; `docs/measurements.md` has TPC-H, TPC-DS and the times.
 
 ## Corrections after the prototype
 
