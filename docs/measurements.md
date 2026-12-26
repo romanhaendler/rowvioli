@@ -591,9 +591,9 @@ Limitations: a proxy, not a network; no loss, no limit of bandwidth.
 **Whether it is right.**
 
 - TPC-H (scale 0.01) and TPC-DS (57 MB with indexes) as views, 120 queries that Postgres can run within 20 seconds: of the first five rows of each, every row was proven in 117; three ran into the time limit of 20 seconds, which `why` said. 27 queries have no rows at this size and show only that nothing breaks.
-- Random queries, 37 building blocks nested up to three deep (joins, groups, windows, set operations, subqueries, LIMIT), over small tables with nulls and duplicates. For each: the makers alone must give the row, a row that changes when a base row is deleted must have it as a maker, `touches` must be the inverse of `why`, and what is known of the row must not change its makers. They found two faults that the written shapes had not (`IS NOT NULL`, `OFFSET`), both mended. RANDOM
+- Random queries, 37 building blocks nested up to three deep (joins, groups, windows, set operations, subqueries, LIMIT), over small tables with nulls and duplicates. For each: the makers alone must give the row, a row that changes when a base row is deleted must have it as a maker, `touches` must be the inverse of `why`, and what is known of the row must not change its makers. They found two faults that the written shapes had not (`IS NOT NULL`, `OFFSET`), both mended. After that 4,000 new ones: 529 had no rows, and of the others one was not proven, a sum over what `NOT EXISTS` left of a window, and `why` said so. None gave a wrong answer that was called proven.
 
-Limitations: one machine, one shape of data, a target in memory. Deleting a base row can change a row that it did not make, by moving another row into its group; three of the random queries did that.
+Limitations: one machine, one shape of data, a target in memory. Deleting a base row can change a row that it did not make, by moving another row into its group; eight of the 4,000 random queries did that.
 
 ## Summary
 
