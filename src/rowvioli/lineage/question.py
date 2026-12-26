@@ -14,7 +14,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import traverse_scope
 
-from .makers import Unsupported, makers, name
+from .makers import PLACE, Unsupported, makers, name
 
 SHOWN = 20    # changed rows of one change that are listed, and tried alone
 ROWS = 10     # rows explained at once
@@ -148,8 +148,8 @@ class Question:
 
     def whole(self, query, contents=None):
         """The text of `query` with each leaf in its WITH: the table, or the SELECT `contents` has for it."""
-        leaves = ", ".join(f"{quote(n)} AS NOT MATERIALIZED ({(contents or {}).get(n) or self.table(n)})"
-                           for n in self.leaves)
+        leaves = ", ".join(f"{quote(n)} AS NOT MATERIALIZED ({body})"
+                           for n, body in {**{n: self.table(n) for n in self.leaves}, **(contents or {})}.items())
         q = query.copy()
         own = q.args.get("with_")
         q.set("with_", None)
@@ -172,12 +172,16 @@ class Question:
         """The rows asked for over `contents`, as texts of jsonb."""
         return {r for r, in self.ask(f"SELECT DISTINCT {ROW} FROM ({self.whole(self.query, contents)}) z {self.cond}")}
 
-    def found(self, contents=None):
-        """The rows asked for, once for each combination of makers."""
-        return f"SELECT * FROM ({self.whole(self.plus, contents)}) z {self.cond}"
+    def found(self, use, contents=None):
+        """The rows asked for as `row`, once for each maker from one use of a table, its `_place`."""
+        columns = ", ".join(f"z.{quote(c)}" for c in self.columns)
+        return (f"SELECT DISTINCT (SELECT to_jsonb(r) FROM (SELECT {columns}) r)::text AS row, z.{PLACE} FROM "
+                f"({self.whole(use.query, contents)}) z {self.cond or 'WHERE true'} AND z.{PLACE} IS NOT NULL")
 
-    def places_of(self, leaf, found="found"):
-        return " UNION ALL ".join(f"SELECT {quote(p)} FROM {found}" for p, l in self.places.items() if l == leaf)
+    def places_of(self, leaf, contents):
+        """The places of a leaf's rows that are makers over `contents`."""
+        return " UNION ALL ".join(f"SELECT {PLACE} FROM ({self.found(u, contents)}) f"
+                                  for u in self.uses if u.table.name == leaf)
 
     # the answer
 
@@ -211,23 +215,25 @@ class Question:
     def made_of(self):
         """A function that gives for a row its makers and whether they prove it."""
         try:
-            self.plus, places = makers(self.query, lambda t: parse_one(self.place(t.name), read="postgres"))
+            self.uses = makers(self.query, lambda t: parse_one(self.place(t.name), read="postgres"))
         except Unsupported as e:
-            self.places = None
+            self.uses = []
             self.notes.append(f"the rows it was made from cannot be told: no rule for {e}")
             return lambda row: {"proven": False, "made_of": None}
-        self.places = {p: t.name for p, t in places.items()}
-        used = [leaf for leaf in self.leaves if leaf in self.places.values()]
-        few = {n: f"SELECT * FROM ({self.table(n)}) t WHERE {self.place(n, 't')} IN ({self.places_of(n)})"
-               if n in used else f"{self.table(n)} WHERE false" for n in self.leaves}
-        output = ", ".join(f"z.{quote(c)}" for c in self.columns)
-        # the rows' makers, and the same rows out of the makers alone
+        # the proof: the same query, where each use of a table has the makers of that use and no other row
+        alone, contents = self.query.copy(), {}
+        followed = {u.number for u in self.uses}
+        for n, t in enumerate(list(alone.find_all(exp.Table))):
+            if t.name in self.leaves:
+                leaf, own = t.name, f"{t.name}#{n}"
+                t.set("this", name(own))
+                contents[own] = (f"SELECT * FROM ({self.table(leaf)}) t WHERE " + (
+                    f"{self.place(leaf, 't')} IN (SELECT {PLACE} FROM _made{n})" if n in followed else "false"))
         answer = self.ask(
-            f"WITH found AS MATERIALIZED ({self.found()}), "
-            f"proof AS MATERIALIZED (SELECT * FROM ({self.whole(self.query, few)}) z {self.cond}) "
-            f"SELECT NULL, {ROW}, NULL FROM (SELECT * FROM proof) z" + "".join(
-                f" UNION ALL SELECT DISTINCT {literal(leaf)}, (SELECT to_jsonb(r) FROM (SELECT {output}) r)::text, "
-                f"z.{quote(p)}::text FROM found z WHERE z.{quote(p)} IS NOT NULL" for p, leaf in self.places.items()))
+            "WITH " + "".join(f"_made{u.number} AS MATERIALIZED ({self.found(u)}), " for u in self.uses)
+            + f"_proof AS MATERIALIZED (SELECT {ROW} AS row FROM ({self.whole(alone, contents)}) z {self.cond}) "
+            "SELECT NULL, row, NULL FROM _proof" + "".join(
+                f" UNION ALL SELECT {literal(u.table.name)}, row, {PLACE}::text FROM _made{u.number}" for u in self.uses))
         proven = {row for leaf, row, _ in answer if leaf is None}
         by_row = {}
         for leaf, row, place in answer:
@@ -319,10 +325,9 @@ class Question:
                    f"{self.place(n, 'h')} = {self.place(n, 'l')} AND h._valid_to = l._loaded_at LIMIT 1)::text, "
                    f"count(*) OVER () FROM {self.log(n)} l WHERE l._loaded_at = {literal(moment)}")
             rows = []
-            if self.places and n in self.places.values():  # the changed rows that were makers before it, or are after it
-                rows = self.ask(f"WITH a AS MATERIALIZED ({self.found(self.state(before_it))}), b AS MATERIALIZED ("
-                                f"{self.found(self.state(moment))}) {ask} AND {self.place(n, 'l')} IN ({self.places_of(n, 'a')}"
-                                f" UNION ALL {self.places_of(n, 'b')}) ORDER BY 2 LIMIT {SHOWN}")
+            if any(u.table.name == n for u in self.uses):  # the changed rows that were makers before it, or are after it
+                rows = self.ask(f"{ask} AND {self.place(n, 'l')} IN ({self.places_of(n, self.state(before_it))} UNION ALL "
+                                f"{self.places_of(n, self.state(moment))}) ORDER BY 2 LIMIT {SHOWN}")
             # one whose absence counted is no maker (NOT EXISTS): then all of the publish may be it
             rows = rows or self.ask(f"{ask} ORDER BY 2 LIMIT {SHOWN}")
             if rows:

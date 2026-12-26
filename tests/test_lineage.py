@@ -150,12 +150,12 @@ def test_what_cannot_be_answered_says_why(shop):
 
 
 def test_a_shape_without_a_rule_still_tells_its_changes(shop):
-    shop.target("create view marts.cube as select customer_id, sum(amount) as s from raw_shop.orders group by rollup(customer_id)")
+    shop.target("create view marts.odd as with recursive t as (select customer_id, sum(amount) as s from raw_shop.orders group by 1 union select customer_id, s from t) select * from t")
     start = moment(shop)
     shop.source("update orders set amount = 1 where id = 12")
     shop.load()
-    answer = shop.why("marts.cube", {"customer_id": 3}, since=start)
-    assert answer["rows"][0]["made_of"] is None and "ROLLUP" in answer["notes"][0]
+    answer = shop.why("marts.odd", {"customer_id": 3}, since=start)
+    assert answer["rows"][0]["made_of"] is None and "WITH RECURSIVE" in answer["notes"][0]
     assert answer["changes"][0]["by"][0]["rows"][0]["key"] == {"id": 12}
 
 
@@ -208,6 +208,15 @@ SHAPES = {
 "union in cte": "with a as (select id from base.customers union all select customer_id from base.orders) select id, count(*) n from a group by id",
 "join of groups": "select a.customer_id, a.n, b.n as m from (select customer_id, count(*) n from base.orders where amount > 50 group by 1) a full join (select customer_id, count(*) n from base.orders where amount <= 50 group by 1) b using (customer_id)",
 "parentheses": "select c.name, o.id, e.what from ((base.customers c left join base.orders o on o.customer_id = c.id) join base.events e on e.what = 'a')",
+"rollup": "select customer_id, day, sum(amount) s, grouping(customer_id) g from base.orders group by rollup(customer_id, day)",
+"cube over window": "select customer_id, day, sum(amount) s, rank() over (partition by grouping(customer_id) order by sum(amount)) r from base.orders group by cube(customer_id, day)",
+"grouping sets": "select c.name, o.day, count(*) n from base.customers c join base.orders o on o.customer_id = c.id group by grouping sets ((c.name), (o.day), ())",
+"two windows": "select id, sum(amount) over (partition by customer_id) a, count(*) over (partition by day) b from base.orders",
+"two sums": "select a.s, b.n from (select sum(amount) s from base.orders) a cross join (select count(*) n from base.customers) b",
+"average and absent": "select count(*) n from base.customers c where c.id > (select avg(id) - 2 from base.customers) and not exists (select 1 from base.orders o where o.customer_id = c.id)",
+"comma and exists": "select c.name, e.what from base.customers c, base.events e where exists (select 1 from base.orders o where o.customer_id = c.id)",
+"union limit": "select id from base.customers union all select customer_id from base.orders where customer_id < 3 order by id limit 4",
+"names for columns": "select x.a from (select id, name from base.customers) x(a, b) where x.b <> 'N1'",
 "distinct limit": "select distinct customer_id from base.orders order by customer_id limit 2",
 }
 
@@ -240,35 +249,39 @@ def test_every_rule_proves_itself_and_leaves_no_maker_out(base):
     wrong = []
     for shape, sql in SHAPES.items():
         q = qualified(sql)
-        plus, places = makers(q, lambda t: parse_one("to_jsonb(ctid::text)", read="postgres"))
-        tables, width = [t.name for t in places.values()], len(q.named_selects)
-        found = {}
-        for row in base.execute(plus.sql("postgres")).fetchall():
-            found.setdefault(row[:width], set()).update((t, at) for t, at in zip(tables, row[width:]) if at)
+        uses = makers(q, lambda t: parse_one("ctid::text", read="postgres"))
+        found = {row: set() for row in base.execute(sql).fetchall()}
+        for u in uses:
+            for *row, at in base.execute(u.query.sql("postgres")).fetchall():
+                found.setdefault(tuple(row), set()).add((u.number, at)) if at else None
 
-        def over(rows):
+        def over(rows, but=None):
+            """The query's rows over those of `rows`, (use, place), or over every row but one, (table, place)."""
             part = q.copy()
-            for t in [t for t in part.find_all(exp.Table) if t.db == "base"]:
-                at = ", ".join(f"'{at}'" for n, at in rows if n == t.name) or "NULL"
-                only = parse_one(f"select * from base.{t.name} where ctid::text in ({at})", read="postgres").subquery(
-                    exp.to_identifier(t.alias_or_name, quoted=True))
-                only.set("joins", t.args.get("joins"))
-                t.replace(only)
+            for n, t in enumerate(list(part.find_all(exp.Table))):
+                if t.db == "base":
+                    at = ", ".join(f"'{at}'" for use, at in rows if use == n) or "NULL"
+                    keep = f"ctid::text in ({at})" if but is None else f"ctid::text <> '{but[1]}'" if but[0] == t.name else "true"
+                    only = parse_one(f"select * from base.{t.name} where {keep}", read="postgres").subquery(
+                        exp.to_identifier(t.alias_or_name, quoted=True))
+                    only.set("joins", t.args.get("joins"))
+                    t.replace(only)
             return set(base.execute(part.sql("postgres")).fetchall())
         if set(found) != set(base.execute(sql).fetchall()):
             wrong.append((shape, "other rows"))
         if lost := [row for row, rows in found.items() if row not in over(rows)]:
             wrong.append((shape, "no proof", lost[0]))
+        tables = {u.number: u.table.name for u in uses}
         for row, rows in list(found.items())[:4]:
-            if needed := [one for one in sorted(everything - rows) if row not in over(everything - {one})]:
+            of = {(tables[n], at) for n, at in rows}
+            if needed := [one for one in sorted(everything - of) if row not in over(rows, but=one)]:
                 wrong.append((shape, "a maker is missing", row, needed[0]))
     assert wrong == []
 
 
 @pytest.mark.parametrize("sql, said", [
-    ("select customer_id, count(*) n from base.orders group by rollup(customer_id)", "ROLLUP"),
     ("with recursive t as (select 1 as a union all select a + 1 from t where a < 3) select a from t", "RECURSIVE"),
-    ("select id from base.orders union all select id from base.customers limit 3", "LIMIT over a UNION")])
+    ("select o.a from base.orders o(a, b, c, d)", "names for columns")])
 def test_a_shape_without_a_rule_is_named(sql, said):
     with pytest.raises(Unsupported, match=said):
         makers(qualified(sql), lambda t: parse_one("to_jsonb(ctid::text)", read="postgres"))
