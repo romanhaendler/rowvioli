@@ -217,6 +217,10 @@ SHAPES = {
 "comma and exists": "select c.name, e.what from base.customers c, base.events e where exists (select 1 from base.orders o where o.customer_id = c.id)",
 "union limit": "select id from base.customers union all select customer_id from base.orders where customer_id < 3 order by id limit 4",
 "names for columns": "select x.a from (select id, name from base.customers) x(a, b) where x.b <> 'N1'",
+"except with nulls": "select count(*) n from (select customer_id, amount from base.orders except select customer_id, amount from base.orders where day > '2026-02-01') x",
+"intersect with nulls": "select customer_id, amount from base.orders intersect select customer_id, amount from base.orders where id < 15",
+"union limit with nulls": "select customer_id, amount from base.orders union select customer_id, null from base.orders order by 1 nulls first, 2 nulls first limit 5",
+"union of types": "with a as (select id, 1 as v, null as w from base.customers union all select id, amount, day from base.orders) select v, max(w) m, count(*) n from a group by v",
 "distinct limit": "select distinct customer_id from base.orders order by customer_id limit 2",
 }
 

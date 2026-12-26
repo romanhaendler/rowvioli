@@ -57,7 +57,9 @@ def aliased(expression, text):
 
 def record(expressions):
     """The expressions as one value: two nulls in it are equal, and a hash join takes it (Postgres 14)."""
-    return exp.Anonymous(this="ROW", expressions=[e.copy() for e in expressions])
+    # the cast, as Postgres compares two bare ROW(...) field by field, where a null equals nothing
+    return exp.Cast(this=exp.Anonymous(this="ROW", expressions=[e.copy() for e in expressions]),
+                    to=exp.DataType.build("record", dialect="postgres", udt=True))
 
 
 def bare(table):
@@ -99,30 +101,45 @@ class Follow:
             whole = q.copy()
             for k in ("order", "limit", "offset", "fetch"):
                 whole.set(k, None)
-            return self.beside(q, self.query(whole, ctes), named(q))
+            return self.beside(q, self.query(whole, ctes), whole)
         if isinstance(q, exp.Union):
-            return united([self.renamed(plus, named(side), named(q)) for side in (q.left, q.right)
-                           if (plus := self.query(side, ctes)) is not None])
+            return self.typed(q, [(self.query(side, ctes), side) for side in (q.left, q.right)])
         if isinstance(q, (exp.Except, exp.Intersect)):  # the rows of EXCEPT are made by its left side alone
-            return united([self.beside(q, self.query(side, ctes), named(side))
+            return united([self.beside(q, self.query(side, ctes), side)
                            for side in (q.left, q.right)[:2 if isinstance(q, exp.Intersect) else 1]])
         if isinstance(q, exp.Select):
             return self.select(q, ctes)
         raise Unsupported(type(q).__name__.upper())
 
-    def renamed(self, plus, names, new):
-        a = self.fresh("u")
-        return exp.select(*[aliased(column(a, o), n) for o, n in zip(names, new)], column(a, PLACE)).from_(
-            plus.subquery(name(a)))
+    def typed(self, q, sides):
+        """The rewritten `sides` of a set operation with the names and the types of its columns, or None."""
+        def null(n):
+            t = self.fresh("t")
+            return exp.select(column(t, n)).from_(q.copy().subquery(name(t))).where(exp.false())
+        if not (sides := [(plus, side) for plus, side in sides if plus is not None]):
+            return None
+        t = self.fresh("t")
+        # no row of the original goes first: the types come from it
+        out = [exp.select(*[column(t, n) for n in named(q)], aliased(exp.null(), PLACE)).from_(
+            q.copy().subquery(name(t))).where(exp.false())]
+        for plus, side in sides:
+            a, last = self.fresh("u"), side.unnest() if isinstance(side, exp.Subquery) else side
+            # a bare NULL is a text once it is inside a subquery
+            nulls = [isinstance(e.unalias(), exp.Null) for e in last.expressions] if isinstance(last, exp.Select) else []
+            out.append(exp.select(
+                *[aliased(null(n).subquery() if is_null else column(a, o), n) for n, o, is_null in zip(
+                    named(q), named(side), nulls or [False] * len(named(q)))], column(a, PLACE)).from_(
+                plus.subquery(name(a))))
+        return united(out)
 
-    def beside(self, q, plus, names):
-        """The rows of `q` with the places of the equal rows of `plus`, whose columns have `names`."""
+    def beside(self, q, plus, side):
+        """The rows of `q` with the places of the equal rows of `side`, whose rewritten form is `plus`."""
         if plus is None:
             return None
         o, a = self.fresh("o"), self.fresh("u")
         return exp.select(*[aliased(column(o, n), n) for n in named(q)], column(a, PLACE)).from_(
-            q.copy().subquery(name(o))).join(plus.subquery(name(a)), on=exp.EQ(
-                this=record([column(o, n) for n in named(q)]), expression=record([column(a, n) for n in names])))
+            q.copy().subquery(name(o))).join(self.typed(q, [(plus, side)]).subquery(name(a)), on=exp.EQ(
+                this=record([column(o, n) for n in named(q)]), expression=record([column(a, n) for n in named(q)])))
 
     def select(self, q, ctes):
         def own(*kinds):
@@ -212,7 +229,7 @@ class Follow:
             a, on, variant = self.fresh("s"), exp.true(), plain.copy()
             if isinstance(node, exp.In):
                 left = node.this.expressions if isinstance(node.this, exp.Tuple) else [node.this]
-                on = exp.EQ(this=record(left), expression=record([column(a, n) for n in named(inner)]))
+                on = exp.and_(*[exp.EQ(this=l.copy(), expression=column(a, n)) for l, n in zip(left, named(inner))])
             joins = variant.args.get("joins") or []
             if not any(j.side in ("RIGHT", "FULL") for j in joins):
                 for join in joins:  # after a comma the ON of a later JOIN does not see what stands before it

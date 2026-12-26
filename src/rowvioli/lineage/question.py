@@ -50,6 +50,9 @@ def why(connection, relation, where=None, since=None, manifest=None):
         # one snapshot for all, so that the makers are those of the row; fails in a transaction that asked something
         cursor.execute("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         try:
+            # the planner takes a row's makers for one row, and would compute the query again for each of them
+            cursor.execute("SET LOCAL enable_nestloop = off")
+            cursor.execute("SET LOCAL jit = off")
             return Question(ask, cursor.execute, manifest).answer(relation, where or {}, since)
         finally:
             cursor.execute("ROLLBACK")
@@ -148,7 +151,7 @@ class Question:
 
     def whole(self, query, contents=None):
         """The text of `query` with each leaf in its WITH: the table, or the SELECT `contents` has for it."""
-        leaves = ", ".join(f"{quote(n)} AS NOT MATERIALIZED ({body})"
+        leaves = ", ".join(f"{quote(n)} AS {'' if '#' in n else 'NOT '}MATERIALIZED ({body})"
                            for n, body in {**{n: self.table(n) for n in self.leaves}, **(contents or {})}.items())
         q = query.copy()
         own = q.args.get("with_")
