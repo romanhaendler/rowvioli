@@ -115,8 +115,8 @@ The role needs `SELECT` on the base tables, their `__log` and `__history`, and o
 ## Limits
 
 - **What has no rule**: `WITH RECURSIVE`, and a base table with names for its columns (`orders o(a, b)`). The answer then has no makers and says why; the changes are found all the same. Models in Python have no SQL to follow.
-- **What is absent has no maker.** For `NOT EXISTS`, `NOT IN` and the right side of `EXCEPT` the reason is a row that is not there. `--since` does find the run that added or removed it.
-- **Windows.** `lag` and `lead` by one have the row and its neighbour as makers. Every other window function has the whole partition, so a running total is made of the rows after it too.
+- **What is absent has no maker.** For `NOT EXISTS`, `NOT IN` and the right side of `EXCEPT` the reason is a row that is not there. The same holds for the empty side of an outer join, and for a row that would join a group if it were another. `--since` does find the run that added or removed it.
+- **Windows.** `lag` and `lead` by one have the row and its neighbour as makers. Every other window function has the whole partition, so a running total is made of the rows after it too. Under `OFFSET` every row counts, as those before are skipped by counting them.
 - **What is not the same twice.** SQL with `random()`, or `LIMIT` and `row_number()` over ties, may give another row over the makers, and is then not proven. `now()` is the moment of the question, also for the past.
 - **Incremental models** of dbt need `dbt compile --full-refresh` first, so that the manifest has the SQL that builds the table whole.
 - **It costs what your SQL costs.** `why` runs it a few times, and once more for each publish since `--since`; `touches` once for each model and view above the table. Values that a `GROUP BY` or a `PARTITION BY` has are taken down to the base tables, so one group out of many is quick ([measured](measurements.md)). A statement_timeout of the role holds.
