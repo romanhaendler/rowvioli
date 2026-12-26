@@ -77,6 +77,7 @@ Installing connectors on the workers is the operator's task. A shipped connector
 # rowvioli_weather.py
 import httpx
 import pyarrow as pa
+from rowvioli.contract import batch
 
 SCHEMA = pa.schema([("station", pa.string()),
                     ("time", pa.timestamp("s", tz="UTC")),  # the API sends seconds since 1970
@@ -88,11 +89,16 @@ def read(connection, table, options):
     with httpx.Client(base_url=connection["url"], timeout=None,  # max_seconds bounds the run
                       headers={"Authorization": "Bearer " + connection["token"]}) as client:
         page = 1
-        while rows := client.get(options["path"], params={"page": page}).json():
-            yield pa.RecordBatch.from_pylist(rows, schema=SCHEMA)
+        while True:
+            response = client.get(options["path"], params={"page": page})
+            if response.status_code != 200:  # an error's body can look like an empty page
+                raise Exception(f"{table}: page {page} answered {response.status_code}")
+            rows = response.json()
+            if rows or page == 1:  # an empty table still needs its columns
+                yield batch(rows, SCHEMA)
+            if not rows:
+                return
             page += 1
-    if page == 1:  # an empty table still needs its columns
-        yield pa.RecordBatch.from_pylist([], schema=SCHEMA)
 ```
 
 ```toml
@@ -115,6 +121,10 @@ token = "$WEATHER_TOKEN"
 readings = { key = ["station", "time"], path = "/v1/readings" }
 ```
 
+`batch(rows, schema, left_out=())` makes an Arrow batch of dicts and raises where one does not fit, naming the column and the row, never the value: a field that is missing (a null passes; name in `left_out` only the fields the source leaves out of a row where they are empty), `12.5` or `true` for an integer, a number for a text, a time finer than its column. Arrow's own `from_pylist` makes null, `12` or a cut time of these without a word, and the run would publish them. A date, a timestamp and a decimal may come as text, a `timestamp("s")` or `("ms")` as a whole number since 1970, a `timestamptz` without a zone is read as UTC.
+
+`rowvioli read weather` tries it without a target: it reads each table of the definition as a run does and prints its rows, columns, types, nulls and whether its key holds ([commands](commands.md)). For a coding agent, the package brings a skill, `rowvioli-connector`, with a whole example (a header of its own, a cursor, a limit on requests) and the rules; `rowvioli --help` prints where it lies. A copy or a link of its directory in the project's `.claude/skills/` or `.agents/skills/` makes an agent find it by itself.
+
 The shipped `rest` connector does the same without code for the simple case. The columns are then named in the definition:
 
 ```toml
@@ -124,7 +134,7 @@ path    = "/v1/readings"
 columns = { station = "text", time = "timestamptz", temp = "float8" }
 ```
 
-A connector that needs licensed software, worked through from an empty directory to a mirrored table: [docs/connector-guide.md](connector-guide.md).
+The contract in full, a package from an empty directory to a mirrored table, and what a source with licensed software needs: [docs/connector-guide.md](connector-guide.md).
 
 ## Types
 

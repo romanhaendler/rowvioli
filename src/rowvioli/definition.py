@@ -236,6 +236,14 @@ def ordered(options):
     return {k: list(v.items()) if k == "columns" and isinstance(v, dict) else v for k, v in options.items()}
 
 
+def unordered(options):
+    """The options as the connector gets them, from what ordered() made of them: a dict under `columns` was stored as
+    pairs, any other value there as written."""
+    c = options.get("columns")
+    return {**options, "columns": dict(c)} if isinstance(c, list) and all(
+        isinstance(p, (list, tuple)) and len(p) == 2 for p in c) else dict(options)
+
+
 def settings(block, known, where):
     """Checks that a source or table is a table and that its known settings have the right kind of value."""
     if not isinstance(block, dict):

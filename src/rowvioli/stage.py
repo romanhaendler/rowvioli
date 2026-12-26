@@ -46,7 +46,7 @@ def stage(conn, t):
     connection, options = reason.Connection(connection), reason.Options(t["options"])
     options.pop("renamed", None)  # the run's, not the connector's (decision 54)
     batches = stream(connector.read_changes(connection, t["source_table"], options, t["changed_at"], t["since"])
-                     if t["since"] else connector.read(connection, t["source_table"], options), t["type"])
+                     if t["since"] else connector.read(connection, t["source_table"], options), t["type"], t["key"])
     if batches is None:
         raise Exception("the connector delivered nothing, not even the columns")
     decimals = [f.name for f in batches.schema if pa.types.is_decimal256(f.type)]  # staged as text by whole()
@@ -90,9 +90,7 @@ def stage(conn, t):
         return b
     if marked:
         batches = pa.RecordBatchReader.from_batches(batches.schema, map(noted, batches))
-    if (gone := [k for k in t["key"] or [] if k not in batches.schema.names]):
-        raise Exception(f"table {t['source_table']} has no column {', '.join(gone)}, which the key names: give the "
-                        "table a key of the columns it has: " + ", ".join(batches.schema.names))
+    named(t["key"], t["source_table"], batches.schema.names)
     with conn.cursor() as c:
         # the driver creates every decimal as numeric; Arrow's decimal128 keeps its precision and scale (decision 49).
         # A scale below 0 or above the precision needs Postgres 15 in the target: such a column stays numeric.
@@ -143,6 +141,17 @@ def stage(conn, t):
             f"{quote(n)} = CASE WHEN {quote(n)} = {v} THEN 'infinity' ELSE {quote(n)} END" for n, v in literal.items())
             + " WHERE " + " OR ".join(f"{quote(n)} = {v}" for n, v in literal.items()))
     return rows_read
+
+
+TWICE = ("a key combination of ({}) occurs twice in the source: make it unique there, or give the table a key that "
+         "identifies a row")
+
+
+def named(key, table, columns):
+    """Fails where the key names a column the source has not."""
+    if gone := [k for k in key or [] if k not in columns]:
+        raise Exception(f"table {table} has no column {', '.join(gone)}, which the key names: give the table a key of "
+                        "the columns it has: " + ", ".join(columns))
 
 
 # the text of a type a connector names (contract.TYPE): a name and an optional []; a modifier only for numeric, since
@@ -314,10 +323,12 @@ def without_nul(batches, raised):
     return pa.RecordBatchReader.from_batches(batches.schema, clean())
 
 
-def stream(batches, connector_type):
+def stream(batches, connector_type, key=None):
     """The driver's ingest needs the schema before the first batch; a connector may return any iterator. None for
     one without a batch. What is no record batch, or one of another schema than the first, fails naming the
-    `connector_type`, instead of Arrow's words (ticket 17)."""
+    `connector_type`, instead of Arrow's words (ticket 17). So does a batch equal to the one before where the table
+    has a key: it could only end as a duplicate key, and from a source that answers every page with the same rows it
+    would not end before max_seconds (decision 65)."""
     if isinstance(batches, pa.RecordBatchReader):
         return batches
     batches = iter(batches)
@@ -328,10 +339,16 @@ def stream(batches, connector_type):
         raise odd(first, connector_type)
 
     def checked():
+        previous = None
         for b in itertools.chain([first], batches):
             if not isinstance(b, pa.RecordBatch) or not b.schema.equals(first.schema):
                 raise odd(b, connector_type)
+            if key and b.num_rows and previous is not None and b.equals(previous):
+                raise Exception(f'connector "{connector_type}" delivered the same {b.num_rows:,} rows twice in a row: '
+                                "the source answers the next page with the page before, or the connector asks for it "
+                                "again")
             yield b
+            previous = b
     return pa.RecordBatchReader.from_batches(first.schema, checked())
 
 

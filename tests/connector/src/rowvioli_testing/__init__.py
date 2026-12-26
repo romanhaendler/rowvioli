@@ -3,7 +3,7 @@ column per key. With the option `fail` it raises with the connection,
 its values and the password of its URL (and of an ODBC `string`) in the message: `at_once` when called, `deep` from
 a nested call while the batches are read; `unreadable` raises an exception whose text cannot be read; with the option
 `said` it raises with that text, as a connector of one's own may quote a value. With the option
-`odd` it delivers what the contract does not allow: `list` a list for a batch, `schemas` two batches of two schemas.
+`odd` it delivers what the contract does not allow: `list` a list for a batch, `schemas` two batches of two schemas, `again` the same batch twice.
 With the option `print` it writes the connection to stderr, as a chatty driver might, and a progress bar to stdout, as DuckDB does. With the option `threads` it writes the thread that calls it,
 reads each batch and closes it to the file it names. With the option `days` it delivers them as dates, days since 1970,
 in each of 1000 batches. With the option `meta` the column `n` carries it as its Arrow field's metadata, as the
@@ -51,6 +51,10 @@ def batches(connection, options):
     if options.get("odd") == "schemas":  # a second batch of another schema
         yield pa.record_batch({"n": [1]})
         yield pa.record_batch({"n": ["x"]})
+    if options.get("odd") == "again":  # a source that answers every page alike
+        yield pa.record_batch({"n": [1, 2, 3]})
+        yield pa.record_batch({"n": [1, 2, 3]})
+        return
     if "records" in options:  # objects, a column per key
         yield pa.RecordBatch.from_pylist(options["records"])
         return

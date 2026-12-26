@@ -8,7 +8,7 @@ from . import target
 from .channel import long
 from .definition import RESERVED
 from .reason import pasted
-from .stage import unfit
+from .stage import TWICE, unfit
 from .target import COLUMNS, PRIMARY_KEY, literal, quote, sql
 
 
@@ -324,8 +324,7 @@ def check(conn, t, staged, mirror, log_columns, renamed):
             raise Exception(f"a key column of ({names}) is null in a row of the source{missing}: give it a value there, "
                             "or give the table a key whose columns always have one")
         if sql(conn, f"SELECT 1 FROM _stage GROUP BY {names} HAVING count(*) > 1 LIMIT 1"):
-            raise Exception(f"a key combination of ({names}) occurs twice in the source: make it unique there, or give "
-                            "the table a key that identifies a row")
+            raise Exception(TWICE.format(names))
     plan["moved"] = plan["retired"] | {old: new for new, old in renamed.items()}  # the names carry_out gives
     return plan
 

@@ -166,13 +166,13 @@ A table is due early enough that its run publishes before the mirror is older th
 
 ## Connectors
 
-Four connectors ship: `postgres` in the core, and `file` (CSV, Excel, Parquet, JSON, from a directory or from `s3://` object storage), `odbc` (any ODBC source) and `rest` (flat JSON over HTTP) as extras of the same name. Any other source is a package of its own, and the contract is one function that yields Arrow batches, with three optional names beside it (`tables`, `driver_version`, `catalog`):
+Four connectors ship: `postgres` in the core, and `file` (CSV, Excel, Parquet, JSON, from a directory or from `s3://` object storage), `odbc` (any ODBC source) and `rest` (flat JSON over HTTP) as extras of the same name. Any other source is a package of its own, and the contract is one function that yields Arrow batches, with four optional names beside it (`tables`, `read_changes`, `driver_version`, `catalog`):
 
 ```python
 def read(connection: dict, table: str, options: dict) -> Iterator[pyarrow.RecordBatch]:
 ```
 
-[docs/connectors.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connectors.md) has the options of each connector, licences, a custom connector complete, and the column types in the target. [docs/connector-guide.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connector-guide.md) walks through a connector for a source whose driver is under a vendor licence.
+[docs/connectors.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connectors.md) has the options of each connector, licences, a custom connector complete, and the column types in the target. [docs/connector-guide.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connector-guide.md) walks through one of your own, also for a source whose driver is under a vendor licence. The package brings a skill for coding agents that write one; `rowvioli --help` prints where it lies.
 
 ## Operation and security
 
@@ -185,7 +185,7 @@ There is no web UI; everything a UI needs is in `_rowvioli`: the views `status` 
 
 ## Commands
 
-`key new`, `apply`, `work` and `status` above are most of it. `init` creates the schema `_rowvioli` on its own, `list` prints the tables of a source (from `sources/` here, else from the target), `apply --check` checks a definition without a target, and `run` loads what is due once and ends, or loads a named source or table now. `rowvioli --version` prints the version.
+`key new`, `apply`, `work` and `status` above are most of it. `init` creates the schema `_rowvioli` on its own, `list` prints the tables of a source (from `sources/` here, else from the target), `apply --check` checks a definition without a target, `read` reads a source and says what would arrive, also without one, and `run` loads what is due once and ends, or loads a named source or table now. `rowvioli --version` prints the version.
 
 [docs/commands.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/commands.md) has every command with what it needs, `apply` in detail, the answer of `run` and its exit codes.
 
@@ -200,7 +200,7 @@ There is no web UI; everything a UI needs is in `_rowvioli`: the views `status` 
 | [docs/commands.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/commands.md) | Every command |
 | [docs/operation.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/operation.md) | The definition's repository, workers, the target and its rights, deploying |
 | [docs/connectors.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connectors.md) | The connectors, licences, a custom connector, types |
-| [docs/connector-guide.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connector-guide.md) | A connector that needs licensed software, from an empty directory to a mirrored table |
+| [docs/connector-guide.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/connector-guide.md) | A connector of your own, from an empty directory to a mirrored table; licensed software |
 | [GLOSSARY.md](https://github.com/romanhaendler/rowvioli/blob/main/GLOSSARY.md) | Terms |
 | [docs/decisions.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/decisions.md) | Every decision with its reason, its price and the rejected alternative |
 | [docs/measurements.md](https://github.com/romanhaendler/rowvioli/blob/main/docs/measurements.md) | All measurements with set-up and limitations |

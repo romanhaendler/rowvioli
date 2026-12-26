@@ -4,13 +4,12 @@ timestamptz) and `page` names a query parameter that counts from 1 until a page 
 before fails the run. Each response is a JSON array of flat objects and becomes one batch; with the option `rows` the
 array sits in a field of a JSON object instead, `rows = "data"` or `rows = "result.items"` (names joined by dots), and a
 page ends the paging when the array in the field is empty."""
-from datetime import date, datetime, timezone
 from urllib.parse import urlsplit
 
 import httpx
 import pyarrow as pa
 
-from ..contract import known_options, version
+from ..contract import column, known_options, version
 
 # the reader's version, so that columns another one delivers are recorded as by = reader (decision 54)
 driver_version = version("httpx")
@@ -18,21 +17,6 @@ catalog = "definition"  # an API has no catalog: the columns are those named und
 
 TYPES = {"text": pa.string(), "int8": pa.int64(), "float8": pa.float64(), "bool": pa.bool_(), "date": pa.date32(),
          "timestamp": pa.timestamp("us"), "timestamptz": pa.timestamp("us", tz="UTC")}
-
-
-def _timestamptz(text):
-    t = datetime.fromisoformat(text)
-    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)  # shortcut: no zone means UTC, when sources differ add an option
-
-
-def _timestamp(text):
-    t = datetime.fromisoformat(text)
-    if t.tzinfo:
-        raise ValueError("carries a zone, use timestamptz")
-    return t
-
-
-PARSE = {"date": date.fromisoformat, "timestamp": _timestamp, "timestamptz": _timestamptz}
 
 
 def read(connection, table, options):
@@ -84,19 +68,12 @@ def read(connection, table, options):
                 raise Exception(f"{table}: {shown} answered page {page} like page {page - 1}, so it does not page")
             previous = rows
             arrays = []  # a column absent from every row is empty, as an API that leaves out null fields means it
-            for name, type in columns.items():
+            for field in schema:
                 try:
-                    values = [r.get(name) for r in rows]
-                    for v in values:  # pyarrow would truncate 1.5 and take True for a number
-                        if (type == "int8" and v is not None and v.__class__ is not int) or (
-                                type == "float8" and v.__class__ is bool):
-                            raise ValueError
-                    parse = PARSE.get(type)
-                    arrays.append(pa.array([None if v is None else parse(v) for v in values] if parse else values,
-                                           TYPES[type]))
-                except Exception:  # the value stays out of the reason: it would end up in the status view and the log
-                    raise Exception(f"{table}: column {name} is not {type} in every row; change the value at the "
-                                    "source, or its type under columns") from None
+                    arrays.append(column(rows, field, left_out=True))
+                except Exception:
+                    raise Exception(f"{table}: column {field.name} is not {columns[field.name]} in every row; change "
+                                    "the value at the source, or its type under columns") from None
             yield pa.RecordBatch.from_arrays(arrays, schema=schema)
             if not paged:
                 return

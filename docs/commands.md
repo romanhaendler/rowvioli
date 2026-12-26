@@ -7,6 +7,7 @@ Every command, what it needs, and what it says and returns.
 | `rowvioli init` | Creates the schema `_rowvioli` in the target and says so: `the schema _rowvioli is ready in the target`. A target of version 3 to 8 is brought to version 9 in one call and nothing else is changed; from a version before 5, `init` then prints the `GRANT` statements a worker's role needs on the new objects, and from 5 on there are none ([upgrade](operation.md#deploying-while-loads-are-running)). A target of version 9 is left as it is. | target |
 | `rowvioli key new` | Creates a key pair in the current directory: `worker.key` for the workers and `worker.pub` for the definition, and says so: ``created worker.key (keep it secret, it is not to be committed: add `worker.key` to .gitignore) and worker.pub``. Overwrites neither, and leaves neither behind when it cannot write both. | nothing |
 | `rowvioli list erp` | Prints the tables of a source with their keys, ready to paste into its `tables` block. Reads the source from the definition (`--definition <dir>`, or `sources/` here); where there is no `sources/`, from the target, as a worker would. | definition, environment, connector, source; or target, private key (`ROWVIOLI_KEY_FILE`, else `worker.key` here), connector, source applied |
+| `rowvioli read erp [dbo.Customers]` | Reads the tables of a source to their end as a run does, writes nothing, and says of each what would arrive: its rows, columns, types, nulls and whether its key holds, or why a run would fail. Values are not printed. For who writes a definition or a [connector](connector-guide.md). Exit code 1 if a table fails. `--definition <dir>` as for `list`. | definition, environment, connector, source |
 | `rowvioli apply --check` | Reads the definition and checks it. Writes nothing. Meant for a laptop and for the pipeline of a merge request. | definition |
 | `rowvioli apply` | Writes the definition into the target: one row per source and table, connections encrypted. Without a directory it takes `sources`, as `list` does. With `--init` it creates the schema `_rowvioli` first when it is missing. | definition, environment, `worker.pub` next to the directory (or `--key <file>`), target |
 | `rowvioli status [erp [dbo.Customers]]` | Prints the enabled tables with their target name, age, `late` (the age above `max_age`, empty while the promise is kept), due time, `kept` (the share of the last 30 days the mirror was within its `max_age`, from the view `_rowvioli.freshness`, empty for a table never published, for a role that cannot read that view (the `GRANT` that `init` printed) or for a target still at version 4), status and reason, progress or warning, from the view `_rowvioli.status`. Names narrow it the way `run` takes them. Exits 0 whenever it could print the state. With `--check` it prints only the tables that are `failed` or late, or have been due for longer than `--grace` (default `5m`, a whole number with s, m, h or d) without loading, and exits 1 if there are any; with none it prints nothing and exits 0. A loading table counts only when it is late. A name that names no enabled table exits 1 with a message, and `--grace` without `--check` is refused. An unreachable target exits 1 with the message on stderr. Example for cron, which starts with an empty environment, so `ROWVIOLI_TARGET_URL` is set in the crontab too: `ROWVIOLI_TARGET_URL=postgresql://etl@pg01/dwh`, then `*/10 * * * * rowvioli status --check`. A `failed` table breaks the check at once; `--grace` covers only a table that is due. | target |
@@ -22,6 +23,18 @@ A target that accepts the connection and does not answer, behind a paused host o
 `rowvioli --version` prints the version of the installed package.
 
 `list` takes the source from the definition when `--definition` is given or a `sources/` directory is here (an empty one too), and from the target otherwise. From a definition, this machine needs the connector, the source's secrets in the environment and a route to the source; where one is missing, run `list` on a worker's machine. From the target the connection is the one `apply` stored, decrypted with the private key, so the machine needs the connector and a route to the source but no checkout and no source secrets (the target address is there). A source is there once it has been applied, even with an empty `tables` block. A source removed from the definition keeps its row but not its connection, so `list` says that it is not in the definition any more.
+
+`read` names Arrow's types, from which the target's follow ([types](connectors.md#types)):
+
+```
+readings: 910 rows in 10 batches; the key (station, time) is unique
+  station  string
+  time     timestamp[s, tz=UTC]
+  temp     double  null in 19
+customers: failed: a key combination of ("name") occurs twice in the source: make it unique there, or give the table a key that identifies a row
+```
+
+A column that is `null in every row` may be one the source names otherwise. What only the target knows, `read` does not see: whether the rows fit the mirror that is there, and `max_delete_share`. It reads whole tables, so a large one takes as long as its run, and keeps the columns of its key in memory.
 
 Naming something means "this, now". `run` without a name means "whatever is due". `run` takes `--slots` too.
 
