@@ -1041,7 +1041,7 @@ What holds for the target as a whole has a file of its own, `rowvioli.toml` in t
 
 **Why.** Lineage tools draw which table feeds which. Whoever stands before a wrong number knows that already; they need the row and the change. rowvioli is the one place that has both: every row of the source and every change of it with the run that brought it, in the same database as the SQL above it. The theory is old (Cui and Widom 2000; Perm and ProvSQL built it into Postgres), but as an extension or a changed server, which nobody may install in a managed database, and without the time.
 
-Rewriting SQL has many cases, and a wrong lineage is worse than none. The proof turns a mistake of ours into a visible one. It found every mistake made while this was built: joins in parentheses, nulls in a comparison, the same table used twice.
+Rewriting SQL has many cases, and a wrong lineage is worse than none. The proof turns a mistake of ours into a visible one. While this was built it found joins in parentheses, nulls in a comparison, the same table used twice. It cannot find everything: SQL that we misread, such as `ONLY`, proves itself, so the answer is compared with the relation as well; and that nothing needed is left out where the row comes out all the same was tested by deleting rows, not shown to the user.
 
 **Price.** It costs what the query costs, several times. It follows the SQL of today, also into the past. sqlglot changes fast: the range is bounded, and the tests run the shapes against real Postgres.
 
