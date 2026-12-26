@@ -18,7 +18,9 @@ from typing import NamedTuple
 
 from sqlglot import exp
 
-PLACE = "_place"
+PLACE = "_rowvioli_place"
+# aggregates sqlglot knows only as functions; `makers` can be told of more
+AGGREGATES = frozenset(("json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "xmlagg", "range_agg", "mode"))
 
 
 class Unsupported(Exception):
@@ -31,7 +33,7 @@ class Use(NamedTuple):
     query: exp.Query   # the columns of the original and _place, a row for each maker, some more than once
 
 
-def makers(query, place, known=None, only=None):
+def makers(query, place, known=None, only=None, aggregates=AGGREGATES):
     """The uses of base tables in `query`, whose columns must name their tables (sqlglot's `qualify`), each with the
     query that gives the makers. A use whose rows make none, as in NOT EXISTS, is left out. `place(table)` gives the
     expression that identifies a row of a base table.
@@ -40,13 +42,14 @@ def makers(query, place, known=None, only=None):
     down to the tables as far as groups and windows let them, which makes the time one of the answer and not of the
     tables; the rows with other values are then not whole, so filter them out.
 
-    `only(table)` gives a condition on a base table where only the makers that meet it are asked for."""
+    `only(table)` gives a condition on a base table where only the makers that meet it are asked for. `aggregates` are
+    the names of aggregate functions sqlglot may not know."""
     known = {c: exp.null() if v is None else exp.Literal.string(str(v)) for c, v in (known or {}).items()}
     query = query.copy()
     tables = list(query.find_all(exp.Table))
     for n, table in enumerate(tables):
         table.meta["use"] = n
-    found = ((n, Follow(n, place, only).query(query, {}, known)) for n, t in enumerate(tables) if isinstance(t.this, exp.Identifier))
+    found = ((n, Follow(n, place, only, aggregates).query(query, {}, known)) for n, t in enumerate(tables) if isinstance(t.this, exp.Identifier))
     return [Use(n, bare(tables[n]), q) for n, q in found if q is not None]
 
 
@@ -76,8 +79,8 @@ def bare(table):
 class Follow:
     """Rewrites queries for one use of a table. Each method returns None where the use is not in reach."""
 
-    def __init__(self, use, place, only=None):
-        self.use, self.place, self.only, self.n = use, place, only, 0
+    def __init__(self, use, place, only, aggregates):
+        self.use, self.place, self.only, self.aggregates, self.n = use, place, only, aggregates, 0
 
     def fresh(self, prefix):
         self.n += 1
@@ -112,9 +115,9 @@ class Follow:
             whole = q.copy()
             for k in ("order", "limit", "offset", "fetch"):
                 whole.set(k, None)
-            return self.beside(q, self.query(whole, ctes, known), whole)
-        if isinstance(q, exp.Union):
-            return self.typed(q, [(self.query(side, ctes, of(side, q, known)), side) for side in (q.left, q.right)])
+            return self.beside(q, self.query(whole, ctes, {} if q.args.get("offset") else known), whole)
+        if isinstance(q, exp.Union):  # a chain of them at once: one by one takes the square of its length
+            return self.typed(q, [(self.query(side, ctes, of(side, q, known)), side) for side in chain(q)])
         if isinstance(q, (exp.Except, exp.Intersect)):  # the rows of EXCEPT are made by its left side alone
             return united([self.beside(q, self.query(side, ctes, of(side, q, known)), side)
                            for side in (q.left, q.right)[:2 if isinstance(q, exp.Intersect) else 1]])
@@ -157,11 +160,23 @@ class Follow:
             return [n for n in q.find_all(*kinds) if n.parent_select is q]
         group, distinct, windows = q.args.get("group"), q.args.get("distinct"), own(exp.Window)
         in_window = {id(f) for w in windows for f in over(w)}
-        aggregates = [a for a in own(exp.AggFunc, exp.Grouping) if id(a) not in in_window]
+        aggregates = [a for a in own(exp.AggFunc, exp.Grouping, exp.Anonymous) if id(a) not in in_window and (
+            not isinstance(a, exp.Anonymous) or a.name.lower() in self.aggregates)]
         aggregated = bool(group or aggregates or q.args.get("having"))
         if aggregated and windows:
             return self.select(split(q, aggregates), ctes, known)
         on = distinct.args.get("on") if distinct else None
+        limited = any(q.args.get(k) for k in ("limit", "offset", "fetch"))
+        if limited and distinct and (aggregated or windows):  # what is added to the original would be distinct too
+            whole = q.copy()
+            for k in ("limit", "offset", "fetch"):
+                whole.set(k, None)
+            return self.beside(q, self.query(whole, ctes, {} if q.args.get("offset") else known), whole)
+        # Postgres takes the name of a table for its whole row, which here would have the place in it
+        parts = {s.alias_or_name for s in sources(q)}
+        for c in own(exp.Column, exp.TableColumn):
+            if isinstance(c.this, exp.Star) or c.name in parts and not (isinstance(c, exp.Column) and c.table):
+                raise Unsupported(f"a whole row, {c.table if isinstance(c.this, exp.Star) else c.name}")
 
         # what a row has in common with its makers: pairs of an expression over the row and one over the maker, and for
         # each window on its own
@@ -175,15 +190,17 @@ class Follow:
             shared = [[(e, e) for e in (at(q, e) for e in (on.expressions if isinstance(on, exp.Tuple) else [on]))]]
         elif q.args.get("offset"):  # what it skips counts too
             shared = [[]]
-        elif any(q.args.get(k) for k in ("limit", "fetch")):
-            shared = [[(e.unalias(), e.unalias()) for e in q.expressions]]
+        elif limited:  # as text: both sides compute it of the same row, and json has no equality
+            row = exp.cast(record([e.unalias() for e in q.expressions]), "text")
+            shared = [[(row, row)]]
         else:
             shared = None
 
         out, given = [], {e.alias_or_name: e.unalias() for e in q.expressions}
         for keys in [None] if shared is None else shared:
             # a known value holds for the makers too where the column is one they have in common
-            mine = {k.sql("postgres") for k, its in keys or [] if k is its}
+            mine = {k.sql("postgres") for k, its in keys or [] if k is its} if not limited or q.args.get("offset") else {
+                e.sql("postgres") for e in given.values()}
             same = [(e, known[n]) for n, e in given.items() if n in known and (
                 keys is None or e.sql("postgres") in mine and not sets(group))]
             for plain, place in self.parts(q, ctes, same):
@@ -248,9 +265,15 @@ class Follow:
                 variant = plain.copy()
                 sources(variant)[i].replace(new)
                 yield variant, column(alias, PLACE)
-        for node in [n for n in q.find_all(exp.Subquery, exp.Exists, exp.In, exp.Any, exp.All) if n.parent_select is q]:
+        for node in [n for n in q.find_all(exp.Query) if n.parent_select is q]:
+            if not isinstance(node, exp.Subquery) and not isinstance(node.parent, (
+                    exp.Subquery, exp.Exists, exp.In, exp.Any, exp.All, exp.Array, exp.SetOperation, exp.CTE, exp.Lateral)):
+                raise Unsupported(f"a subquery in {type(node.parent).__name__.upper()}")
+        for node in [n for n in q.find_all(exp.Subquery, exp.Exists, exp.In, exp.Any, exp.All, exp.Array)
+                     if n.parent_select is q]:
             tested = isinstance(node, (exp.Exists, exp.In, exp.Any, exp.All))
-            inner = node.args.get("query") if isinstance(node, exp.In) else node.this
+            inner = node.args.get("query") if isinstance(node, exp.In) else node.this if not isinstance(
+                node, exp.Array) else node.expressions[0] if node.expressions else None
             inner = inner.unnest() if tested and isinstance(inner, exp.Subquery) else inner
             if not isinstance(inner, exp.Query) or isinstance(node.parent, (
                     exp.From, exp.Join, exp.Lateral, exp.Subquery, exp.Exists, exp.In, exp.Any, exp.All)):
@@ -269,6 +292,15 @@ class Follow:
             variant.append("joins", exp.Join(this=exp.Lateral(
                 this=plus.subquery(), alias=exp.TableAlias(this=name(a))), on=on))
             yield variant, column(a, PLACE)
+
+
+def chain(q):
+    """The sides of a chain of unions. One with a WITH or a LIMIT of its own is a side."""
+    # shortcut: by recursion, when a union has a thousand sides walk it in a loop
+    inner = q.unnest() if isinstance(q, exp.Subquery) else q
+    if isinstance(inner, exp.Union) and not any(inner.args.get(k) for k in ("with_", "limit", "offset", "fetch")):
+        return chain(inner.left) + chain(inner.right)
+    return [q]
 
 
 def of(side, q, known):

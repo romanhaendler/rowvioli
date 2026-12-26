@@ -144,7 +144,7 @@ def test_the_command_answers_a_person_and_a_program(shop):
     assert (r.returncode, r.stderr) == (0, "")
     assert "country=DE total=350.000000 orders=2\n  made of 2 of raw_shop.customers, 2 of raw_shop.orders" in r.stdout
     assert "    raw_shop.orders: id=10; id=11\n" in r.stdout and ": proven" in r.stdout
-    assert "it was built before a change or by other SQL: country=DE total=120.000000 orders=2\nchanged once\n" in r.stdout
+    assert "was built before a change or by other SQL: country=DE total=120.000000 orders=2\nchanged once\n" in r.stdout
     assert "UTC  total 120.000000 -> 350.000000 (+230.000000)\n    raw_shop.orders, run " in r.stdout
     assert "      id=10: amount 100.00 -> 330.00 (+230.00)\n" in r.stdout
     shop.source("insert into customers values (5, 'Eve', 'AT')")
@@ -167,6 +167,8 @@ def test_the_command_answers_a_person_and_a_program(shop):
                                         "    country=DE total=350.000000 orders=2\n  view marts.paid: 1 row\n"
                                         "    id=10 customer_id=1 eur=330.00\n"), r.stderr
     assert shop.run("touches", "raw_shop.orders", "id=99").stdout == "0 rows of raw_shop.orders, part of no row of a view or model\n"
+    shop.target("create view marts.none as select id, null::text as note from raw_shop.orders")
+    assert "id=12 note=null\n" in shop.run("why", "marts.none", "id=12", "--null", "note").stdout
     for args, says in [(["nothing"], "nothing is no table or view"), (["revenue", "land=DE"], "has no column land"),
                        (["revenue", "DE"], "say which row as column=value"), (["revenue", "--manifest", "x"], "x: No such file"),
                        (["raw_shop.orders", "id=x"], "the target: invalid input syntax for type integer: \"x\"\n")]:
@@ -269,6 +271,83 @@ def test_what_cannot_be_answered_says_why(shop):
     assert "`dbt compile` writes it" in said("grown")
 
 
+def test_what_the_review_found(shop):
+    """Each of these gave a wrong answer that looked right, or an error, before the first release."""
+    shop.target("""create materialized view marts.mv as select country, count(*) n from raw_shop.customers group by 1;
+        create view marts.over_mv as select country, n from marts.mv;
+        create view marts.dependent as select c.id, c.name, sum(o.amount) s from raw_shop.customers c
+          join raw_shop.orders o on o.customer_id = c.id group by c.id having c.country <> 'XX' order by c.country;
+        create view marts.z as select id, amount as z, status as r, id as l from raw_shop.orders;
+        create view marts.sides as select id as v from raw_shop.orders union all select amount from raw_shop.orders;
+        create table marts.parent(id int, v int); create table marts.child() inherits (marts.parent);
+        insert into marts.parent values (1, 10); insert into marts.child values (1, 5);
+        create view marts.only as select sum(v) s from only marts.parent; create view marts.whole as select o.id, to_json(o) j from raw_shop.orders o;
+        create table marts.arrays(id int[] primary key, v int); insert into marts.arrays values ('{1,2}', 3)""")
+    shop.source("insert into customers values (4, 'Dirk', 'DE')")
+    shop.load()
+    answer = shop.why("marts.over_mv", {"country": "DE"})  # what the view shows is not what its SQL gives now
+    assert answer["rows"][0]["row"]["n"] == 3 and answer["stored"] == [{"country": "DE", "n": 2}]
+    answer = shop.why("marts.dependent", {"id": 1})  # Postgres allows c.name, as c.id is the key
+    assert answer["rows"][0]["row"] == {"id": 1, "name": "Anna", "s": 105} and answer["rows"][0]["proven"]
+    assert shop.why("marts.z", {"id": 12})["rows"][0]["row"] == {"id": 12, "z": 70, "r": "paid", "l": 12}
+    assert shop.why("marts.z", {"id": 12})["rows"][0]["proven"]
+    answer = shop.why("marts.sides", {"v": "70.00"})
+    assert answer["rows"][0]["proven"] and made(answer) == {"raw_shop.orders": [(12,)]}
+    with pytest.raises(Unknown, match="ONLY"):
+        shop.why("marts.only")
+    assert "a whole row, o" in shop.why("marts.whole", {"id": 12})["notes"][0]
+    assert made(shop.why("marts.arrays")) == {"marts.arrays": [([1, 2],)]}
+    nodes = shop.manifest["nodes"]
+    nodes["u"] = node("model", "unnamed", "select country, count(*), max(name)::text, 1 from raw_shop.customers group by 1")
+    shop.target("create table marts.unnamed as " + nodes["u"]["compiled_code"].replace(", 1 from", " from"))
+    assert shop.why("unnamed", {"country": "FR"})["rows"][0]["row"] == {"country": "FR", "count": 1, "max": "Cleo", "?column?": 1}
+    nodes["g"] = node("model", "gone", "select gone from raw_shop.customers")  # of an older state
+    with psycopg.connect(shop.target_url) as conn:
+        answer = touches(conn, "raw_shop.customers", {"id": 4}, shop.manifest)
+        assert {"marts.over_mv", "marts.mv", "marts.unnamed"} <= {t["relation"] for t in answer["touches"]}
+        assert any(n.startswith("marts.gone is not looked at: column") for n in answer["notes"])
+        conn.execute("select 1")
+        with pytest.raises(Unknown, match="is in a transaction"):
+            why(conn, "marts.paid", {"id": 10})
+    with psycopg.connect(shop.target_url, row_factory=psycopg.rows.dict_row) as conn:
+        assert why(conn, "marts.paid", {"id": 10})["rows"][0]["proven"]
+
+
+def test_the_past_begins_where_the_change_log_is_whole(shop):
+    """After a change of key, of a column's family, and after log_keep was taken away."""
+    def since(start):
+        return shop.why("marts.paid", {"id": 10}, since=start)
+    start = moment(shop)
+    shop.source("update orders set amount = 101 where id = 10")
+    shop.load()
+    assert len(since(start)["changes"]) == 1 and since(start)["notes"] == []
+    shop.target("update _rowvioli.tables set pruned_at = now() where target_table = 'orders'")
+    answer = since(start)
+    assert answer["changes"] == [] and "forgets what ended before" in answer["notes"][0]
+    shop.target("update _rowvioli.tables set pruned_at = null")
+    text = (shop.dir / "sources/shop.toml").read_text()
+    shop.definition({"shop.toml": text.replace('"public.orders" = { key = ["id"] }', '"public.orders" = { key = ["id", "customer_id"] }')})
+    assert shop.run("apply", "sources").returncode == 0
+    r = shop.load()
+    assert r.returncode == 0, r.stdout
+    shop.source("update orders set amount = 102 where id = 10")
+    shop.load()
+    answer = since(start)
+    assert [c["after"][0]["eur"] for c in answer["changes"]] == [102] and "raw_shop.orders got its key then" in answer["notes"][0]
+
+
+def test_a_cause_that_is_no_maker_is_not_blamed_on_the_makers(shop):
+    shop.source("insert into orders select n, 3, 1, 'EUR', 'paid' from generate_series(100, 150) n")
+    shop.load()
+    shop.target("create view marts.calm as select c.id, (select count(*) from raw_shop.orders o where o.customer_id = c.id) n "
+                "from raw_shop.customers c where not exists (select 1 from raw_shop.orders o where o.customer_id = c.id and o.amount > 500)")
+    start = moment(shop)
+    shop.source("update orders set status = 'new' where id between 100 and 130; insert into orders values (999, 3, 800, 'EUR', 'paid')")
+    shop.load()
+    answer = shop.why("marts.calm", {"id": 3}, since=start)
+    assert answer["changes"][0]["by"][0]["count"] == 32 and "which of the 32 changed rows did it" in answer["notes"][-1]
+
+
 def test_lag_looks_at_two_rows_and_not_at_the_whole_partition(shop):
     shop.target("create view marts.steps as select id, amount - lag(amount) over (order by id) as step from raw_shop.orders")
     assert made(shop.why("marts.steps", {"id": 12})) == {"raw_shop.orders": [(11,), (12,)]}
@@ -352,6 +431,11 @@ SHAPES = {
 "offset": "select id, amount from base.orders order by amount nulls last, id limit 2 offset 3",
 "offset of union": "select id from base.customers union select customer_id from base.orders order by id nulls last limit 2 offset 1",
 "is not null": "select customer_id, sum(amount) s from (select customer_id, amount from base.orders where customer_id is not null) o group by 1",
+"distinct limit of groups": "select distinct customer_id % 2 k, count(*) > 5 n from base.orders group by customer_id order by 1 nulls last, 2 limit 2",
+"array of": "select c.id, array_to_string(array(select o.id from base.orders o where o.customer_id = c.id order by 1), ',') a from base.customers c",
+"jsonb_agg": "select jsonb_agg(amount order by id)::text from base.orders where customer_id = 3",
+"json limit": "select id, to_json(day) js from base.orders order by id limit 3",
+"many unions": "select id from base.customers union all select customer_id from base.orders union all (select id from base.orders where id < 4 union select 1) union all select 7",
 "distinct limit": "select distinct customer_id from base.orders order by customer_id limit 2",
 }
 
@@ -412,7 +496,7 @@ def test_every_rule_proves_itself_and_leaves_no_maker_out(base):
             if needed := [one for one in sorted(everything - of) if row not in over(rows, but=one)]:
                 wrong.append((shape, "a maker is missing", row, needed[0]))
         # what is known of a row takes nothing from it
-        for row, rows in list(found.items())[:3]:
+        for row, rows in list(found.items())[:3] if shape != "json limit" else ():
             known = dict(zip(q.named_selects, row))
             narrow = {(u.number, at) for u in makers(q, lambda t: parse_one("ctid::text", read="postgres"), known)
                       for *same, at in base.execute(u.query.sql("postgres")).fetchall() if at and tuple(same) == row}

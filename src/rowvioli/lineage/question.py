@@ -16,9 +16,11 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.schema import MappingSchema
 
-from .makers import PLACE, Unsupported, makers, name
+from .makers import PLACE, Unsupported, makers, name, sets
 
 SHOWN = 20    # changed rows of one change that are listed, and tried alone
+MATCHED = 1000  # rows that may match in the past
+KEYS = 100_000  # makers of one table that are listed; the count has them all
 ROWS = 10     # rows explained at once; more are refused, each has its own makers and past
 MOMENTS = 200  # publishes looked at, the newest
 
@@ -28,6 +30,10 @@ RELATION = """SELECT jsonb_build_object('schema', n.nspname, 'name', c.relname, 
                 FROM pg_attribute WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped),
   'key', (SELECT jsonb_agg(a.attname ORDER BY k.n) FROM pg_index i, unnest(i.indkey::int2[]) WITH ORDINALITY k(attnum, n),
                  pg_attribute a WHERE i.indrelid = c.oid AND i.indisprimary AND a.attrelid = c.oid AND a.attnum = k.attnum),
+  'above', (SELECT jsonb_agg(inhparent::regclass::text) FROM pg_inherits WHERE inhrelid = c.oid),
+  'comments', (SELECT jsonb_object_agg(attname, col_description(attrelid, attnum)) FROM pg_attribute WHERE attnum > 0
+                AND col_description(attrelid, attnum) IS NOT NULL
+                AND attrelid = to_regclass(format('%I.%I', n.nspname, c.relname || '__log'))),
   'logged', (SELECT jsonb_agg(attname) FROM pg_attribute WHERE attnum > 0 AND NOT attisdropped
                 AND attrelid = to_regclass(format('%I.%I', n.nspname, c.relname || '__history'))
                 AND to_regclass(format('%I.%I', n.nspname, c.relname || '__log')) IS NOT NULL))::text
@@ -41,7 +47,8 @@ class Unknown(Exception):
 def why(connection, relation, where=None, since=None, manifest=None):
     """The answer as a dict that json can write (docs/lineage.md has its form).
 
-    `connection` is any DB-API connection to the database (psycopg, ADBC) that is in no transaction of its own.
+    `connection` is any DB-API connection to the database (psycopg, ADBC with autocommit) that is in no transaction: it
+    would be ended.
     `relation` is a table or view, `schema.name`, or the name of a model or test in `manifest`, the dict read from dbt's
     target/manifest.json. `where` picks the row, {column: value}. `since`, a moment as Postgres reads one, or a time
     ago such as 7d, asks for the changes from then on."""
@@ -59,7 +66,12 @@ def touches(connection, table, where, manifest=None):
 @contextlib.contextmanager
 def asked(connection, manifest):
     """A Question in a read-only transaction of its own."""
+    if getattr(getattr(connection, "info", None), "transaction_status", 0):  # psycopg's; ours would end it, unsaved
+        raise Unknown("the connection is in a transaction, which the question would end: commit it, or give another")
     with connection.cursor() as cursor:
+        if hasattr(cursor, "row_factory"):  # psycopg's: dicts would lose columns of one name
+            from psycopg.rows import tuple_row
+            cursor.row_factory = tuple_row
         def ask(query):
             cursor.execute(query)
             return cursor.fetchall()
@@ -77,11 +89,17 @@ def asked(connection, manifest):
             cursor.execute("ROLLBACK")
 
 
+class Refused(Exception):
+    """What the database said to a step that can be left out."""
+
+
 class Question:
     def __init__(self, ask, execute, manifest):
         self.ask, self.execute = ask, execute
         self.relations, self.leaves, self.models, self.notes = {}, {}, {}, []
         nodes = [n for n in (manifest or {}).get("nodes", {}).values() if n["resource_type"] in ("model", "test")]
+        self.snapshots = [n["name"] for n in (manifest or {}).get("nodes", {}).values() if n["resource_type"] == "snapshot"]
+        self.aggregates = frozenset(name for name, in ask("SELECT DISTINCT proname FROM pg_proc WHERE prokind = 'a'"))
         self.named = {}
         for n in nodes:
             self.named.setdefault(n["name"], []).append(n)
@@ -106,20 +124,21 @@ class Question:
         return self.relations[text]
 
     def start(self, text):
-        """(the query that gives what `text` names, the table it is stored in or None)."""
-        nodes = self.named.get(text, [])
+        """(the query that gives what `text` names, what the database has of it: a relation, a test's SQL or None)."""
+        nodes = self.named.get(text) or [n for (s, t), n in self.built.items() if f"{s}.{t}" == text]
         if len(nodes) > 1:
             raise Unknown(f"{text} is the name of {len(nodes)} nodes of the dbt project: give schema.table")
         if nodes and nodes[0]["resource_type"] == "test":
-            return parse(compiled(nodes[0]), text), None
+            return parse(compiled(nodes[0]), text), compiled(nodes[0]).strip().rstrip(";")
         if nodes:
-            text = f"{quote(nodes[0]['schema'])}.{quote(nodes[0].get('alias') or text)}"
+            text = quoted({"schema": nodes[0]["schema"], "name": nodes[0].get("alias") or nodes[0]["name"]})
         if (r := self.relation(text)) is None and nodes:  # ephemeral, or not built yet
             return parse(compiled(nodes[0]), text), None
         if r is None:
             raise Unknown(f"{text} is no table or view that this role sees, and no model or test "
                           + ("of the dbt project" if self.named else "is known without dbt's manifest.json"))
-        return exp.select("*").from_(exp.to_table(quoted(r), dialect="postgres")), r if r["kind"] != "v" else None
+        return (parse(r["sql"], text) if "sql" in r else exp.select("*").from_(exp.to_table(quoted(r), dialect="postgres")),
+                f"SELECT * FROM {quoted(r)}" if "sql" in r else None)
 
     def together(self, query):
         """`query` with its tables looked up: those with a definition are put into WITH, in the order they need each
@@ -127,10 +146,13 @@ class Question:
         ready, path = [], []
 
         def need(q):
+            unnamed(q)
             tables = [node for scope in traverse_scope(q) for node, source in scope.selected_sources.values()
                       if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)]
             found = []
             for node in tables:
+                if node.args.get("only") or node.args.get("sample") or isinstance(node.parent, exp.TableSample):
+                    raise Unknown(f"the SQL reads a part of {node.name} by ONLY or TABLESAMPLE, which is not followed")
                 text = exp.Table(**{k: node.args[k].copy() for k in ("this", "db", "catalog") if node.args.get(k)}
                                  ).sql("postgres")
                 if (r := self.relation(text)) is None:
@@ -149,7 +171,8 @@ class Question:
                 if not node.db:
                     continue
                 full = f"{node.db}.{node.name}"
-                r = next(r for s, n, r in found if (s, n) == (node.db, node.name))
+                if (r := next((r for s, n, r in found if (s, n) == (node.db, node.name)), None)) is None:
+                    raise Unknown(f"{full} is read in a way that is not followed, such as (a join b) as c")
                 if "sql" not in r:
                     self.leaves[full] = r
                 elif full in path:
@@ -161,14 +184,32 @@ class Question:
                     path.pop()
                 node.set("this", name(full))
                 node.set("db", None)
+            for select in q.find_all(exp.Select):
+                self.dependent(select)
             return q
         q = need(query)
         # `ready` appends a definition after those it needs
         own = q.args.get("with_")
         q.set("with_", exp.With(expressions=[
             exp.CTE(this=body, alias=exp.TableAlias(this=name(n)), materialized=False) for n, body in ready
-        ] + (own.expressions if own else [])) if ready or own else None)
+        ] + (own.expressions if own else []), recursive=own and own.args.get("recursive")) if ready or own else None)
         return q
+
+    def dependent(self, select):
+        """Adds to a GROUP BY that has the primary key of a leaf the leaf's other columns the SELECT uses. Postgres
+        allows them without, but not of the leaf in a WITH, which has no key."""
+        if not (group := select.args.get("group")) or sets(group):
+            return
+        by = {(c.table, c.name) for c in group.expressions if isinstance(c, exp.Column)}
+        for t in select.find_all(exp.Table):
+            leaf, alias = self.leaves.get(t.name), t.alias_or_name
+            if t.parent_select is not select or not leaf or not leaf["key"] or not {(alias, k) for k in leaf["key"]} <= by:
+                continue
+            for part in [*select.expressions, *(select.args.get(k) for k in ("having", "order"))]:
+                for c in part.find_all(exp.Column) if part else ():
+                    if c.table == alias and (alias, c.name) not in by and c.name in dict(leaf["columns"]):
+                        by.add((alias, c.name))
+                        group.append("expressions", exp.column(name(c.name), table=name(alias)))
 
     # the query over other contents of the leaves
 
@@ -181,7 +222,8 @@ class Question:
         q.set("with_", None)
         rest = ", ".join(c.sql("postgres") for c in own.expressions) if own else ""
         both = ", ".join(filter(None, [leaves, rest]))
-        return (f"WITH {both} " if both else "") + q.sql("postgres")
+        recursive = "RECURSIVE " if own and own.args.get("recursive") else ""
+        return (f"WITH {recursive}{both} " if both else "") + q.sql("postgres")
 
     def table(self, leaf):
         r = self.leaves[leaf]
@@ -199,7 +241,7 @@ class Question:
         the index."""
         r = self.leaves[leaf]
         types = dict(map(tuple, r["columns"]))
-        if not r["key"]:
+        if not r["key"] or any(types[k].endswith("]") or types[k] == "jsonb" for k in r["key"]):  # ->> writes them otherwise
             return f"{self.place(leaf, 't')} IN (SELECT {PLACE} FROM {found})"
         return "({}) IN (SELECT {} FROM {})".format(
             ", ".join(f"t.{quote(k)}" for k in r["key"]),
@@ -214,7 +256,7 @@ class Question:
         """The rows asked for as `row`, once for each maker from one use of a table, its `_place`, which an outer
         join leaves null."""
         columns = ", ".join(f"z.{quote(c)}" for c in self.columns)
-        return (f"SELECT DISTINCT (SELECT to_json(r) FROM (SELECT {columns}) r)::text AS row, z.{PLACE} FROM "
+        return (f"SELECT DISTINCT (SELECT to_json(r.*) FROM (SELECT {columns}) r)::text AS row, z.{PLACE} FROM "
                 f"({self.whole(use.query, contents)}) z {self.cond}")
 
     def places_of(self, leaf, contents):
@@ -225,11 +267,11 @@ class Question:
     # the answer
 
     def answer(self, relation, where, since):
-        query, table = self.start(relation)
+        query, shown = self.start(relation)
         try:
             self.query = self.together(query)
         except SqlglotError as e:
-            raise Unknown(f"the SQL behind {relation} cannot be read: {str(e).splitlines()[0]}") from None
+            raise Unknown(f"the SQL behind {relation} cannot be read: {short(e)}") from None
         columns = self.query.named_selects
         if gone := [c for c in where if c not in columns]:
             raise Unknown(f"{relation} has no column {', '.join(gone)}; it has {', '.join(columns)}")
@@ -239,26 +281,72 @@ class Question:
         now = sorted(self.rows(limit=ROWS + 1))
         if len(now) > ROWS:
             raise Unknown(f"more than {ROWS} rows of {relation} match: pick with column=value, the first is {now[0]}")
-        made = self.made_of()
-        out = {"relation": relation, "where": where, "rows": [{"row": loads(row), **made(row)} for row in now]}
-        if table and "sql" in table:
-            stored = {r for r, in self.ask(f"SELECT DISTINCT {ROW} FROM {quoted(table)} z {self.cond} LIMIT {ROWS + 1}")}
-            stored, true = [loads(r) for r in sorted(stored)], [r["row"] for r in out["rows"]]
-            if any(r not in true for r in stored) or any(r not in stored for r in true):
-                out["stored"] = [r for r in stored if r not in true]  # built before the last change below it, or by another SQL
+        self.uses = self.followed(where)
+        out = {"relation": relation, "where": where, "rows": []}
+        for row in now:
+            out["rows"].append({"row": loads(row), **self.made_of(row)})
+        if shown:
+            self.compare(relation, shown, out)
         if since is not None:
             out["changes"] = self.changes(set(now), since)
         return {**out, "notes": self.notes}
 
-    def made_of(self):
-        """A function that gives for a row its makers and whether they prove it."""
+    def compare(self, relation, shown, out):
+        """What the database itself says of the rows. The proof cannot see where we misread the SQL, this does; and a
+        table on the way may have been built before a change below it."""
         try:
-            self.uses = makers(self.query, lambda t: parse_one(self.place(t.name), read="postgres"), self.where)
+            with self.tried():
+                there = [loads(r) for r, in self.ask(f"SELECT DISTINCT {ROW} FROM ({shown}\n) z {self.cond} LIMIT {ROWS + 1}")]
+        except Refused as e:
+            self.notes.append(f"{relation} itself cannot be compared: {e}")
+            return
+        true = [r["row"] for r in out["rows"]]
+        if any(r not in true for r in there) or any(r not in there for r in true):
+            out["stored"] = [r for r in there if r not in true]
+
+    @contextlib.contextmanager
+    def tried(self):
+        """A step whose failure in the database leaves the transaction as it was, and raises Refused."""
+        self.execute("SAVEPOINT tried")
+        try:
+            yield
+        except (Unknown, Unsupported, SqlglotError):
+            self.execute("ROLLBACK TO SAVEPOINT tried")
+            raise
+        except Exception as e:  # of any driver
+            self.execute("ROLLBACK TO SAVEPOINT tried")  # which fails, and says so, where the connection is lost
+            raise Refused(short(e)) from None
+        self.execute("RELEASE SAVEPOINT tried")
+
+    def followed(self, known):
+        """The uses of the leaves with the queries for their makers, None where a rule is missing."""
+        try:
+            return makers(self.query, self.place_of, known, aggregates=self.aggregates)
         except Unsupported as e:
-            self.uses = []
-            self.notes.append(f"the rows it was made from cannot be told: no rule for {e}")
-            return lambda row: {"proven": False, "made_of": None}
-        # the proof: the same query, where each use of a table has the makers of that use and no other row
+            return self.untold(f"no rule for {e}")
+
+    def untold(self, why):
+        self.notes.append(f"the rows it was made from cannot be told: {why}")
+
+    def made_of(self, row):
+        """The makers of a row, and whether they prove it."""
+        for last in (False, True):
+            if self.uses is None:
+                break
+            try:
+                with self.tried():
+                    return self.proof(row)
+            except Refused as e:
+                # a value asked for may not fit where it is taken to, as 37.5 not the integer side of a union
+                self.uses = self.untold(str(e)) if last else self.followed({})
+        return {"proven": False, "made_of": None}
+
+    def place_of(self, table):
+        return parse_one(self.place(table.name), read="postgres")
+
+    def proof(self, row):
+        # the same query, where each use of a table has the makers of that use and no other row; each row on its own,
+        # as among the makers of another a missing one would go unseen
         alone, contents = self.query.copy(), {}
         followed = {u.number for u in self.uses}
         for n, t in enumerate(list(alone.find_all(exp.Table))):
@@ -267,24 +355,22 @@ class Question:
                 t.set("this", name(own))
                 contents[own] = f"SELECT * FROM ({self.table(leaf)}) t WHERE " + (
                     self.among(leaf, f"_made{n}") if n in followed else "false")
-        proof = f"SELECT {ROW} AS row FROM ({self.whole(alone, contents)}) z {self.cond}"
-
-        def made(row):  # each on its own: among the makers of another row a missing one would go unseen
-            found = "".join(f"_made{u.number} AS MATERIALIZED (SELECT * FROM ({self.found(u)}) f WHERE row = {literal(row)} "
-                            f"AND {PLACE} IS NOT NULL), " for u in self.uses)
-            by_leaf, proven = {}, False
-            for leaf, place in self.ask(f"WITH {found} _proof AS MATERIALIZED ({proof}) SELECT DISTINCT NULL, NULL FROM "
-                                        f"_proof WHERE row = {literal(row)}" + "".join(
-                                            f" UNION ALL SELECT {literal(u.table.name)}, {PLACE}::text FROM _made{u.number}"
-                                            for u in self.uses)):
-                if leaf is None:
-                    proven = True
-                else:
-                    by_leaf.setdefault(leaf, set()).add(place)
-            return {"proven": proven, "made_of": [
-                {"table": leaf, "count": len(places), "rows": [loads(p) for p in sorted(places)]}
-                for leaf, places in sorted(by_leaf.items())]}
-        return made
+        found = "".join(f"_made{u.number} AS MATERIALIZED (SELECT * FROM ({self.found(u)}) f WHERE row = {literal(row)} "
+                        f"AND {PLACE} IS NOT NULL), " for u in self.uses)
+        places = " UNION ".join(f"SELECT {literal(u.table.name)} AS leaf, {PLACE}::text AS place FROM _made{u.number}"
+                                for u in self.uses) or "SELECT NULL::text AS leaf, NULL::text AS place WHERE false"
+        by_leaf, proven = {}, False
+        for leaf, place, count in self.ask(
+                f"WITH {found} _proof AS MATERIALIZED (SELECT {ROW} AS row FROM ({self.whole(alone, contents)}) z {self.cond}) "
+                f"SELECT DISTINCT NULL, NULL, 0::bigint FROM _proof WHERE row = {literal(row)} UNION ALL "
+                "SELECT leaf, place, count FROM (SELECT leaf, place, count(*) OVER (PARTITION BY leaf) AS count, "
+                f"row_number() OVER (PARTITION BY leaf ORDER BY place) AS n FROM ({places}) p) q WHERE n <= {KEYS}"):
+            if leaf is None:
+                proven = True
+            else:
+                by_leaf.setdefault(leaf, (count, []))[1].append(loads(place))
+        return {"proven": proven, "made_of": [{"table": leaf, "count": count, "rows": rows}
+                                              for leaf, (count, rows) in sorted(by_leaf.items())]}
 
     # the other way round
 
@@ -301,22 +387,27 @@ class Question:
             raise Unknown("say which row as column=value")
         [(count,)] = self.ask(f"SELECT count(*) FROM {quoted(leaf)} WHERE {cond}")
         out = []
+        if leaf["above"]:
+            self.notes.append(f"{full} is a partition or child of {', '.join(leaf['above'])}: what is made from that is "
+                              "found by asking about it")
+        if self.snapshots:
+            self.notes.append(f"dbt's snapshots are not looked at: {', '.join(self.snapshots)}")
         for kind, text, query in self.above(quoted(leaf)):
             self.leaves, self.cond = {}, ""
             try:
-                self.query = self.together(query() if callable(query) else query)
-                if full not in self.leaves:
-                    continue
-                uses = makers(self.query, lambda t: parse_one(self.place(t.name), read="postgres"),
-                              only=lambda t: parse_one(cond if t.name == full else "false", read="postgres"))
-            except (Unknown, Unsupported, SqlglotError) as e:
-                self.notes.append(f"{text} is not looked at: " + ("no rule for " if isinstance(e, Unsupported) else "")
-                                  + str(e).splitlines()[0])
+                with self.tried():
+                    self.query = self.together(query() if callable(query) else query)
+                    if full not in self.leaves:
+                        continue
+                    self.columns = self.query.named_selects
+                    uses = makers(self.query, self.place_of, aggregates=self.aggregates, only=lambda t: parse_one(
+                        cond if t.name == full else "false", read="postgres"))
+                    if rows := [u for u in uses if u.table.name == full]:
+                        rows = self.ask(f"SELECT row, count(*) OVER () FROM ({' UNION '.join(map(self.touched_by, rows))}) t "
+                                        f"ORDER BY 1 LIMIT {ROWS}")
+            except (Unknown, Unsupported, SqlglotError, Refused) as e:
+                self.notes.append(f"{text} is not looked at: " + ("no rule for " if isinstance(e, Unsupported) else "") + short(e))
                 continue
-            self.columns = self.query.named_selects
-            if rows := [u for u in uses if u.table.name == full]:
-                rows = self.ask(f"SELECT row, count(*) OVER () FROM ({' UNION '.join(self.touched_by(u) for u in rows)}) t "
-                                f"ORDER BY 1 LIMIT {ROWS}")
             if rows:
                 out.append({"relation": text, "kind": kind, "count": rows[0][1], "rows": [loads(r) for r, _ in rows]})
         return {"table": table, "where": where, "count": count, "touches": out, "notes": self.notes}
@@ -346,8 +437,8 @@ class Question:
 
     def changes(self, now, since):
         """The publishes since `since` that changed the rows asked for, newest first."""
-        ago = re.fullmatch(r"\d+ ?(s|m|min|h|d|w)", str(since))
-        ago = f"now() - {literal(re.sub(r'm$', 'min', str(since)))}::interval" if ago else f"{literal(since)}::timestamptz"
+        ago = re.fullmatch(r"(\d+) ?([a-z]+)", str(since))  # 7d, 7 days
+        ago = f"now() - '{ago[1]} {'min' if ago[2] == 'm' else ago[2]}'::interval" if ago else f"{literal(since)}::timestamptz"
         [(start,)] = self.ask(f"SELECT {MOMENT.format(ago)}")
         self.logs = {n: r for n, r in self.leaves.items() if r["logged"] and r["key"]}
         if silent := sorted(set(self.leaves) - set(self.logs)):
@@ -357,6 +448,7 @@ class Question:
         begins = [(first, n, "has its first row then") for n in self.logs for first, in self.ask(
             f"SELECT {MOMENT.format('min(_loaded_at)')} FROM {self.log(n)}") if first]
         begins += [(first, n, "forgets what ended before (log_keep)") for n, first in self.forgotten().items()]
+        begins += [(first, n, does) for n in self.logs for first, does in self.broken(n)]
         if begins and max(begins)[0] > start:
             start, n, does = max(begins)
             self.notes.append(f"changes are known from {start} on: the change log of {n} {does}")
@@ -375,7 +467,10 @@ class Question:
                       for n, r in self.logs.items()}
         out, after = [], now
         for moment, before_it in zip(reversed(order), reversed([start, *order[:-1]])):
-            before = self.rows(self.state(before_it))
+            before = self.rows(self.state(before_it), MATCHED + 1)
+            if len(before) > MATCHED:
+                self.notes.append(f"more than {MATCHED} rows matched before {moment}: not looked at further back")
+                break
             if before != after:
                 out.append(self.change(moment, before_it, moments[moment], before, after))
             after = before
@@ -392,16 +487,41 @@ class Question:
                 self.notes.append("this role may not read _rowvioli.tables: where a table has log_keep, changes before "
                                   "it may be missing")
             return {}
-        return {n: first for s, t, first in self.ask(
-            f"SELECT target_schema, target_table, {MOMENT.format('now() - log_keep')} FROM _rowvioli.tables "
-            "WHERE log_keep IS NOT NULL") if (n := f"{s}.{t}") in self.logs}
+        out = {}
+        for schema, table, first in self.ask(
+                f"SELECT target_schema, target_table, {MOMENT.format('coalesce(now() - log_keep, pruned_at)')} "
+                "FROM _rowvioli.tables WHERE log_keep IS NOT NULL OR pruned_at IS NOT NULL"):
+            if (n := f"{schema}.{table}") in self.logs:
+                # log_keep may have been shorter: a key whose first row is an update has lost the one before
+                key = ", ".join(map(quote, self.leaves[n]["key"]))
+                [(lost,)] = self.ask(f"SELECT {MOMENT.format('max(_loaded_at)')} FROM (SELECT DISTINCT ON ({key}) _op, "
+                                     f"_loaded_at FROM {self.log(n)} ORDER BY {key}, _loaded_at) f WHERE _op = 'U'")
+                out[n] = max(first, lost or first)
+        return out
+
+    def broken(self, leaf):
+        """[(moment, what)] from which on the history of a leaf has its rows and values under today's key and types."""
+        r, out = self.leaves[leaf], []
+        for column, text in (r["comments"] or {}).items():
+            try:
+                said = json.loads(text)
+            except ValueError:  # a person's
+                continue
+            if column == "_op" and isinstance(said, list) and isinstance(said[-1], dict) and said[-1].get("from"):
+                [(moment,)] = self.ask(f"SELECT {MOMENT.format(literal(said[-1]['from']) + '::timestamptz')}")
+                out.append((moment, "got its key then"))
+            elif isinstance(said, dict) and said.get("retired") in dict(r["columns"]) and (run := re.search(r"__(\d+)$", column)):
+                [(moment,)] = self.ask(f"SELECT {MOMENT.format('min(_loaded_at)')} FROM {self.log(leaf)} WHERE _run >= {run[1]}")
+                out += [(moment, f"has its column {said['retired']} in the type of today since then")] if moment else []
+        return out
 
     def log(self, leaf):
         r = self.leaves[leaf]
         return f"{quote(r['schema'])}.{quote(r['name'] + '__log')}"
 
-    def state(self, moment, moved=(), then=None):
-        """The leaves as they were right after `moment`, but the rows `moved`, (leaf, place), as they were after `then`."""
+    def state(self, moment, moved=None, then=None):
+        """The leaves as they were right after `moment`, but the rows `moved`, {leaf: SQL that gives places}, as they
+        were after `then`."""
         out = {}
         for n, r in self.logs.items():
             history = f"{quote(r['schema'])}.{quote(r['name'] + '__history')}"
@@ -421,8 +541,8 @@ class Question:
                 if values:
                     body += (f" WHERE ({key}) NOT IN ({values}) UNION ALL "
                              f"SELECT {typed} FROM {history} WHERE {at(moment)} AND ({key}) IN ({values})")
-            if places := [place for leaf, place in moved if leaf == n]:
-                mine = f"{self.place(n)} IN ({', '.join(literal(place) + '::jsonb' for place in places)})"
+            if moved and n in moved:
+                mine = f"{self.place(n)} IN ({moved[n]})"
                 body = (f"SELECT * FROM ({body}) b WHERE NOT ({mine}) UNION ALL "
                         f"SELECT {typed} FROM {history} WHERE {at(then)} AND {mine}")
             out[n] = body
@@ -430,28 +550,44 @@ class Question:
 
     def change(self, moment, before_it, runs, before, after):
         """What one publish did to the rows asked for, and the changed rows of the leaves that did it."""
-        listed, counts = [], {}
+        def places(rows):
+            out = {}
+            for n, place, _ in rows:
+                out.setdefault(n, []).append(f"({literal(place)}::jsonb)")
+            return {n: "VALUES " + ", ".join(those) for n, those in out.items()}
+
+        def together(moved):
+            """The rows asked for when, of this publish, only the rows `moved` had come."""
+            return self.rows(self.state(before_it, moved, moment))
+        listed, counts, moved = [], {}, {}
         for n in runs:
             [(count,)] = self.ask(f"SELECT count(*) FROM {self.log(n)} WHERE _loaded_at = {literal(moment)}")
-            makers_only = ""
-            if count > SHOWN and any(u.table.name == n for u in self.uses):
-                makers_only = (f"AND {self.place(n, 'l')} IN ({self.places_of(n, self.state(before_it))} UNION ALL "
-                               f"{self.places_of(n, self.state(moment))})")
-            rows = self.logged(n, moment, makers_only)
-            if not rows and makers_only:  # one whose absence counted is no maker (NOT EXISTS): it may be any
-                rows = self.logged(n, moment)
+            rows = None
+            if count > SHOWN and any(u.table.name == n for u in self.uses or ()):
+                those = " UNION ALL ".join(self.places_of(n, self.state(m)) for m in (before_it, moment))
+                with contextlib.suppress(Refused), self.tried():
+                    rows, moved[n] = self.logged(n, moment, f"AND {self.place(n, 'l')} IN ({those})"), those
+            rows = self.logged(n, moment) if rows is None else rows
             counts[n] = rows[0][4] if rows else 0
             listed += [(n, row[1], changed(*row[:4])) for row in rows]
+        # one whose absence counted is no maker (NOT EXISTS): then it may be any
+        if moved and together({**places(listed), **moved}) != after:
+            listed, counts = [], {}
+            for n in runs:
+                rows = self.logged(n, moment)
+                counts[n] = rows[0][4]
+                listed += [(n, row[1], changed(*row[:4])) for row in rows]
+            self.notes.append(f"which of the {sum(counts.values()):,} changed rows did it at {moment} is not known: it is "
+                              "none of the makers, as with NOT EXISTS")
         # which of them did it: each alone, on what was before; and those that did, together, must give what came after
         if len(listed) == sum(counts.values()) > 1:
             did = []
-            for n, place, row in listed:
-                alone = self.rows(self.state(before_it, [(n, place)], moment))
-                row["alone"] = [loads(r) for r in sorted(alone - before)]
+            for one in listed:
+                alone = together(places([one]))
+                one[2]["alone"] = [loads(r) for r in sorted(alone - before)]
                 if alone != before:
-                    did.append((n, place, row))
-            if did and (len(did) == len(listed) or self.rows(
-                    self.state(before_it, [(n, place) for n, place, _ in did], moment)) == after):
+                    did.append(one)
+            if did and (len(did) == len(listed) or together(places(did)) == after):
                 listed, counts = did, {n: sum(leaf == n for leaf, _, _ in did) for n in runs}
             if len(listed) == 1:
                 del listed[0][2]["alone"]  # what came after says it
@@ -465,14 +601,14 @@ class Question:
         r = self.leaves[leaf]
         history = f"{quote(r['schema'])}.{quote(r['name'] + '__history')}"
         return self.ask(
-            f"SELECT l._op, {self.place(leaf, 'l')}::text, (to_jsonb(l) - '{{_run,_op,_loaded_at}}'::text[])::text, "
-            f"(SELECT to_jsonb(h) - '{{_valid_from,_valid_to}}'::text[] FROM {history} h WHERE "
+            f"SELECT l._op, {self.place(leaf, 'l')}::text, (to_jsonb(l.*) - '{{_run,_op,_loaded_at}}'::text[])::text, "
+            f"(SELECT to_jsonb(h.*) - '{{_valid_from,_valid_to}}'::text[] FROM {history} h WHERE "
             f"{' AND '.join(f'h.{quote(k)} = l.{quote(k)}' for k in r['key'])} AND h._valid_to = l._loaded_at LIMIT 1)::text, "
             f"count(*) OVER () FROM {self.log(leaf)} l WHERE l._loaded_at = {literal(moment)} {condition} "
             f"ORDER BY 2 LIMIT {SHOWN}")
 
 
-ROW = "to_json(z)::text"  # keeps the order of the columns
+ROW = "to_json(z.*)::text"  # the order of the columns stays; without .* a column named z would be meant
 MOMENT = "to_char(({}) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
 
 
@@ -485,6 +621,36 @@ def changed(op, key, new, old):
         return {"op": op, "key": key, "before": None, "after": new}
     differ = [c for c in new if new[c] != old.get(c)]
     return {"op": op, "key": key, "before": {c: old.get(c) for c in differ}, "after": {c: new[c] for c in differ}}
+
+
+def unnamed(q):
+    """Names the columns a query leaves without a name as Postgres does: SELECT count(*) gives count."""
+    for select in q.find_all(exp.Select):
+        for e in list(select.expressions):
+            if not isinstance(e, (exp.Alias, exp.Aliases, exp.Column, exp.Star)):
+                e.replace(exp.alias_(e.copy(), name(figured(e) or "?column?")))
+
+
+def figured(e):
+    """The name Postgres figures for an expression (FigureColname in its parser), None for ?column?."""
+    if isinstance(e, exp.Column):
+        return e.name
+    if isinstance(e, exp.Paren):
+        return figured(e.this)
+    if isinstance(e, exp.Cast):
+        return figured(e.this) or e.to.sql("postgres").lower()
+    if isinstance(e, exp.Case):
+        return e.args.get("default") and figured(e.args["default"]) or "case"
+    if isinstance(e, exp.Subquery):
+        first = e.this.selects[0] if e.this.selects else None
+        return first.alias or figured(first) if first else None
+    f = re.match(r"([A-Za-z_]\w*)\(", e.sql("postgres"))
+    return f and f[1].lower()
+
+
+def short(e):
+    """The first line of an error, without what a driver puts before the server's message."""
+    return re.sub(r"^.*?ERROR:\s+", "", str(e).strip().splitlines()[0])
 
 
 def compiled(node):

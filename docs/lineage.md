@@ -39,7 +39,7 @@ It needs the extra: `pip install "rowvioli[lineage]"`, and the target's address 
 
 A **maker** of a row is a row of a base table it was made from. rowvioli finds the makers by rewriting the SQL, and rewriting can be wrong. So it does not ask to be believed: it runs your SQL again over the makers alone, and compares. `proven` means that the same row came out, to the last digit. Where another came out, the answer says `NOT proven` and the exit code is 1.
 
-What the proof does not say: that every maker was needed. A row that a sum adds as zero is a maker too.
+What the proof does not say: that every maker was needed. A row that a sum adds as zero is a maker too. And it runs the SQL as rowvioli read it, so the answer is also compared with what the view, the table or the test itself gives now.
 
 ## What you can ask about
 
@@ -50,17 +50,17 @@ What the proof does not say: that every maker was needed. A row that a sum adds 
 | `no_jump`, `not_null_orders_id` | A test of dbt: its rows are its failures, so `why` leads from a red test to the rows of the source. A test that passes has no rows | the same |
 | `raw_shop.orders` | A mirror, or any other table: it is made of itself | only the database |
 
-`column=value` picks the row. More than ten matching rows are refused, with an example. `--manifest` names another manifest than `target/manifest.json`, `--json` prints the whole answer.
+`column=value` picks the row, `--null column` one where the column is null. More than ten matching rows are refused, with an example. `--manifest` names another manifest than `target/manifest.json`, `--json` prints the whole answer.
 
-The answer is computed from the base tables as they are now. A dbt table that was built earlier may say something else, and then the answer shows that too (`the table itself says otherwise`): it needs a `dbt build`, or its SQL changed since.
+The answer is computed from the base tables as they are now. A dbt table or a materialized view that was built earlier may say something else, itself or below the view you ask about, and then the answer shows that too (`the database itself says otherwise`): it needs a `dbt build` or a refresh, or its SQL changed since.
 
 ## What moved it
 
-With `--since` (a moment, or a time ago such as `7d`) the SQL is run over the base tables as they were after each publish since then, put together from the [change logs](target.md#history). A publish after which the row was another is shown, with its run and the changed rows that did it. Where one publish changed several rows, each is tried on its own (`alone it gives …`), and those that changed nothing are left out. The time is that of the publish: when the mirror got the change, not when somebody made it at the source.
+With `--since` (a moment, or a time ago such as `7d`) the SQL is run over the base tables as they were after each publish since then, put together from the [change logs](target.md#history). A publish after which the row was another is shown, with its run and the changed rows that did it. Where one publish changed several rows, up to twenty are each tried on their own (`alone it gives …`), and those that changed nothing are left out. The time is that of the publish: when the mirror got the change, not when somebody made it at the source.
 
 It uses the SQL of today for the past as well. So it says what the data did, not what a change of your SQL did.
 
-How far back: as far as every change log below the row goes, and no further than `log_keep`; a note says where it stopped. At most the newest 200 publishes. A base table without a change log is taken as it is now, and a note names it.
+How far back: as far as every change log below the row goes, and no further than `log_keep`, the last change of a key, or the moment a column came back in another type; a note says where it stopped, and why. At most the newest 200 publishes. A base table without a change log is taken as it is now, and a note names it.
 
 This is not a way to read a table as of a moment; for that the [history view](target.md#history) is there.
 
@@ -83,8 +83,8 @@ with psycopg.connect(url) as connection:
 | Key | Holds |
 |---|---|
 | `relation`, `where` | What was asked |
-| `rows` | For each matching row: `row`, `proven`, and `made_of`, a list of `{"table", "count", "rows"}` with the key of every maker. `made_of` is `None` where a shape of SQL has no rule |
-| `stored` | Only where a table says otherwise: its rows |
+| `rows` | For each matching row: `row`, `proven`, and `made_of`, a list of `{"table", "count", "rows"}` with the key of every maker (of a table at most 100,000; the count has them all). `made_of` is `None` where a shape of SQL has no rule |
+| `stored` | Only where the relation itself says otherwise: its rows |
 | `changes` | Only with `since`, newest first: `at`, `before` and `after` (lists of rows), and `by`, a list of `{"table", "run", "count", "rows"}`. A changed row has `op` (`I`, `U`, `D`), `key`, `before`, `after`, and `alone` where several were tried: the rows its change gives by itself |
 | `notes` | What the answer leaves out, as sentences |
 
@@ -102,9 +102,9 @@ An update has only the columns that differ, an insert has no `before` and a dele
 
 `touches` returns `table`, `where`, `count` (the matching rows of the base table), `touches`, a list of `{"relation", "kind", "count", "rows"}` with at most ten rows each, and `notes`. `kind` is `model`, `test` or `view`. A test is there when the row is part of its failures, so one that passes is not; an ephemeral model is not listed itself, the models that use it are.
 
-Numbers are `Decimal`, never floats. A row of a table without a primary key is named by `_table` and `_ctid`, where it lies now. `Unknown` is raised where a question cannot be answered; its message says what to do. `--json` prints the same with decimals as text. `run` is the number of the row in `_rowvioli.runs`.
+Numbers are `Decimal`, never floats. A row of a table without a primary key is named by `_table` and `_ctid`, where it lies now. `Unknown` is raised where a question cannot be answered; its message says what to do. The connection must be in no transaction: the question makes one of its own, read-only, and ends it. `--json` prints the same with decimals as text. `run` is the number of the row in `_rowvioli.runs`.
 
-`makers(query, place)` is the rewriting alone: a sqlglot query in, one query per use of a table out, each with the column `_place`. It knows no connection and nothing of rowvioli.
+`makers(query, place)` is the rewriting alone: a sqlglot query in, one query per use of a table out, each with the column `makers.PLACE`. It knows no connection and nothing of rowvioli.
 
 The functions need no rowvioli in the database: without it there are no change logs, so no `changes`, and everything else works.
 
@@ -114,7 +114,8 @@ The role needs `SELECT` on the base tables, their `__log` and `__history`, and o
 
 ## Limits
 
-- **What has no rule**: `WITH RECURSIVE`, and a base table with names for its columns (`orders o(a, b)`). The answer then has no makers and says why; the changes are found all the same. Models in Python have no SQL to follow.
+- **What has no rule**: `WITH RECURSIVE`, a base table with names for its columns (`orders o(a, b)`), and a whole row as a value (`to_jsonb(o)`). The answer then has no makers and says why; the changes are found all the same. Models in Python have no SQL to follow, `ONLY` and `TABLESAMPLE` are refused, and snapshots of dbt count as base tables.
+- **A partition** is not followed to its parent by `touches`; a note names the parent to ask about.
 - **What is absent has no maker.** For `NOT EXISTS`, `NOT IN` and the right side of `EXCEPT` the reason is a row that is not there. The same holds for the empty side of an outer join, and for a row that would join a group if it were another. `--since` does find the run that added or removed it.
 - **Windows.** `lag` and `lead` by one have the row and its neighbour as makers. Every other window function has the whole partition, so a running total is made of the rows after it too. Under `OFFSET` every row counts, as those before are skipped by counting them.
 - **What is not the same twice.** SQL with `random()`, or `LIMIT` and `row_number()` over ties, may give another row over the makers, and is then not proven. `now()` is the moment of the question, also for the past.

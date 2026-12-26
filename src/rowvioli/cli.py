@@ -60,6 +60,7 @@ def main():
     for q in (yp, tp):
         q.add_argument("--manifest", help="dbt's manifest.json (default: target/manifest.json, if it is here)")
         q.add_argument("--json", action="store_true", help="the whole answer as JSON")
+    yp.add_argument("--null", action="append", default=[], metavar="column", help="a column that is null in that row")
     yp.add_argument("--since", help="also the runs that changed it since then: a moment, or 7d for the last 7 days")
     sub.add_parser("work", help="load what is due, permanently").add_argument("--slots", type=int, default=4,
                                                                          help=slots)
@@ -244,7 +245,7 @@ def print_lineage(a):
     with target.unquoted(os.environ["ROWVIOLI_TARGET_URL"], autocommit=True) as conn:
         try:
             where = dict(w.split("=", 1) for w in a.where)
-            answer = why(conn, a.relation, where, a.since, manifest) if a.command == "why" else touches(
+            answer = why(conn, a.relation, {**where, **dict.fromkeys(a.null)}, a.since, manifest) if a.command == "why" else touches(
                 conn, a.table, where, manifest)
         except Unknown as e:
             raise SystemExit(str(e)) from None
@@ -312,7 +313,7 @@ def why_lines(answer):
                 yield f"    {m['table']}: " + "; ".join(map(values, m["rows"][:LISTED])) + (
                     f"; and {more:,} more" if more > 0 else "")
     if "stored" in answer:
-        yield "the table itself says otherwise, it was built before a change or by other SQL: " + (
+        yield "the database itself says otherwise, as a table on the way was built before a change or by other SQL: " + (
             "; ".join(map(values, answer["stored"])) or "it has no such row")
     if "changes" in answer:
         yield f"changed {len(answer['changes'])} times" if len(answer["changes"]) != 1 else "changed once"
