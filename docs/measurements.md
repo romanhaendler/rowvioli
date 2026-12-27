@@ -581,21 +581,22 @@ Limitations: a proxy, not a network; no loss, no limit of bandwidth.
 | Question | Time |
 |---|---|
 | The SQL of `revenue` itself, over the built `orders_eur` | 0.13 s |
-| `why` for a row of `orders_eur`: 3 makers | 0.05 s |
+| `why` for a row of `orders_eur`: 3 makers | 0.09 s |
 | `why` for a row of `revenue`: 14,907 makers, proven | 0.8 s |
-| `why` for a row of `growth`: 24,989 makers, proven | 3.7 s |
+| `why` for a row of `growth`: 24,989 makers, proven | 3.2 s |
 | `why --since` for a row of `orders_eur`, 41 publishes | 0.7 s |
-| `why --since` for a row of `revenue`, 41 publishes, three of them moved it | 6.8 s |
-| `touches` for an order, through seven models and three tests | 1.7 s |
-| `why` through three views with 25 windows, each with a partition of its own, over 3,000 rows (the view itself: 0.02 s) | 2.0 s |
+| `why --since` for a row of `revenue`, 41 publishes, three of them moved it | 6.7 s |
+| `touches` for an order, through seven models and three tests | 1.6 s |
+| `why` through three views with 25 windows, each with a partition of its own, over 3,000 rows (the view itself: 0.01 s) | 2.6 s |
+| `why` for a share of a total over 100,000 rows, all of them makers: `sum(a) / (SELECT sum(a) ...)`, a window, a cross join | 1.1 to 1.3 s, up to 48 MB of temporary files |
 
 **Whether it is right.**
 
-- TPC-H (scale 0.01) and TPC-DS (57 MB with indexes) as views, 120 queries that Postgres can run within 20 seconds: of the first five rows of each, every row was proven in 117; three ran into the time limit of 20 seconds, which `why` said. 27 queries have no rows at this size and show only that nothing breaks.
-- Random queries, 37 building blocks nested up to three deep (joins, groups, windows, set operations, subqueries, LIMIT), over small tables with nulls and duplicates. For each: the makers alone must give the row, a row that changes when a base row is deleted must have it as a maker, `touches` must be the inverse of `why`, and what is known of the row must not change its makers. They found two faults that the written shapes had not (`IS NOT NULL`, `OFFSET`), both mended. After that 4,000 new ones: 529 had no rows, and of the others one was not proven, a sum over what `NOT EXISTS` left of a window, and `why` said so. None gave a wrong answer that was called proven. 2,500 more after the last rewrite: three not proven, the same three as before it.
-- Seven public dbt projects (jaffle-shop and its classic form, the MRR playbook, the integration tests of dbt_utils, and Fivetran's Stripe, HubSpot and Shopify packages), some 560 models and 660 tests, asked by a reviewing agent. No answer was wrong: 3,264 deletions of rows that were no maker never changed the row asked for, and 188 pairs of `why` and `touches` agreed. But the rewriting took seconds to minutes on deep projects, and with long schema names 69 models ended in an error. Both were mended then (each `WITH` is rewritten once and stands beside the others, a known value crosses joins, names are short). **These projects were not run again after that**; what stands for them are tests of the same shapes: a chain of 31 views with three `WITH` each and `touches` over it take seconds.
+- TPC-H (scale 0.01) and TPC-DS (57 MB with indexes) as views, 120 queries that Postgres can run within 20 seconds: of the first five rows of each, every row was proven in 118; two ran into the time limit of 20 seconds, which `why` said. 27 queries have no rows at this size and show only that nothing breaks.
+- Random queries, some 40 building blocks nested up to three deep (joins, groups, windows, set operations, subqueries, LIMIT, shares of a total, a `WITH` inside a `WITH` of the same name), over small tables with nulls and duplicates, half of them as views, as Postgres writes them back. For each: the makers alone must give the row, a row that changes when a base row is deleted must have it as a maker, `touches` must be the inverse of `why`, and what is known of the row must not change its makers. Over the night they found faults that the written shapes had not (`IS NOT NULL`, `OFFSET`, one alias inside and out), all mended. The last 5,000, on the code as it is: 564 had no rows; three rows were not proven, and `why` said so (a `LIMIT` over equal rows, a sum over what `EXCEPT` and `NOT IN` left); in eleven, deleting a base row changed a row that it did not make, by moving another row into its group or under its `LIMIT`. No wrong answer was called proven.
+- Seven public dbt projects (jaffle-shop and its classic form, the MRR playbook, the integration tests of dbt_utils, and Fivetran's Stripe, HubSpot and Shopify packages), some 560 models and 660 tests, asked by a reviewing agent. No answer was wrong: 3,264 deletions of rows that were no maker never changed the row asked for, and 188 pairs of `why` and `touches` agreed. But the rewriting took seconds to minutes on deep projects, and with long schema names 69 models ended in an error. Both were mended then. **These projects were not run again after that**; what stands for them are tests of the same shapes, such as a chain of 31 views with three `WITH` each.
 
-Limitations: one machine, one shape of data, a target in memory. Deleting a base row can change a row that it did not make, by moving another row into its group; ten of the 6,500 random queries did that.
+Limitations: one machine, one shape of data, a target in memory, at most 10⁶ rows.
 
 ## Summary
 
@@ -622,4 +623,4 @@ Limitations: one machine, one shape of data, a target in memory. Deleting a base
 | A decimal of more than 38 digits, as a `numeric` without precision arrives, costs the driver about 100 µs a value to write and 1.4 µs as text: 200,000 rows with three such columns take 2.2 s instead of 60 s since 0.9.3, with the same mirror; no other of some sixty types stands out | experiment 21 |
 | A run that reads what changed takes 0.1 to 0.24 s where 200 of 10⁶ rows changed, against 10 to 12 s for the whole table | experiment 22 |
 | At 10 ms to the target a run of a small table takes 2.0 s instead of 3.3 s, at 30 ms 4.4 s instead of 7.5 s | experiment 23 |
-| A row of a view or dbt model names the rows it was made from and proves them: 0.8 s for a sum over 10,437 of 10⁶ orders, 0.05 s for a single order, 6.8 s with what changed it in 41 publishes | experiment 24 |
+| A row of a view or dbt model names the rows it was made from and proves them: 0.8 s for a sum over 10,437 of 10⁶ orders, 0.09 s for a single order, 6.7 s with what changed it in 41 publishes | experiment 24 |
