@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 (2026-12-27)
 
 Writing a connector for a source of your own is easier, for a person and for a coding agent, and one that is wrong stops sooner.
+
+To upgrade, install 0.12.0 and start the workers again: no `init`, no new version of the schema.
 
 Added:
 
@@ -13,6 +15,7 @@ Added:
 Changed:
 
 - **A run fails when a connector delivers the same rows twice in a row**, by their keys, for a table with a key. A source that ignores the page number was read until `max_seconds` ended the run.
+- **If you use `rest`: a column of the definition that is in no object of the whole read fails the run**, where it became null in every row without a word. A misspelt name and a field the source renamed look like that. `rowvioli read` tells you before the workers do; correct the name under `columns`, or take the column out. A field that is missing in some objects stays null there, and a table without rows says nothing.
 - The example in the documents checks the status of every answer and uses `batch`. **If you wrote a connector after the old one, look at yours**: a server's error with an empty body on a later page ended the read as if that were the last page, and a renamed field arrived as null.
 
 ## 0.11.1 (2026-12-25)

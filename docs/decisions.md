@@ -1011,10 +1011,11 @@ What holds for the target as a whole has a file of its own, `rowvioli.toml` in t
 
 ## 65. What a connector's author does not know, the program does
 
-**Decision.** Four things, each where the mistake was made:
+**Decision.** Five things, each where the mistake was made:
 
 - `rowvioli.contract.batch(rows, schema, left_out=())` makes a batch of dicts and raises where one does not fit, naming the column and the row. `rest` uses the same code, and the documents show no other way.
 - A run fails when a connector delivers a batch with the keys of the one before.
+- `rest` fails a run when a column of the definition is in no object of the whole read. A misspelt name and a field the source renamed look like that, and the mirror's values became null in one run. An API that leaves out empty fields, asked while a field is empty in every row, fails too: rare, and the way out is to take the column away.
 - `rowvioli read <source> [<table>]` reads as a run reads, without a target, and holds the rows against the contract and the key.
 - The package brings a skill (`.agents/skills/rowvioli-connector/SKILL.md`), one page with a whole example. Tests run its code, and that of `docs/connectors.md`, against an API that misbehaves.
 
@@ -1029,6 +1030,16 @@ What holds for the target as a whole has a file of its own, `rowvioli.toml` in t
 - *A catalogue of ready definitions per API.* It would age without a test.
 
 **Evidence.** `tests/test_connector_examples.py`, `tests/test_read.py`; `.scratch/connector-agents/measurement.md`.
+
+## 66. rowvioli ends at the mirror and its change log
+
+**Decision.** What happens above the mirrors belongs to the tool that transforms them, such as dbt: which table feeds which, and from which rows a number was made. rowvioli says what only it knows: which table of which source a mirror comes from and how old it is (`_rowvioli.status`), and which run changed which row (the [change log](target.md#history)).
+
+**Why.** Commands that name the rows behind a row of a view or a dbt model, and prove it, were built and tried. They work, and they read the SQL of another layer: about 1,500 lines and a SQL parser that no mirror needs. dbt draws the way from table to table itself.
+
+**Price.** Whoever wants the whole way, from the source to a dashboard, reads two things: `_rowvioli.status` and dbt's `manifest.json`, which meet at the mirror's name (`.scratch/table-path/spec.md`).
+
+**Rejected.** *An export as OpenLineage events.* The server of a source is part of its encrypted connection, so an export could name a source only by its name in the definition, and several catalogues take only events of runs, which a view does not have.
 
 ## Corrections after the prototype
 

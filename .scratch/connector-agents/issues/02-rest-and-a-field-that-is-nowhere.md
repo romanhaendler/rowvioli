@@ -1,6 +1,6 @@
 # 02 `rest` and a field that no object has
 
-Status: needs-info
+Status: done
 
 **Model:** Sonnet
 
@@ -11,3 +11,5 @@ Status: needs-info
 **The price.** An API that leaves out empty fields, asked while the field is empty in every row, would fail. That is rare, and the way out is to take the column away.
 
 **Question to the owner:** is a column that is nowhere a mistake?
+
+**Decided (2026-12-27):** as proposed, built for 0.12.0 (decision 65).

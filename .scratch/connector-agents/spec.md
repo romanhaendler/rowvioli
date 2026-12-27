@@ -15,5 +15,4 @@ The program refuses what an author does not know to look for (decision 65): `bat
 ## Out of scope
 
 - An MCP server, a catalogue of definitions per API, more options of `rest`: decision 65 says why.
-- A field `rest` finds in no object of a page. It stays null, as documented, because many APIs leave out what is empty; so a field that was renamed at the source becomes null there. `issues/02` asks the owner.
 - What a connector maps itself. `row["urgent"] == "Y"` makes false of a value nobody knew; only its author can say that. The skill says to raise.
