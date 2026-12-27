@@ -63,17 +63,20 @@ def makers(query, place, known=None, only=None, aggregates=AGGREGATES):
 
 def mark(q, reach):
     """Notes at each query inside `q` which uses of base tables its rows may be made from, and returns those of `q`.
-    `reach` has them for the names of a WITH outside, {name: (its name from now on, uses)}. A name that is taken gets
-    another: the rewritten queries stand beside the originals, where the two would meet."""
+    Also whether `many` rows may make one of `q`. `reach` has what a name of a WITH outside stands for, {name: (its name
+    from now on, its query)}. A name that is taken gets another: the rewritten queries stand beside the originals, where
+    the two would meet."""
     reach, found, todo = dict(reach), set(), []
+    many = any(q.args.get(k) for k in ("limit", "offset", "fetch"))
     if with_ := q.args.get("with_"):
         for cte in with_.expressions:
-            uses, new = mark(cte.this, reach), cte.alias
+            mark(cte.this, reach)
+            new = cte.alias
             if new in reach:
                 new = f"{PLACE}_{len(reach)}_{new}"[:60]
                 while new in reach:
                     new = "_" + new[:59]
-            reach[cte.alias] = reach[new] = new, uses
+            reach[cte.alias] = reach[new] = new, cte.this
             cte.args["alias"].set("this", name(new))
     for k, v in q.args.items():
         if k != "with_":
@@ -87,11 +90,15 @@ def mark(q, reach):
             continue
         if isinstance(n, exp.Query):
             uses = mark(n, reach)
+            many = many or n.meta["many"]
         else:
             uses = set()
+            many = many or isinstance(n, (exp.AggFunc, exp.Anonymous, exp.Group, exp.Window, exp.Distinct))
             if isinstance(n, exp.Table) and isinstance(n.this, exp.Identifier):
                 if not n.db and n.name in reach:
-                    new, uses = reach[n.name]
+                    new, body = reach[n.name]
+                    uses, n.meta["many"] = body.meta["uses"], body.meta["many"]
+                    many = many or n.meta["many"]
                     if new != n.name:
                         n.set("alias", n.args.get("alias") or exp.TableAlias(this=name(n.name)))
                         n.set("this", name(new))
@@ -99,7 +106,7 @@ def mark(q, reach):
                     uses = {n.meta["use"]}
             todo += [(e, counts) for e in n.iter_expressions()]
         found |= uses if counts else set()
-    q.meta["uses"] = frozenset(found)
+    q.meta["uses"], q.meta["many"] = frozenset(found), many
     return found
 
 
@@ -339,7 +346,8 @@ class Follow:
         return out
 
     def across(self, plain, part, on, columns):
-        """The distinct rows of `plain`, each with every place that `part` has for the values `on`, its `columns`."""
+        """The distinct rows of `plain`, each with every place that `part` has for the values `on`, its `columns`. Joined
+        as they come, each row of a table would meet each place of a total."""
         d, s, p, k = (self.fresh(x) for x in "dspk")
         names = [e.alias for e in plain.expressions]
         plain = plain.select(aliased(text(on), k), copy=False)
@@ -387,7 +395,8 @@ class Follow:
             if new is None:
                 continue
             variant = plain.copy()
-            if few and len(sources(plain)) > 1 and "" not in read and s.meta.get("use") != self.use and not (
+            if few and len(sources(plain)) > 1 and "" not in read and (
+                    s.this if isinstance(s, exp.Subquery) else s).meta.get("many") and not (
                     isinstance(s, exp.Lateral) or s.args.get("alias") and s.args["alias"].args.get("columns")):
                 there, columns = self.fresh("t"), sorted(need)
                 with_it = exp.select(exp.Star(), aliased(exp.Literal.number(1), there)).from_(
