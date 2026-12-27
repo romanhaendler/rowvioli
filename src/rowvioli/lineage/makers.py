@@ -9,6 +9,7 @@ One rule per shape of a SELECT (Cui and Widom 2000, and Perm after them):
   windowed     the same, joined on the partition of a window; for lag and lead by one on the row and that one
   limited      the same, joined on the row; under OFFSET every row counts
   UNION        the rows of the side that has the table
+  RECURSIVE    the first rows, or those a step adds, with their place; the later steps carry it on
   a subquery in an expression is joined for its places; NOT IN, NOT EXISTS and EXCEPT have none, as they say what is
   absent
 
@@ -48,17 +49,24 @@ def makers(query, place, known=None, only=None, aggregates=AGGREGATES):
     `only(table)` gives a condition on a base table where only the makers that meet it are asked for, or None to leave its
     uses out. `aggregates` are the names of aggregate functions sqlglot may not know."""
     known = {c: exp.null() if v is None else exp.Literal.string(str(v)) for c, v in (known or {}).items()}
-    query = query.copy()
-    tables = list(query.find_all(exp.Table))
-    for n, table in enumerate(tables):
-        table.meta["use"] = n
+    query, tables, reached = numbered(query)
     out = []
-    for n in sorted(mark(query, {})):
+    for n in sorted(reached):
         condition = only(bare(tables[n])) if only else None
         if not only or condition is not None:
             q = Follow(n, tables[n], place, condition, aggregates).query(query, {}, known, set(named(query)))
             out += [Use(n, bare(tables[n]), q)] if q is not None else []
     return out
+
+
+def numbered(query):
+    """(a copy of `query`, its tables, the numbers of those whose rows may make one of its rows). The others are only
+    asked for what is absent."""
+    query = query.copy()
+    tables = list(query.find_all(exp.Table))
+    for n, table in enumerate(tables):
+        table.meta["use"] = n
+    return query, tables, mark(query, {})
 
 
 def mark(q, reach):
@@ -70,12 +78,18 @@ def mark(q, reach):
     many = any(q.args.get(k) for k in ("limit", "offset", "fetch"))
     if with_ := q.args.get("with_"):
         for cte in with_.expressions:
-            mark(cte.this, reach)
-            new = cte.alias
+            new, itself = cte.alias, recursive(cte, with_)
+            if not itself:
+                mark(cte.this, reach)
             if new in reach:
                 new = f"{PLACE}_{len(reach)}_{new}"[:60]
                 while new in reach:
                     new = "_" + new[:59]
+            if itself:  # inside, its name stands for the rows so far, whose places are carried on
+                rows = exp.Select()
+                rows.meta.update(uses=frozenset([itself]), many=False)
+                mark(cte.this, {**reach, cte.alias: (new, rows)})
+                cte.this.meta.update(uses=cte.this.meta["uses"] - {itself}, many=True, itself=itself)
             reach[cte.alias] = reach[new] = new, cte.this
             cte.args["alias"].set("this", name(new))
     for k, v in q.args.items():
@@ -108,6 +122,12 @@ def mark(q, reach):
         found |= uses if counts else set()
     q.meta["uses"], q.meta["many"] = frozenset(found), many
     return found
+
+
+def recursive(cte, with_):
+    """A mark for the rows so far of a query of WITH RECURSIVE that reads itself, else None."""
+    if with_.args.get("recursive") and any(t.name == cte.alias and not t.db for t in cte.this.find_all(exp.Table)):
+        return f"{PLACE} {cte.alias}"
 
 
 def absent(node):
@@ -160,7 +180,7 @@ class Follow:
 
     def fresh(self, prefix):
         self.n += 1
-        return f"_{prefix}{self.n}"
+        return f"_rowvioli_{prefix}{self.n}"
 
     def query(self, q, ctes, known, need):
         """The columns of `q` that are in `need`, and the place. `ctes` has for every name of a WITH in reach a function
@@ -181,7 +201,7 @@ class Follow:
             return self.beside(q, whole, ctes, known, need)
         if isinstance(q, exp.Union):  # a chain of them at once: one by one takes the square of its length
             return self.typed(q, [(self.query(side, ctes, of(side, q, known), set(of(side, q, dict.fromkeys(need)))), side)
-                                  for side in chain(q)], need)
+                                  for side in chain(q) if self.use in side.unnest().meta.get("uses", (self.use,))], need)
         if isinstance(q, (exp.Except, exp.Intersect)):  # the rows of EXCEPT are made by its left side alone
             return united([self.beside(q, side, ctes, of(side, q, known), need)
                            for side in (q.left, q.right)[:2 if isinstance(q, exp.Intersect) else 1]])
@@ -192,8 +212,8 @@ class Follow:
     def within(self, q, with_, ctes, known, need):
         """A query with a WITH. Each of its queries is rewritten once for each set of columns and values asked for,
         after those that read it, and stands beside the original: flat, however long the chain."""
-        if with_.args.get("recursive"):
-            raise Unsupported("WITH RECURSIVE")
+        if with_.args.get("search") or with_.args.get("cycle"):
+            raise Unsupported("SEARCH and CYCLE")
         ctes, each = dict(ctes), []
         for cte in with_.expressions:
             wanted = {}
@@ -201,6 +221,8 @@ class Follow:
             def ask(known, need, cte=cte, wanted=wanted):
                 if self.use not in cte.this.meta["uses"]:
                     return None
+                if "itself" in cte.this.meta:  # a value of a row says nothing of the rows it came from
+                    known, need = {}, set(named(cte.this))
                 asked = tuple(sorted((c, v.sql()) for c, v in known.items())), tuple(sorted(need))
                 return wanted.setdefault(asked, (self.fresh("w"), known, need))[0]
             each.append((cte, dict(ctes), wanted))
@@ -213,36 +235,54 @@ class Follow:
         both, read = [], {t.name for t in out.find_all(exp.Table)}
         for cte, reach, wanted in reversed(each):
             for new, values, columns in wanted.values():
-                if (plus := self.query(cte.this, reach, values, columns)) is None:
+                again = "itself" in cte.this.meta
+                if (plus := self.recursion(cte, reach, new) if again else self.query(cte.this, reach, values, columns)) is None:
                     raise Unsupported(f"the way {cte.alias} is read")  # `mark` and the rules disagree
-                both.append(exp.CTE(this=plus, alias=exp.TableAlias(this=name(new)), materialized=False))
+                both.append(exp.CTE(this=plus, alias=exp.TableAlias(this=name(new)), materialized=None if again else False))
                 read |= {t.name for t in plus.find_all(exp.Table)}
             if cte.alias in read:
                 both.append(cte.copy())
                 read |= {t.name for t in cte.find_all(exp.Table)}
         own = out.args.get("with_")
-        out.set("with_", exp.With(expressions=both[::-1] + (own.expressions if own else [])))
+        out.set("with_", exp.With(expressions=both[::-1] + (own.expressions if own else []),
+                                  recursive=with_.args.get("recursive")))
         return out
+
+    def recursion(self, cte, ctes, new):
+        """The query `new` for a recursive one: the first rows with their places, and the rows a step adds with those of
+        what it joins to the rows so far; every later step carries the place on."""
+        q = cte.this.unnest()
+        if not isinstance(q, exp.Union) or q.args.get("with_"):
+            raise Unsupported("this form of WITH RECURSIVE")
+        every, step = named(q), q.expression
+        need, rows = set(every), exp.select(*[column(cte.alias, n) for n in every]).from_(exp.Table(this=name(cte.alias)))
+        first = self.typed(rows, [(self.query(q.this, ctes, {}, need), q.this), (self.query(
+            step, {**ctes, cte.alias: lambda known, need: None}, {}, set(named(step))), step)], need)
+        use, self.use = self.use, cte.this.meta["itself"]
+        try:
+            carried = self.query(step, {**ctes, cte.alias: lambda known, need: new}, {}, set(named(step)))
+        finally:
+            self.use = use
+        return exp.Union(this=first, expression=carried, distinct=q.args.get("distinct"))
 
     def typed(self, q, sides, need):
         """The rewritten `sides` of a set operation with the names and the types of its columns in `need`, or None."""
         def null(n):
             t = self.fresh("t")
-            return exp.select(column(t, n)).from_(q.copy().subquery(name(t))).where(exp.false())
+            return over_(q.copy(), t, [column(t, n)]).where(exp.false(), copy=False)
         if not (sides := [(plus, side) for plus, side in sides if plus is not None]):
             return None
         t = self.fresh("t")
         # no row of the original goes first: the types come from it
-        out = [exp.select(*[column(t, n) for n in named(q) if n in need], aliased(exp.null(), PLACE)).from_(
-            q.copy().subquery(name(t))).where(exp.false())]
+        every = named(q)
+        out = [over_(q.copy(), t, [*[column(t, n) for n in every if n in need], aliased(exp.null(), PLACE)]).where(
+            exp.false(), copy=False)]
         for plus, side in sides:
             a, last = self.fresh("u"), side.unnest() if isinstance(side, exp.Subquery) else side
             # a bare NULL is a text once it is inside a subquery
             nulls = [isinstance(value(e), exp.Null) for e in last.expressions] if isinstance(last, exp.Select) else []
-            out.append(exp.select(
-                *[aliased(null(n).subquery() if is_null else column(a, o), n) for n, o, is_null in zip(
-                    named(q), named(side), nulls or [False] * len(named(q))) if n in need], column(a, PLACE)).from_(
-                plus.subquery(name(a))))
+            out.append(over_(plus, a, [*[aliased(null(n).subquery(copy=False) if is_null else column(a, o), n) for n, o, is_null in zip(
+                every, named(side), nulls or [False] * len(every)) if n in need], column(a, PLACE)]))
         return united(out)
 
     def beside(self, q, side, ctes, known, need):
@@ -253,9 +293,9 @@ class Follow:
         if (plus := self.query(side, ctes, {} if offset else known, set(of(side, q, dict.fromkeys(columns))))) is None:
             return None
         o, a = self.fresh("o"), self.fresh("u")
-        return exp.select(*[aliased(column(o, n), n) for n in every if n in need], column(a, PLACE)).from_(
-            q.copy().subquery(name(o))).join(self.typed(q, [(plus, side)], columns).subquery(name(a)), on=exp.true() if offset
-            else exp.EQ(this=record([column(o, n) for n in every]), expression=record([column(a, n) for n in every])))
+        return over_(q.copy(), o, [*[aliased(column(o, n), n) for n in every if n in need], column(a, PLACE)]).join(
+            self.typed(q, [(plus, side)], columns).subquery(name(a), copy=False), on=exp.true() if offset
+            else exp.EQ(this=record([column(o, n) for n in every]), expression=record([column(a, n) for n in every])), copy=False)
 
     def select(self, q, ctes, known, need):
         def own(*kinds):
@@ -344,10 +384,10 @@ class Follow:
         original.set("expressions", original.expressions + added)
         every = named(q)
         read = [column(a, n) for n in [*(n for n in every if n in need), *(e.alias for e in added)]]
-        rows = exp.select(*read).from_(original.subquery(name(a)))
+        rows = over_(original, a, read)
         for n in every:
             if n in known:
-                rows = rows.where(equal(column(a, n), known[n]))
+                rows.where(equal(column(a, n), known[n]), copy=False)
         if not need.issuperset(every):  # as text, since json has no equality
             rows = rows.distinct(text(read)) if read else rows.select("1 AS one").limit(1)
         out = united([exp.select(*[aliased(column(o, n), n) for n in every if n in need], column(p, PLACE)).from_(
@@ -574,7 +614,12 @@ def united(queries):
     queries = [q for q in queries if q is not None]
     if len(queries) < 2:
         return queries[0] if queries else None
-    return exp.union(*[q.subquery() if q.args.get("with_") else q for q in queries], distinct=False)
+    return exp.union(*[q.subquery(copy=False) if q.args.get("with_") else q for q in queries], distinct=False, copy=False)
+
+
+def over_(q, alias, columns):
+    """SELECT `columns` FROM (`q`) `alias`. It takes `q` as it is: sqlglot would copy the whole query at each step."""
+    return exp.Select(expressions=columns).from_(q.subquery(name(alias), copy=False), copy=False)
 
 
 def named(q):
@@ -582,7 +627,10 @@ def named(q):
 
 
 def at(q, e):
-    """An expression of GROUP BY or DISTINCT ON, a number being the column of that place."""
+    """An expression of GROUP BY or DISTINCT ON, a number being the column of that place, and a name without a table that
+    of a column of the result."""
+    if isinstance(e, exp.Column) and not e.table:
+        e = next((x for x in q.expressions if x.alias_or_name == e.name), e)
     return value(q.expressions[int(e.name) - 1]) if isinstance(e, exp.Literal) and e.is_int else value(e)
 
 
@@ -648,10 +696,10 @@ def split(q, aggregates):
     """A SELECT that both groups and has windows, as two: the groups inside, the windows over them."""
     parts = {}
     for e in grouped(q) + aggregates:
-        parts.setdefault(e.sql("postgres"), (f"_c{len(parts) + 1}", e))
+        parts.setdefault(e.sql("postgres"), (f"_rowvioli_c{len(parts) + 1}", e))
 
     def moved(node):
-        return column("_g", parts[node.sql("postgres")][0]) if node.sql("postgres") in parts and not (
+        return column("_rowvioli_g", parts[node.sql("postgres")][0]) if node.sql("postgres") in parts and not (
             isinstance(node.parent, exp.Window) and node.arg_key == "this") else node
     inner, outer = q.copy(), q.copy()
     for k in ("distinct", "order", "limit", "offset", "fetch", "windows"):
@@ -667,4 +715,4 @@ def split(q, aggregates):
             outer.set(k, [n.transform(moved) for n in node])
         elif node:
             outer.set(k, node.transform(moved))
-    return outer.from_(inner.subquery(name("_g")))
+    return outer.from_(inner.subquery(name("_rowvioli_g")))

@@ -17,11 +17,12 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.schema import MappingSchema
 
-from .makers import PLACE, Unsupported, makers, name, sets
+from .makers import PLACE, Unsupported, makers, name, numbered, sets, value
 
 SHOWN = 20    # changed rows of one change that are listed, and tried alone
 MATCHED = 1000  # rows that may match in the past
 KEYS = 100_000  # makers of one table that are listed; the count has them all
+BYTES = 10_000_000  # of their keys, which the proof takes as constants; above, the database finds them again
 ROWS = 10     # rows explained at once; more are refused, each has its own makers and past
 MOMENTS = 200  # publishes looked at, the newest
 
@@ -121,7 +122,7 @@ class Question:
         self.named = {}
         for n in nodes:
             self.named.setdefault(n["name"], []).append(n)
-        self.names = {}
+        self.names, self.texts = {}, {}
         self.built = {(n["schema"], n.get("alias") or n["name"]): n for n in nodes if n["resource_type"] == "model"}
 
     # what a name stands for
@@ -184,7 +185,7 @@ class Question:
         q.set("with_", exp.With(expressions=[
             exp.CTE(this=body.copy(), alias=exp.TableAlias(this=name(self.short(full))), materialized=False)
             for full, body in ready.items()] + (own.expressions if own else []),
-            recursive=own and own.args.get("recursive")) if ready or own else None)
+            **{k: own.args.get(k) for k in ("recursive", "search", "cycle") if own}) if ready or own else None)
         for select in q.find_all(exp.Select):
             self.dependent(select)
         return q
@@ -210,7 +211,7 @@ class Question:
 
     def read(self, q, path):
         """(`q` with its tables looked up and its columns named by table, {schema.name: relation} of what it reads)."""
-        unnamed(q)
+        prepared(q)
         tables = [node for scope in traverse_scope(q) for node, source in scope.selected_sources.values()
                   if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)]
         found, schema = {}, {}
@@ -229,6 +230,7 @@ class Question:
         # the catalog's names are as they are: normalized, "Name" would become name
         q = qualify(q, schema=MappingSchema(schema, dialect="postgres", normalize=False), dialect="postgres",
                     validate_qualify_columns=False, quote_identifiers=True)
+        settled(q, lambda t: [c for c, _ in found.get(f"{t.db}.{t.name}", {}).get("columns") or []])
         for node in list(q.find_all(exp.Table)):
             if node.db:
                 full = f"{node.db}.{node.name}"
@@ -261,18 +263,27 @@ class Question:
 
     def whole(self, query, contents=None):
         """The text of `query` with each leaf in its WITH: the table, or the SELECT `contents` has for it."""
-        q, short = query.copy(), {}
-        for t in q.find_all(exp.Table):
-            if not t.db and (t.name in self.leaves or t.name in (contents or {})):
-                t.set("this", name(short.setdefault(t.name, f"_rowvioli_base{len(short) + 1}")))
+        if id(query) not in self.texts:  # asked for each publish again
+            self.texts[id(query)] = query, *self.text(query)
+        _, short, recursive, rest, main = self.texts[id(query)]
         leaves = ", ".join(f"{quote(new)} AS {'' if '#' in n else 'NOT '}MATERIALIZED "
                            f"({(contents or {}).get(n) or self.table(n)})" for n, new in short.items())
+        both = ", ".join(filter(None, [leaves, rest]))
+        return (f"WITH {recursive}{both} " if both else "") + main
+
+    def text(self, query):
+        """({leaf: its short name}, RECURSIVE or nothing, the text of the WITH of `query`, that of the rest)."""
+        q, short = query.copy() if query is self.query else query, {}  # the others are made for this
+        for t in q.find_all(exp.Table):
+            if not t.db and (t.name in self.leaves or "#" in t.name):
+                t.set("this", name(short.setdefault(t.name, f"_rowvioli_base{len(short) + 1}")))
         own = q.args.get("with_")
         q.set("with_", None)
         rest = ", ".join(c.sql("postgres") for c in own.expressions) if own else ""
-        both = ", ".join(filter(None, [leaves, rest]))
-        recursive = "RECURSIVE " if own and own.args.get("recursive") else ""
-        return (f"WITH {recursive}{both} " if both else "") + q.sql("postgres")
+        for k in ("search", "cycle"):  # they belong to the last
+            if own and own.args.get(k):
+                rest += " " + own.args[k].sql("postgres")
+        return short, "RECURSIVE " if own and own.args.get("recursive") else "", rest, q.sql("postgres")
 
     def table(self, leaf):
         r = self.leaves[leaf]
@@ -285,12 +296,13 @@ class Question:
         return "jsonb_build_object({})".format(", ".join(f"{literal(k)}, {t}{quote(k)}" for k in key) if key else
                                                f"'_table', {t}_table, '_ctid', {t}_ctid")
 
-    def among(self, leaf, found):
-        """That a row `t` of a leaf is one of the places in `found`; by the key's own types, which are faster and have
-        the index."""
+    def among(self, leaf, found, one):
+        """That a row `t` of a leaf is one of the places in `found`, of which `one` is an example; by the key's own types,
+        which are faster and have the index."""
         r = self.leaves[leaf]
         types = dict(map(tuple, r["columns"]))
-        if not r["key"] or any(types[k].endswith("]") or types[k] == "jsonb" for k in r["key"]):  # ->> writes them otherwise
+        # ->> writes arrays, composites and what else is no scalar in json otherwise than their type reads it
+        if not r["key"] or any(types[k] == "jsonb" or isinstance(v, (dict, list)) for k, v in loads(one).items()):
             return f"{self.place(leaf, 't')} IN (SELECT {PLACE} FROM {found})"
         return "({}) IN (SELECT {} FROM {})".format(
             ", ".join(f"t.{quote(k)}" for k in r["key"]),
@@ -339,7 +351,8 @@ class Question:
         for row in now:
             out["rows"].append({"row": loads(row), **self.made_of(row)})
         if shown:
-            self.compare(relation, shown, out)
+            # a query can have two columns of one name, a relation cannot
+            self.compare(relation, f"({shown}\n) z" + ("" if isinstance(start, dict) else f"({', '.join(map(quote, columns))})"), out)
         if since is not None:
             out["changes"] = self.changes(set(now), since)
         return {**out, "notes": self.notes}
@@ -349,7 +362,7 @@ class Question:
         table on the way may have been built before a change below it."""
         try:
             with self.tried():
-                there = [loads(r) for r, in self.ask(f"SELECT DISTINCT {ROW} FROM ({shown}\n) z {self.cond} LIMIT {ROWS + 1}")]
+                there = [loads(r) for r, in self.ask(f"SELECT DISTINCT {ROW} FROM {shown} {self.cond} LIMIT {ROWS + 1}")]
         except Refused as e:
             self.notes.append(f"{relation} itself cannot be compared: {e}")
             return
@@ -423,14 +436,16 @@ class Question:
         # the same query, where each use of a table has the makers of that use and no other row; each row on its own,
         # as among the makers of another a missing one would go unseen
         alone, contents, sql = self.query.copy(), {}, {u.number: sql for u, sql in found}
+        reached = numbered(self.query)[2]
         for n, t in enumerate(list(alone.find_all(exp.Table))):
-            if t.name in self.leaves:
+            if t.name in self.leaves and n in reached:  # one asked for what is absent is read whole
                 leaf, own = t.name, f"{t.name}#{n}"
                 t.set("this", name(own))
                 _, count, places = by_use.get(n, (leaf, 0, []))
                 # as constants: of a query's result the planner thinks that it is one row, and computes sums in a loop
                 contents[own] = f"SELECT * FROM ({self.table(leaf)}) t WHERE " + ("false" if not count else self.among(
-                    leaf, f"({sql[n]}) m" if count > len(places) else f"unnest({array(places)}::jsonb[]) AS m({PLACE})"))
+                    leaf, f"({sql[n]}) m" if count > len(places) or sum(map(len, places)) > BYTES
+                    else f"unnest({array(places)}::jsonb[]) AS m({PLACE})", places[0]))
         proven = bool(self.ask(f"SELECT 1 FROM (SELECT {ROW} AS row FROM ({self.whole(alone, contents)}) z {self.cond}) p "
                                f"WHERE row = {literal(row)} LIMIT 1"))
         for leaf, _, places in by_use.values():
@@ -722,12 +737,78 @@ def changed(op, key, new, old):
     return {"op": op, "key": key, "before": {c: old.get(c) for c in differ}, "after": {c: new[c] for c in differ}}
 
 
-def unnamed(q):
-    """Names the columns a query leaves without a name as Postgres does: SELECT count(*) gives count."""
+def prepared(q):
+    """Names the columns a query leaves without a name as Postgres does: SELECT count(*) gives count. A table whose alias
+    names columns, orders o(a, b), becomes a subquery, whose columns can be renamed."""
     for select in q.find_all(exp.Select):
         for e in list(select.expressions):
             if not isinstance(e, (exp.Alias, exp.Aliases, exp.Column, exp.Star)):
                 e.replace(exp.alias_(e.copy(), name(figured(e) or "?column?")))
+        apart(select)
+    for t in list(q.find_all(exp.Table)):
+        if isinstance(t.this, exp.Identifier) and t.args.get("alias") and t.args["alias"].args.get("columns"):
+            alias, joins = t.args["alias"], t.args.get("joins")
+            t.set("alias", None), t.set("joins", None)
+            t.replace(exp.Subquery(this=exp.select("*").from_(t.copy()), alias=alias, joins=joins))
+
+
+def apart(select):
+    """Gives the second of two columns of one name another: id, id_2. Nothing can have asked for it by its name."""
+    names = [e.alias_or_name for e in select.expressions]
+    for i, e in enumerate(select.expressions):
+        if e.is_star or names[i] not in names[:i]:
+            continue
+        n = 2
+        while (new := f"{names[i]}_{n}") in names:
+            n += 1
+        names[i] = new
+        e.replace(exp.alias_(value(e).copy(), name(new)))
+
+
+def settled(q, columns):
+    """What `qualify` leaves in a form that cannot be rewritten: whole rows, `to_jsonb(o)`, are spelled out, for which
+    `columns(table)` names those of a base table; a subquery that is grouped by is there once, not twice; and of the
+    columns `*` stands for no two have one name."""
+    first = q
+    while isinstance(first, (exp.SetOperation, exp.Subquery)):
+        first = first.this
+    if isinstance(first, exp.Select):
+        apart(first)
+    for scope in traverse_scope(q):
+        select, parts = scope.expression, {}
+        if not isinstance(select, exp.Select):
+            continue
+        for alias, (node, source) in scope.selected_sources.items():
+            if not isinstance(source, exp.Table):
+                parts[alias] = source.expression.named_selects
+            elif isinstance(source.this, exp.Identifier):
+                parts[alias] = columns(source)
+        outer = any(j.side for j in select.find_all(exp.Join))
+        for c in list(select.find_all(exp.TableColumn, exp.Column)):
+            row = c.table if isinstance(c.this, exp.Star) else c.name if not isinstance(c, exp.Column) or not c.table else None
+            if not parts.get(row) or c.parent_select is not select and row in shadowed(c, select):
+                continue
+            its = [exp.column(name(n), table=name(row)) for n in parts[row]]
+            whole = exp.select(exp.TableColumn(this=name("_rowvioli_row"))).from_(exp.select(
+                *[exp.alias_(i.copy(), name(n)) for i, n in zip(its, parts[row])]).subquery(name("_rowvioli_row"))).subquery()
+            # the row an outer join did not find is null, and not a row of nulls
+            c.replace(exp.Case(ifs=[exp.If(this=exp.Is(this=exp.Anonymous(this="ROW", expressions=its), expression=exp.null()),
+                                           true=exp.null())], default=whole) if outer else whole)
+        if group := select.args.get("group"):
+            for e in list(group.find_all(exp.Subquery)):
+                for i, shown in enumerate(select.expressions, 1):
+                    if isinstance(e.parent, (exp.Group, exp.Rollup, exp.Cube, exp.GroupingSets)) and value(shown) == value(e):
+                        e.replace(exp.Literal.number(i))
+                        break
+
+
+def shadowed(node, select):
+    """The names of what the queries between a node and `select` read, which hide those out there."""
+    out, inside = set(), node.parent_select
+    while inside is not None and inside is not select:
+        out |= {t.alias_or_name for t in inside.find_all(exp.Table, exp.Subquery) if t.parent_select is inside}
+        inside = inside.parent_select
+    return out
 
 
 def figured(e):

@@ -13,6 +13,8 @@ from sqlglot import exp, parse_one
 from sqlglot.optimizer.qualify import qualify
 
 from rowvioli.lineage import Unknown, Unsupported, makers, touches, why
+from rowvioli.lineage.makers import numbered
+from rowvioli.lineage.question import prepared, settled
 
 
 @pytest.fixture
@@ -298,7 +300,7 @@ def test_what_the_review_found(shop):
     assert answer["rows"][0]["proven"] and made(answer) == {"raw_shop.orders": [(12,)]}
     with pytest.raises(Unknown, match="ONLY"):
         shop.why("marts.only")
-    assert "a whole row, o" in shop.why("marts.whole", {"id": 12})["notes"][0]
+    assert shop.why("marts.whole", {"id": 12})["rows"][0]["proven"] and "stored" not in shop.why("marts.whole", {"id": 12})
     assert made(shop.why("marts.arrays")) == {"marts.arrays": [([1, 2],)]}
     nodes = shop.manifest["nodes"]
     nodes["u"] = node("model", "unnamed", "select country, count(*), max(name)::text, 1 from raw_shop.customers group by 1")
@@ -400,12 +402,54 @@ def test_a_share_of_a_total_costs_no_square(shop):
     assert time.monotonic() - start < 15
 
 
-def test_two_columns_of_one_name_are_not_told_apart(shop):
+def test_two_columns_of_one_name_are_told_apart(shop):
     """The last of them was taken for both, and a row that had no part was proven to have one."""
     shop.manifest["nodes"]["d"] = node("test", "pairs", "select a.id, b.id from raw_shop.orders a join raw_shop.orders b on a.customer_id = b.customer_id")
     answer = shop.why("pairs")
-    assert {r["proven"] for r in answer["rows"]} == {False} and {r["made_of"] is None for r in answer["rows"]} == {True}
-    assert "two columns of one name" in answer["notes"][0]
+    assert "stored" not in answer and answer["notes"] == [] and all(r["proven"] for r in answer["rows"])
+    assert [(list(r["row"].values()), made(answer, i)["raw_shop.orders"]) for i, r in enumerate(answer["rows"])] == [
+        ([a, b], sorted({(a,), (b,)})) for a, b in [(10, 10), (10, 13), (11, 11), (12, 12), (13, 10), (13, 13)]]
+    shop.manifest["nodes"]["d"]["compiled_code"] = "select * from raw_shop.orders a join raw_shop.customers c on c.id = a.customer_id"
+    answer = shop.why("pairs", {"id": 12})
+    assert "stored" not in answer and answer["rows"][0]["row"]["id_2"] == 3 and made(answer) == {
+        "raw_shop.orders": [(12,)], "raw_shop.customers": [(3,)]}
+
+
+def test_keys_that_json_writes_otherwise_than_their_type(shop):
+    shop.target("""create type marts.pair as (a int, b text); create domain marts.tags as text[];
+        create table marts.pairs(id marts.pair primary key, v int); insert into marts.pairs values ('(1,"x y")', 1), ('(2,)', 2);
+        create table marts.tagged(id marts.tags primary key, v int); insert into marts.tagged values ('{a,"b c"}', 1), ('{}', 2);
+        create table marts.docs(id jsonb primary key, v int); insert into marts.docs values ('"a"', 1), ('{"a": 1}', 2);
+        create view marts.sums as select (select sum(v) from marts.pairs) a, (select sum(v) from marts.tagged) b, (select sum(v) from marts.docs) c""")
+    answer = shop.why("marts.sums")
+    assert answer["rows"][0]["proven"] and {t: len(rows) for t, rows in made(answer).items()} == {
+        "marts.pairs": 2, "marts.tagged": 2, "marts.docs": 2}
+
+
+def test_a_whole_row_that_an_outer_join_does_not_find_is_null(shop):
+    shop.target("""create view marts.docs as select c.id, to_jsonb(o) o, (select json_agg(r) from raw_shop.rates r where r.rate > c.id) r
+          from raw_shop.customers c left join raw_shop.orders o on o.customer_id = c.id and o.amount > 60;
+        create view marts.per as select c.id, c.name, to_jsonb(c) c, count(o) n from raw_shop.customers c
+          left join raw_shop.orders o on o.customer_id = c.id group by c.id""")
+    answer = shop.why("marts.docs", {"id": 2})
+    assert answer["rows"][0]["row"] == {"id": 2, "o": None, "r": None} and answer["rows"][0]["proven"] and "stored" not in answer
+    answer = shop.why("marts.docs", {"id": 1})
+    assert answer["rows"][0]["row"]["o"]["id"] == 10 and answer["rows"][0]["proven"] and "stored" not in answer
+    answer = shop.why("marts.per", {"id": 1})
+    assert answer["rows"][0]["row"]["n"] == 2 and answer["rows"][0]["proven"] and "stored" not in answer
+
+
+def test_a_tree_is_followed_from_its_leaf_to_its_root(shop):
+    shop.target("""create table marts.staff(id int primary key, boss int, name text);
+        insert into marts.staff values (1, null, 'Ada'), (2, 1, 'Bo'), (3, 2, 'Cy'), (4, 1, 'Di'), (5, null, 'Ed');
+        create view marts.chart as with recursive t(id, path, depth) as (select id, name, 1 from marts.staff where boss is null
+          union all select s.id, t.path || ' > ' || s.name, t.depth + 1 from marts.staff s join t on s.boss = t.id) select * from t""")
+    answer = shop.why("marts.chart", {"id": 3})
+    assert answer["rows"][0]["row"]["path"] == "Ada > Bo > Cy" and answer["rows"][0]["proven"]
+    assert made(answer) == {"marts.staff": [(1,), (2,), (3,)]}
+    with psycopg.connect(shop.target_url) as conn:
+        [seen] = touches(conn, "marts.staff", {"id": 2})["touches"]
+    assert [r["id"] for r in seen["rows"]] == [2, 3]
 
 
 def test_a_timeout_blames_no_row_that_did_nothing(shop):
@@ -477,7 +521,7 @@ def test_ctrl_c_ends_a_question_and_never_looks_like_an_answer(shop):
                               "and pid <> pg_backend_pid() and query like '%__history%' and now() - query_start > interval '0.3 s'")[0][0] == 1)
     p.send_signal(signal.SIGINT)
     out, err = p.communicate(timeout=30)
-    assert (p.returncode, out, err) == (130, "", "stopped by Ctrl+C\n")
+    assert (p.returncode, out, err) == (130, "", "canceled\n")
 
 
 def test_the_past_begins_where_the_change_log_is_whole(shop):
@@ -521,12 +565,13 @@ def test_lag_looks_at_two_rows_and_not_at_the_whole_partition(shop):
 
 
 def test_a_shape_without_a_rule_still_tells_its_changes(shop):
-    shop.target("create view marts.odd as with recursive t as (select customer_id, sum(amount) as s from raw_shop.orders group by 1 union select customer_id, s from t) select * from t")
+    shop.target("""create view marts.odd as with recursive t as (select customer_id, amount as s from raw_shop.orders
+        union all select customer_id, s from t) cycle s set again using path select customer_id, s from t where not again""")  # endless without
     start = moment(shop)
     shop.source("update orders set amount = 1 where id = 12")
     shop.load()
     answer = shop.why("marts.odd", {"customer_id": 3}, since=start)
-    assert answer["rows"][0]["made_of"] is None and "WITH RECURSIVE" in answer["notes"][0]
+    assert answer["rows"][0]["made_of"] is None and "SEARCH and CYCLE" in answer["notes"][0]
     assert answer["changes"][0]["by"][0]["rows"][0]["key"] == {"id": 12}
 
 
@@ -619,6 +664,15 @@ SHAPES = {
 "jsonb_agg": "select jsonb_agg(amount order by id)::text from base.orders where customer_id = 3",
 "json limit": "select id, to_json(day) js from base.orders order by id limit 3",
 "many unions": "select id from base.customers union all select customer_id from base.orders union all (select id from base.orders where id < 4 union select 1) union all select 7",
+"recursive": "with recursive t as (select id, customer_id c, 1 as n from base.orders where id < 4 union all select o.id, o.customer_id, t.n + 1 from base.orders o join t on o.id = t.id + 5) select * from t",
+"recursive distinct": "with recursive t(k, v) as (select customer_id, amount from base.orders union select c.id + 1, t.v from t, base.customers c where c.id = t.k) select k, sum(v) s from t group by k",
+"recursive numbers": "with recursive n(d) as (values (1) union all select d + 1 from n where d < 6) select n.d, count(o.id) c from n left join base.orders o on o.customer_id = n.d group by 1",
+"recursive read twice": "with recursive a as (select id, name from base.customers), t as (select id, name from a where id = 1 union all select a.id, t.name || a.name from a join t on a.id = t.id + 1) select x.id, y.name from t x join t y on y.id = x.id + 1",
+"names for columns of a table": "select o.a, x.k from base.orders o(a, b) join base.customers x(k) on x.k = o.b",
+"group by a subquery": "select (select c.id from base.customers c where c.id = o.customer_id) k, count(*) n from base.orders o group by 1",
+"distinct on an alias": "select distinct on (k) customer_id % 2 as k, id from base.orders order by k nulls last, id",
+"a whole row": "select md5(to_jsonb(o)::text) h, x::text t from base.orders o join (select id, name from base.customers) x on x.id = o.customer_id",
+"sum over what is not in": "select sum(s) from (select customer_id c, sum(sum(amount)) over (order by customer_id) s from base.orders group by 1) x where c not in (select id from base.customers where id < 3)",
 "distinct limit": "select distinct customer_id from base.orders order by customer_id limit 2",
 }
 
@@ -642,15 +696,20 @@ COLUMNS = {"base": {"orders": {"id": "int", "customer_id": "int", "amount": "num
 
 
 def qualified(sql):
-    return qualify(parse_one(sql, read="postgres"), schema=COLUMNS, dialect="postgres", validate_qualify_columns=False,
-                   quote_identifiers=True)
+    q = parse_one(sql, read="postgres")
+    prepared(q)
+    q = qualify(q, schema=COLUMNS, dialect="postgres", validate_qualify_columns=False, quote_identifiers=True)
+    settled(q, lambda t: list(COLUMNS["base"].get(t.name, ())))
+    return q
 
 
-def test_every_rule_proves_itself_and_leaves_no_maker_out(base):
+@pytest.mark.parametrize("part", range(4))  # so that they run beside each other
+def test_every_rule_proves_itself_and_leaves_no_maker_out(base, part):
     everything = {(t, at) for t in COLUMNS["base"] for at, in base.execute(f"select ctid::text from base.{t}").fetchall()}
     wrong = []
-    for shape, sql in SHAPES.items():
+    for shape, sql in list(SHAPES.items())[part::4]:
         q = qualified(sql)
+        reached = numbered(q)[2]  # the others are asked for what is absent, and read whole
         uses = makers(q, lambda t: parse_one("ctid::text", read="postgres"))
         found = {row: set() for row in base.execute(sql).fetchall()}
         for u in uses:
@@ -661,7 +720,7 @@ def test_every_rule_proves_itself_and_leaves_no_maker_out(base):
             """The query's rows over those of `rows`, (use, place), or over every row but one, (table, place)."""
             part = q.copy()
             for n, t in enumerate(list(part.find_all(exp.Table))):
-                if t.db == "base":
+                if t.db == "base" and (but or n in reached):
                     at = ", ".join(f"'{at}'" for use, at in rows if use == n) or "NULL"
                     keep = f"ctid::text in ({at})" if but is None else f"ctid::text <> '{but[1]}'" if but[0] == t.name else "true"
                     only = parse_one(f"select * from base.{t.name} where {keep}", read="postgres").subquery(
@@ -676,6 +735,8 @@ def test_every_rule_proves_itself_and_leaves_no_maker_out(base):
         tables = {u.number: u.table.name for u in uses}
         for row, rows in list(found.items())[:4]:
             of = {(tables[n], at) for n, at in rows}
+            if shape == "sum over what is not in":  # which any customer less would change, by its absence
+                continue
             if needed := [one for one in sorted(everything - of) if row not in over(rows, but=one)]:
                 wrong.append((shape, "a maker is missing", row, needed[0]))
         # what is known of a row takes nothing from it
@@ -696,8 +757,8 @@ def test_every_rule_proves_itself_and_leaves_no_maker_out(base):
 
 
 @pytest.mark.parametrize("sql, said", [
-    ("with recursive t as (select 1 as a union all select a + 1 from t where a < 3) select a from t", "RECURSIVE"),
-    ("select o.a from base.orders o(a, b, c, d)", "names for columns")])
+    ("with recursive t as (select id a from base.orders union all select a + 1 from t where a < 3) cycle a set c using p select a from t", "CYCLE"),
+    ("select a.id, b.id from base.orders a, base.orders b", "two columns of one name")])
 def test_a_shape_without_a_rule_is_named(sql, said):
     with pytest.raises(Unsupported, match=said):
-        makers(qualified(sql), lambda t: parse_one("to_jsonb(ctid::text)", read="postgres"))
+        makers(qualify(parse_one(sql, read="postgres"), schema=COLUMNS, dialect="postgres"), lambda t: parse_one("to_jsonb(ctid::text)", read="postgres"))

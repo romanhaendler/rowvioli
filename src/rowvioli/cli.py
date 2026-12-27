@@ -250,8 +250,9 @@ def print_lineage(a):
         except Unknown as e:
             raise SystemExit(str(e)) from None
         except adbc.Error as e:  # shown, unlike a run's: the answer itself holds the row's values
-            if getattr(e, "canceled", False):
-                raise KeyboardInterrupt from None
+            if getattr(e, "canceled", False):  # by Ctrl+C, or in the database: ADBC says the same of both
+                work.out("canceled\n")
+                raise SystemExit(130) from None
             text = reason.WRAPPER.sub("", str(e)).split("\nLINE ")[0].split("\n\nQuery was")[0]
             raise SystemExit("the target: " + reason.scrub(reason.target_secrets(), text)) from None
     if a.json:
