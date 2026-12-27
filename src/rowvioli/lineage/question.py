@@ -119,6 +119,7 @@ class Question:
         nodes = [n for n in (manifest or {}).get("nodes", {}).values() if n["resource_type"] in ("model", "test")]
         self.snapshots = [n["name"] for n in (manifest or {}).get("nodes", {}).values() if n["resource_type"] == "snapshot"]
         self.aggregates = frozenset(name for name, in ask("SELECT DISTINCT proname FROM pg_proc WHERE prokind = 'a'"))
+        [(self.database,)] = ask("SELECT current_database()")
         self.named = {}
         for n in nodes:
             self.named.setdefault(n["name"], []).append(n)
@@ -188,6 +189,7 @@ class Question:
             **{k: own.args.get(k) for k in ("recursive", "search", "cycle") if own}) if ready or own else None)
         for select in q.find_all(exp.Select):
             self.dependent(select)
+        unread(q)
         return q
 
     def body(self, r, path):
@@ -218,7 +220,10 @@ class Question:
         for node in tables:
             if node.args.get("only") or node.args.get("sample") or isinstance(node.parent, exp.TableSample):
                 raise Unknown(f"the SQL reads a part of {node.name} by ONLY or TABLESAMPLE, which is not followed")
-            text = exp.Table(**{k: node.args[k].copy() for k in ("this", "db", "catalog") if node.args.get(k)}
+            if node.catalog and node.catalog != self.database:
+                raise Unknown(f"the SQL reads {node.catalog}.{node.db}.{node.name}, but this is the database {self.database}: "
+                              "take the manifest.json that dbt wrote for this one")
+            text = exp.Table(**{k: node.args[k].copy() for k in ("this", "db") if node.args.get(k)}
                              ).sql("postgres")
             if (r := self.relation(text)) is None:
                 raise Unknown(f"{text}, which the SQL reads, is no table or view that this role sees")
@@ -389,10 +394,10 @@ class Question:
             raise Refused(e) from None
         self.execute("RELEASE SAVEPOINT tried")
 
-    def followed(self, known):
+    def followed(self, known, wide=False):
         """The uses of the leaves with the queries for their makers, None where a rule is missing."""
         try:
-            return makers(self.query, self.place_of, known, aggregates=self.aggregates)
+            return makers(self.query, self.place_of, known, aggregates=self.aggregates, wide=wide)
         except Unsupported as e:
             return self.untold(f"no rule for {e}")
 
@@ -407,9 +412,10 @@ class Question:
             try:
                 with self.tried():
                     out = self.proof(row)
-                if out["proven"] or last or not self.where:
+                if out["proven"] or last:
                     return out
-                self.uses = self.followed({})  # a value may be equal in one type and not in another
+                # a value may be equal in one type and not in another, and a running total need the rows after it
+                self.uses = self.followed({}, wide=True)
             except Refused as e:
                 # or not fit where it is taken to, as 37.5 not the integer side of a union
                 self.uses = self.untold(str(e)) if last or e.late or not self.where else self.followed({})
@@ -563,11 +569,7 @@ class Question:
 
     def forgotten(self):
         """{leaf: the moment before which its change log is not complete}, for the leaves with `log_keep`."""
-        # asked of the catalog first: an error would end the transaction
-        [(allowed,)] = self.ask("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE "
-                                "n.nspname = '_rowvioli' AND c.relname = 'tables' AND "
-                                "has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')")
-        if not allowed:
+        if not self.allowed():
             if self.logs:
                 self.notes.append("this role may not read _rowvioli.tables: where a table has log_keep, changes before "
                                   "it may be missing")
@@ -583,6 +585,12 @@ class Question:
                                      f"_loaded_at FROM {self.log(n)} ORDER BY {key}, _loaded_at) f WHERE _op = 'U'")
                 out[n] = max(first, lost or first)
         return out
+
+    def allowed(self):
+        """Whether this role may read _rowvioli.tables. Asked of the catalog: an error would end the transaction."""
+        return bool(self.ask("SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE "
+                             "n.nspname = '_rowvioli' AND c.relname = 'tables' AND "
+                             "has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')"))
 
     def broken(self, leaf):
         """[(moment, what)] from which on the history of a leaf has its rows and values under today's key and types."""
@@ -800,6 +808,24 @@ def settled(q, columns):
                     if isinstance(e.parent, (exp.Group, exp.Rollup, exp.Cube, exp.GroupingSets)) and value(shown) == value(e):
                         e.replace(exp.Literal.number(i))
                         break
+
+
+def unread(q):
+    """Empties the columns with a window that nothing above them reads: its partition would make rows it has no part in."""
+    asked = {}
+    for scope in reversed(traverse_scope(q)):  # who reads before what is read
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            continue
+        if id(select) in asked and not isinstance(select.parent, exp.SetOperation) and not any(
+                select.args.get(k) for k in ("distinct", "limit", "offset", "fetch")):
+            for e in select.expressions:
+                if e.alias_or_name not in asked[id(select)] and e.find(exp.Window):
+                    e.replace(exp.alias_(exp.null(), name(e.alias_or_name)))
+        for alias, source in scope.sources.items():
+            if not isinstance(source, exp.Table):
+                asked.setdefault(id(source.expression), set()).update(
+                    c.name for c in select.find_all(exp.Column) if c.table == alias or not c.table)
 
 
 def shadowed(node, select):

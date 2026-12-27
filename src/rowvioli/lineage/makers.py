@@ -6,7 +6,8 @@ One rule per shape of a SELECT (Cui and Widom 2000, and Perm after them):
 
   plain        a row carries the place from the part it was joined from
   aggregated   the original beside its plain form, the same FROM and WHERE, joined on the group
-  windowed     the same, joined on the partition of a window; for lag and lead by one on the row and that one
+  windowed     the same, joined on the partition of a window, and where the function looks only at the rows up to this
+               one, as a running total does, on the order; for lag and lead by one on the row and that one
   limited      the same, joined on the row; under OFFSET every row counts
   UNION        the rows of the side that has the table
   RECURSIVE    the first rows, or those a step adds, with their place; the later steps carry it on
@@ -18,6 +19,7 @@ total has every row as a maker of every row, and would grow with their square.
 
 One use at a time, because the makers of two sums side by side would come as every pair of them. What has no rule raises
 Unsupported. That the rules are right is not taken on trust: `why` runs the query over the makers alone and compares."""
+import re
 from typing import NamedTuple
 
 from sqlglot import exp
@@ -37,7 +39,7 @@ class Use(NamedTuple):
     query: exp.Query   # the columns of the original and _place, a row for each maker, some more than once
 
 
-def makers(query, place, known=None, only=None, aggregates=AGGREGATES):
+def makers(query, place, known=None, only=None, aggregates=AGGREGATES, wide=False):
     """The uses of base tables in `query`, whose columns must name their tables (sqlglot's `qualify`), each with the
     query that gives the makers. A use whose rows make none, as in NOT EXISTS, is left out. `place(table)` gives the
     expression that identifies a row of a base table.
@@ -47,14 +49,15 @@ def makers(query, place, known=None, only=None, aggregates=AGGREGATES):
     tables; the rows with other values are then not whole, so filter them out.
 
     `only(table)` gives a condition on a base table where only the makers that meet it are asked for, or None to leave its
-    uses out. `aggregates` are the names of aggregate functions sqlglot may not know."""
+    uses out. `aggregates` are the names of aggregate functions sqlglot may not know. `wide` gives a running total the rows
+    after it too: where the order hangs on a sum, some of its rows alone may put it elsewhere."""
     known = {c: exp.null() if v is None else exp.Literal.string(str(v)) for c, v in (known or {}).items()}
     query, tables, reached = numbered(query)
     out = []
     for n in sorted(reached):
         condition = only(bare(tables[n])) if only else None
         if not only or condition is not None:
-            q = Follow(n, tables[n], place, condition, aggregates).query(query, {}, known, set(named(query)))
+            q = Follow(n, tables[n], place, condition, aggregates, wide).query(query, {}, known, set(named(query)))
             out += [Use(n, bare(tables[n]), q)] if q is not None else []
     return out
 
@@ -171,8 +174,8 @@ def bare(table):
 class Follow:
     """Rewrites queries for one use of a table. Each method returns None where the use is not in reach."""
 
-    def __init__(self, use, table, place, condition, aggregates):
-        self.use, self.aggregates, self.n = use, aggregates, 0
+    def __init__(self, use, table, place, condition, aggregates, wide):
+        self.use, self.aggregates, self.wide, self.n = use, aggregates, wide, 0
         # the place inside, where a system column can be read
         self.base = exp.select(exp.Star(), aliased(place(bare(table)), PLACE)).from_(bare(table))
         if condition is not None:
@@ -305,10 +308,10 @@ class Follow:
         aggregates = [a for a in own(exp.AggFunc, exp.Grouping, exp.Anonymous) if id(a) not in in_window and (
             not isinstance(a, exp.Anonymous) or a.name.lower() in self.aggregates)]
         aggregated = bool(group or aggregates or q.args.get("having"))
+        limited = any(q.args.get(k) for k in ("limit", "offset", "fetch"))
         if aggregated and windows:
             return self.select(split(q, aggregates), ctes, known, need)
         on = distinct.args.get("on") if distinct else None
-        limited = any(q.args.get(k) for k in ("limit", "offset", "fetch"))
         # what is added to the original would be distinct too; and a key joins none of what OFFSET skips
         if limited and (aggregated or windows or on) and (distinct or q.args.get("offset")):
             whole = q.copy()
@@ -324,20 +327,21 @@ class Follow:
                 raise Unsupported(f"a whole row, {c.table if isinstance(c.this, exp.Star) else c.name}")
 
         # what a row has in common with its makers: pairs of an expression over the row and one over the maker, and for
-        # each window on its own
+        # each window on its own, with the order in which the makers come before the row or after it
         if aggregated:
-            shared = [[(e, e) for e in grouped(q)]]
+            shared = [([(e, e) for e in grouped(q)], None)]
         elif windows:
             named_windows = {w.name: w for w in q.args.get("windows") or []}
-            shared = [pairs for w in windows for pairs in seen(w, named_windows)]
-            shared = {tuple(e.sql() for pair in pairs for e in pair): pairs for pairs in shared}.values()
+            shared = [one for w in windows for one in seen(w, named_windows, self.wide or q.meta.get("sets"))]
+            shared = {(tuple(e.sql() for pair in pairs for e in pair), order and (order[0], *(e.sql() for e in order[1]))): (pairs, order)
+                      for pairs, order in shared}.values()
         elif on:
-            shared = [[(e, e) for e in (at(q, e) for e in (on.expressions if isinstance(on, exp.Tuple) else [on]))]]
+            shared = [([(e, e) for e in (at(q, e) for e in (on.expressions if isinstance(on, exp.Tuple) else [on]))], None)]
         elif q.args.get("offset"):  # what it skips counts too
-            shared = [[]]
+            shared = [([], None)]
         elif limited:  # as text: both sides compute it of the same row, and json has no equality
             row = text([value(e) for e in q.expressions])
-            shared = [[(row, row)]]
+            shared = [([(row, row)], None)]
         else:
             shared = None
 
@@ -350,16 +354,19 @@ class Follow:
                 out.append(self.across(plain, *apart) if apart else plain.select(aliased(place, PLACE), copy=False))
             return united(out)
         alike = {}  # windows often differ in the partition alone: one reading for all that know the same
-        for keys in shared:
+        for keys, order in shared:
             # a known value holds for the makers too where the column is one they have in common
             mine = {k.sql("postgres") for k, its in keys if k is its} if not limited or q.args.get("offset") else {
                 e.sql("postgres") for e in given.values()}
             same = [n for n, e in given.items() if n in known and e.sql("postgres") in mine and not sets(group)]
-            alike.setdefault(tuple(same), []).append(keys)
+            alike.setdefault(tuple(same), []).append((keys, order))
         out = []
         for same, many in alike.items():
             ks = [[(self.fresh("k"), record(e), record(its)) for e, its in (
-                [zip(*keys)] if keys and not sets(group) else [([e], [its]) for e, its in keys])] for keys in many]
+                [zip(*keys)] if keys and not sets(group) else [([e], [its]) for e, its in keys])] for keys, _ in many]
+            # those of the order as they are, to be compared by their own type
+            for one, (_, order) in zip(ks, many):
+                one += [(self.fresh("k"), e.this, e.this) for e in (order[1] if order else [])]
             for plain, place, apart in self.parts(q, ctes, [(given[n], known[n]) for n in same],
                                                   [aliased(its.copy(), k) for one in ks for k, _, its in one], True):
                 plain = self.across(plain, *apart) if apart else plain.select(
@@ -372,8 +379,12 @@ class Follow:
         `ks` has them as (name, over the row, over the maker)."""
         o, p, a, original, group = self.fresh("o"), self.fresh("p"), self.fresh("a"), q.copy(), q.args.get("group")
         added, matches = [aliased(e.copy(), k) for one in ks for k, e, _ in one], []
-        for keys, one in zip(many, ks):
-            match = [exp.EQ(this=column(o, k), expression=column(p, k)) for k, _, _ in one]
+        for (keys, order), one in zip(many, ks):
+            ordered = one[len(one) - len(order[1]):] if order else []
+            match = [exp.EQ(this=column(o, k), expression=column(p, k)) for k, _, _ in one[:len(one) - len(ordered)]]
+            if order:
+                before, after = (p, o) if order[0] == "up to" else (o, p)
+                match.append(upto([(column(before, k), column(after, k), e) for (k, _, _), e in zip(ordered, order[1])]))
             if sets(group):  # a row of one grouping set has only the columns of that set in common
                 gs = [self.fresh("g") for _ in keys]
                 added += [aliased(exp.Anonymous(this="GROUPING", expressions=[k.copy()]), g) for g, (k, _) in zip(gs, keys)]
@@ -674,14 +685,40 @@ def partition(window, named_windows):
     return partition(other, named_windows) if other is not None and other is not window else []
 
 
-def seen(window, named_windows):
-    """What a row has in common with the rows a window function looks at, once for each way there is one."""
+def upto(keys):
+    """That a row comes before another in an order, or beside it; `keys` has the value of each and how it is ordered."""
+    out = exp.true()
+    for one, other, by in reversed(keys):
+        less = (exp.GT if by.args.get("desc") else exp.LT)(this=one, expression=other)
+        null, value = (one, other) if by.args.get("nulls_first") else (other, one)
+        out = exp.or_(less, exp.and_(null.is_(exp.null()), value.is_(exp.null()).not_()),
+                      exp.and_(exp.NullSafeEQ(this=one.copy(), expression=other.copy()), out))
+    return exp.paren(out)
+
+
+def seen(window, named_windows, wide):
+    """What a row has in common with the rows a window function looks at, once for each way there is one: (pairs of
+    expressions that are equal, None or ("up to" this row or "from" it on, the order))."""
     by = [(e, e) for e in partition(window, named_windows)]
     source = window if window.args.get("order") else named_windows.get(window.alias, window)
     f, order = window.this, source.args.get("order")
     # only for the next row: further away it is found by counting those between, which are then makers too
-    if not isinstance(f, (exp.Lag, exp.Lead)) or not order or (f.args.get("offset") or exp.Literal.number(1)).sql() != "1":
-        return [by]
+    if not order:
+        return [(by, None)]
+    if not isinstance(f, (exp.Lag, exp.Lead)) or (f.args.get("offset") or exp.Literal.number(1)).sql() != "1":
+        *_, f = over(window)
+        spec, how = source.args.get("spec"), "from" if isinstance(f, exp.Lead) else "up to"
+        # a frame that ends at this row or before it, as the one that is not written does
+        ends = not spec or str(spec.args.get("end") or "CURRENT ROW").upper() == "CURRENT ROW" or str(
+            spec.args.get("end_side")).upper() == "PRECEDING"
+        wide = wide or re.match(r"(ntile|percent_rank|cume_dist)\b", f.sql("postgres"), re.I) or not isinstance(
+            f, (exp.Lag, exp.Lead)) and not ends
+        order = [e if isinstance(e, exp.Ordered) else exp.Ordered(this=e) for e in order.expressions]
+        # an offset is as a rule a positive number; of one that is not, nothing is known
+        offset = f.args.get("offset") if isinstance(f, (exp.Lag, exp.Lead)) else None
+        if wide or offset is not None and not (isinstance(offset, exp.Literal) and offset.is_int):
+            return [(by, None)]
+        return [(by, (how, order))]
     order = [e.this if isinstance(e, exp.Ordered) else e for e in order.expressions]
 
     def there(e):
@@ -689,7 +726,7 @@ def seen(window, named_windows):
         other.set("this", type(f)(this=e.copy()))
         return other
     # by the order, so with the rows of the same rank
-    return [by + [(e, e) for e in order], by + [(there(e), e) for e in order]]
+    return [(by + [(e, e) for e in order], None), (by + [(there(e), e) for e in order], None)]
 
 
 def split(q, aggregates):
@@ -715,4 +752,5 @@ def split(q, aggregates):
             outer.set(k, [n.transform(moved) for n in node])
         elif node:
             outer.set(k, node.transform(moved))
+    outer.meta["sets"] = sets(q.args.get("group"))  # a row is part of a sum in each set, of some only in part
     return outer.from_(inner.subquery(name("_rowvioli_g")))

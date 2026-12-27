@@ -65,6 +65,16 @@ while read -r test; do rowvioli why "$test" < /dev/null; done
 
 dbt writes into the manifest the compiled SQL of what it ran last. After `dbt test`, after `dbt run --select`, and for the models that a red test made `dbt build` skip, it is missing: run `dbt compile` before you ask. It writes `run_results.json` anew too, so read the failures first.
 
+### Two projects
+
+rowvioli and dbt need not know of each other: other repositories, other machines, other people. Asking needs three things.
+
+- **One database** that holds the mirrors and what dbt builds, as the question is one query there.
+- **dbt's `manifest.json`**, wherever it comes from, such as the artifact of its last production job: `rowvioli why revenue --manifest /artifacts/manifest.json`. It must be the one dbt wrote for this database; for views none is needed.
+- **A role that reads both.** The definitions of rowvioli are not needed, and `ROWVIOLI_TARGET_URL` is the only setting.
+
+Where the mirrors are in another Postgres database and dbt reads them as foreign tables (`postgres_fdw`), the makers and the proof work, but not `--since`: a foreign table shows neither its key nor its change log. A warehouse other than Postgres cannot be asked.
+
 ## What moved it
 
 With `--since` (a moment, or a time ago such as `7d`) the SQL is run over the base tables as they were after each publish since then, put together from the [change logs](target.md#history). A publish after which the row was another is shown, with its run and the changed rows that did it. Where one publish changed several rows, up to twenty are each tried on their own (`alone it gives …`), and those that changed nothing are left out. The time is that of the publish: when the mirror got the change, not when somebody made it at the source.

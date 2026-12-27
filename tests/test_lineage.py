@@ -14,7 +14,7 @@ from sqlglot.optimizer.qualify import qualify
 
 from rowvioli.lineage import Unknown, Unsupported, makers, touches, why
 from rowvioli.lineage.makers import numbered
-from rowvioli.lineage.question import prepared, settled
+from rowvioli.lineage.question import prepared, settled, unread
 
 
 @pytest.fixture
@@ -221,6 +221,21 @@ def test_a_failing_test_of_dbt_names_the_rows_of_the_source(shop):
     answer = shop.why("no_large", since=start)
     assert answer["rows"][0]["row"] == {"country": "FR"} and made(answer)["raw_shop.orders"] == [(12,)]
     assert answer["changes"][0]["by"][0]["rows"][0]["after"] == {"amount": Decimal("9999.00")}
+
+
+def test_a_dbt_project_that_knows_nothing_of_rowvioli(shop, tmp_path):
+    [(database,)] = shop.target("select current_database()")
+    sql = 'select sum(amount) as s from "{}"."raw_shop"."orders"'
+    for name, of in (("ours", database), ("theirs", "staging")):
+        (tmp_path / f"{name}.json").write_text(json.dumps({"nodes": {"m": node("model", "total", sql.format(of))}}))
+    (tmp_path / "empty").mkdir()
+    shop.dir = tmp_path / "empty"  # no definition, no project, no manifest here
+    r = shop.run("why", "total", "--manifest", str(tmp_path / "ours.json"))
+    assert (r.returncode, r.stderr) == (0, "") and "made of 4 of raw_shop.orders: proven" in r.stdout
+    r = shop.run("why", "total", "--manifest", str(tmp_path / "theirs.json"))
+    assert (r.returncode, r.stdout) == (1, "") and r.stderr == (
+        f"the SQL reads staging.raw_shop.orders, but this is the database {database}: take the manifest.json that dbt "
+        "wrote for this one\n")
 
 
 def test_nothing_is_written_and_the_connection_is_left_as_it_was(shop):
@@ -564,6 +579,20 @@ def test_lag_looks_at_two_rows_and_not_at_the_whole_partition(shop):
     assert made(shop.why("marts.steps", {"id": 12})) == {"raw_shop.orders": [(11,), (12,)]}
 
 
+def test_a_running_total_is_made_of_the_rows_up_to_it(shop):
+    shop.target("""create view marts.running as select id, sum(amount) over (partition by customer_id order by id desc) as down,
+        sum(amount) over (order by amount rows between 1 preceding and current row) as pair, lead(id, 2) over (order by id) as later from raw_shop.orders;
+        create view marts.down as select id, down from marts.running; create view marts.pair as select id, pair from marts.running;
+        create view marts.later as select id, later from marts.running""")
+    assert made(shop.why("marts.down", {"id": 13})) == {"raw_shop.orders": [(13,)]}
+    assert made(shop.why("marts.down", {"id": 10})) == {"raw_shop.orders": [(10,), (13,)]}
+    assert made(shop.why("marts.pair", {"id": 12})) == {"raw_shop.orders": [(11,), (12,), (13,)]}  # 5, 40, 70
+    assert made(shop.why("marts.later", {"id": 11})) == {"raw_shop.orders": [(11,), (12,), (13,)]}
+    with psycopg.connect(shop.target_url) as conn:
+        seen = {t["relation"]: {r["id"] for r in t["rows"]} for t in touches(conn, "raw_shop.orders", {"id": 13})["touches"]}
+    assert seen["marts.down"] == {10, 13} and seen["marts.pair"] == {10, 11, 12, 13}
+
+
 def test_a_shape_without_a_rule_still_tells_its_changes(shop):
     shop.target("""create view marts.odd as with recursive t as (select customer_id, amount as s from raw_shop.orders
         union all select customer_id, s from t) cycle s set again using path select customer_id, s from t where not again""")  # endless without
@@ -595,7 +624,7 @@ SHAPES = {
 "scalar global": "select id, amount/(select sum(amount) from base.orders) as share from base.orders",
 "window lag": "select id, amount - lag(amount) over (partition by customer_id order by id) as d from base.orders",
 "window sum": "select customer_id, day, sum(amount) over (partition by customer_id order by id) as running from base.orders",
-"agg+window": "select customer_id, sum(amount) as s, rank() over (order by sum(amount) desc) as r from base.orders group by customer_id",
+"agg+window": "select customer_id, sum(amount) as s, rank() over (order by coalesce(sum(amount), 0) desc) as r from base.orders group by customer_id",
 "having": "select customer_id, count(*) n from base.orders group by customer_id having count(*)>3",
 "global agg": "select count(*) n, sum(amount) s from base.orders where amount > 1000",
 "filter": "select customer_id, sum(amount) filter (where day>'2026-01-05') as s from base.orders group by 1",
@@ -673,6 +702,11 @@ SHAPES = {
 "distinct on an alias": "select distinct on (k) customer_id % 2 as k, id from base.orders order by k nulls last, id",
 "a whole row": "select md5(to_jsonb(o)::text) h, x::text t from base.orders o join (select id, name from base.customers) x on x.id = o.customer_id",
 "sum over what is not in": "select sum(s) from (select customer_id c, sum(sum(amount)) over (order by customer_id) s from base.orders group by 1) x where c not in (select id from base.customers where id < 3)",
+"running total down": "select id, sum(amount) over (partition by customer_id order by day desc, amount nulls first) s from base.orders",
+"moving average": "select id, avg(amount) over (order by day, id rows between 2 preceding and current row) a, max(id) over (order by amount desc nulls last, id rows between unbounded preceding and 1 preceding) m from base.orders",
+"to the end": "select id, sum(amount) over (order by id rows between current row and unbounded following) s, ntile(3) over (order by id) n from base.orders",
+"rank over names": "select id, rank() over w r, lag(amount, 2) over w l, lead(id, 3) over w f from base.orders window w as (partition by customer_id order by day, id)",
+"running total of a join": "select o.id, c.name, sum(o.amount) over (order by c.name, o.id) s from base.orders o left join base.customers c on c.id = o.customer_id",
 "distinct limit": "select distinct customer_id from base.orders order by customer_id limit 2",
 }
 
@@ -700,6 +734,7 @@ def qualified(sql):
     prepared(q)
     q = qualify(q, schema=COLUMNS, dialect="postgres", validate_qualify_columns=False, quote_identifiers=True)
     settled(q, lambda t: list(COLUMNS["base"].get(t.name, ())))
+    unread(q)
     return q
 
 
@@ -753,7 +788,7 @@ def test_every_rule_proves_itself_and_leaves_no_maker_out(base, part):
             to = {tuple(row) for u in ways for *row, place in base.execute(u.query.sql("postgres")).fetchall() if place}
             if to != {row for row, rows in found.items() if (table, at) in {(tables[n], a) for n, a in rows}}:
                 wrong.append((shape, "the other way round", table, at))
-    assert wrong == []
+    assert not wrong, "\n".join(map(str, wrong))
 
 
 @pytest.mark.parametrize("sql, said", [

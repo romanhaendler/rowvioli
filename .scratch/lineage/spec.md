@@ -48,5 +48,12 @@ The answer is a dict. Commands print it; a product takes it from `rowvioli.linea
 ## Tickets
 
 - `issues/01`: the makers, the past, the way back, the commands (built, for review)
-- `issues/02`: a graph for other tools in the form of OpenLineage (question to the owner)
+- `issues/02`: a graph for other tools in the form of OpenLineage (wontfix)
 - `issues/03`: the windows that still have a whole partition as makers (when somebody needs it)
+- `issues/04`: what random queries still find (open)
+
+## Where it stands
+
+**Decided (2026-12-27):** not part of rowvioli. It reads the SQL of the layer above the mirrors, and that layer is dbt's. The code asks nothing of the rest of rowvioli and stays on the branch `lineage`, to become a package of its own, or part of an application that shows the rows behind a number, when somebody needs it. `--since` reads the mirrors' change logs, which rowvioli keeps writing.
+
+Before others use it: who may see which rows, as an answer shows the values of the mirrors.
