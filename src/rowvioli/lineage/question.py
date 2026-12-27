@@ -8,6 +8,7 @@ which shows the run that moved the row. Everything is asked in one read-only tra
 import contextlib
 import json
 import re
+import time
 from decimal import Decimal
 
 from sqlglot import exp, parse_one
@@ -73,8 +74,14 @@ def asked(connection, manifest):
             from psycopg.rows import tuple_row
             cursor.row_factory = tuple_row
         def ask(query):
-            cursor.execute(query)
-            return cursor.fetchall()
+            start = time.monotonic()
+            try:
+                cursor.execute(query)
+                return cursor.fetchall()
+            except Exception as e:
+                # a cancel, which is Ctrl+C under ADBC, and a timeout are one SQLSTATE; a timeout takes its time
+                e.canceled = getattr(e, "sqlstate", None) == "57014" and not 0 < limit <= time.monotonic() - start + 0.05
+                raise
         # one snapshot for all, so that the makers are those of the row; fails in a transaction that asked something
         cursor.execute("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         try:
@@ -84,6 +91,8 @@ def asked(connection, manifest):
             # so that the catalog writes SQL in one way: other settings quote the names of types and double a backslash
             cursor.execute("SET LOCAL quote_all_identifiers = off")
             cursor.execute("SET LOCAL standard_conforming_strings = on")
+            cursor.execute("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")
+            limit = cursor.fetchone()[0] / 1000
             yield Question(ask, cursor.execute, manifest)
         except RecursionError:
             raise Unknown("the SQL is nested too deeply to be followed") from None
@@ -358,6 +367,8 @@ class Question:
             self.execute("ROLLBACK TO SAVEPOINT tried")
             raise
         except Exception as e:  # of any driver
+            if getattr(e, "canceled", False):
+                raise
             self.execute("ROLLBACK TO SAVEPOINT tried")  # which fails, and says so, where the connection is lost
             raise Refused(e) from None
         self.execute("RELEASE SAVEPOINT tried")

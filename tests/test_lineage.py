@@ -2,11 +2,13 @@
 import json
 import random
 import re
+import signal
 import time
 from decimal import Decimal
 
 import psycopg
 import pytest
+from conftest import until
 from sqlglot import exp, parse_one
 from sqlglot.optimizer.qualify import qualify
 
@@ -435,6 +437,22 @@ def test_a_threshold_that_two_rows_crossed_together_names_makers_only(shop):
     shop.load()
     [change] = shop.why("marts.large", {"c": 3}, since=start)["changes"]
     assert sorted(r["key"]["id"] for r in change["by"][0]["rows"]) == [20, 21]
+
+
+def test_ctrl_c_ends_a_question_and_never_looks_like_an_answer(shop):
+    """The canceled statement was taken for a past in which the SQL fails, and the command ended with 0."""
+    start = moment(shop)
+    shop.source("update orders set amount = 101 where id = 10")
+    shop.load()
+    # quick for the row as it is, slow for the one before
+    shop.target("""create view marts.slow_past as select id, amount, case when amount = 100 then (select count(*) from
+        generate_series(1, 200000000 + id)) end n from raw_shop.orders""")
+    p = shop.start("why", "marts.slow_past", "id=10", "--since", start)
+    until(lambda: shop.target("select count(*) from pg_stat_activity where datname = current_database() and state = 'active' "
+                              "and pid <> pg_backend_pid() and query like '%__history%' and now() - query_start > interval '0.3 s'")[0][0] == 1)
+    p.send_signal(signal.SIGINT)
+    out, err = p.communicate(timeout=30)
+    assert (p.returncode, out, err) == (130, "", "stopped by Ctrl+C\n")
 
 
 def test_the_past_begins_where_the_change_log_is_whole(shop):
