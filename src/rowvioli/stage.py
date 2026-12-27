@@ -25,19 +25,9 @@ def stage(conn, t):
     """Opens the connection, calls the connector and fills the TEMP staging table chunk by chunk. Returns the
     number of rows read."""
     connector = contract.connector(t["type"], f" on worker {t['worker']}")
-    t["catalog"] = getattr(connector, "catalog", None)  # the source's own, unless the connector says otherwise
-    if t["catalog"] not in (None, "data", "definition"):  # else a rule would take it for neither and act by halves
-        raise Exception(f'connector "{t["type"]}" says catalog = {t["catalog"]!r}, which is neither "data" nor '
-                        '"definition"; without the entry the source has a catalog of its own')
-    version = getattr(connector, "driver_version", None)
-    if version is not None and not (isinstance(version, str) and len(version) <= 200 and not CONTROL.search(version)):
-        raise Exception(f'connector "{t["type"]}" says a driver_version that is no text of one line and at most 200 '
-                        'characters, which every run records: give it a short one, such as "mylib 2.3.1", or none')
+    version = agreed(connector, t)
     sql(conn, "UPDATE _rowvioli.runs SET driver_version = $2, read_from = $3 WHERE run = $1",
         [t["run"], version, t["since"] and str(t["since"])])
-    if t["changed_at"] and not hasattr(connector, "read_changes"):  # a setting without effect looks like one that works
-        raise Exception(f'connector "{t["type"]}" cannot read what changed: take changed_at from the table, or give '
-                        "the connector a read_changes (docs/connector-guide.md)")
     try:
         connection = seal.unseal(os.environ["ROWVIOLI_KEY_FILE"], t["key_id"], t["source"], t["connection"])
     except Exception as e:
@@ -46,20 +36,12 @@ def stage(conn, t):
     connection, options = reason.Connection(connection), reason.Options(t["options"])
     options.pop("renamed", None)  # the run's, not the connector's (decision 54)
     batches = stream(connector.read_changes(connection, t["source_table"], options, t["changed_at"], t["since"])
-                     if t["since"] else connector.read(connection, t["source_table"], options), t["type"])
+                     if t["since"] else connector.read(connection, t["source_table"], options), t["type"], t["key"])
     if batches is None:
         raise Exception("the connector delivered nothing, not even the columns")
     decimals = [f.name for f in batches.schema if pa.types.is_decimal256(f.type)]  # staged as text by whole()
     batches = whole(batches, t)
-
-    def cut(name):  # Postgres keeps the first 63 bytes of a name, whole characters, and drops the rest (cases A20)
-        return name.encode()[:63].decode(errors="ignore")
-    if overlong := [n for n in batches.schema.names if cut(n) != n]:
-        twins = [n for n in batches.schema.names if cut(n) == cut(overlong[0])]
-        raise Exception(f"columns {' and '.join(twins)} of the source are equal in their first 63 bytes, the most "
-                        "Postgres keeps of a name: give them names in the source that differ there" if twins[1:] else
-                        f"column {overlong[0]} of the source is longer than 63 bytes, the most Postgres keeps of a name: "
-                        "give it a shorter name in the source")
+    short(batches.schema.names)
     t["own_types"] = {f.name for f in batches.schema if contract.OWN_TYPE.items() <= (f.metadata or {}).items()}
     typed = {f.name: f.metadata[contract.TYPE].decode(errors="replace") for f in batches.schema
              if contract.TYPE in (f.metadata or {})}
@@ -90,9 +72,7 @@ def stage(conn, t):
         return b
     if marked:
         batches = pa.RecordBatchReader.from_batches(batches.schema, map(noted, batches))
-    if (gone := [k for k in t["key"] or [] if k not in batches.schema.names]):
-        raise Exception(f"table {t['source_table']} has no column {', '.join(gone)}, which the key names: give the "
-                        "table a key of the columns it has: " + ", ".join(batches.schema.names))
+    named(t["key"], t["source_table"], batches.schema.names)
     with conn.cursor() as c:
         # the driver creates every decimal as numeric; Arrow's decimal128 keeps its precision and scale (decision 49).
         # A scale below 0 or above the precision needs Postgres 15 in the target: such a column stays numeric.
@@ -143,6 +123,45 @@ def stage(conn, t):
             f"{quote(n)} = CASE WHEN {quote(n)} = {v} THEN 'infinity' ELSE {quote(n)} END" for n, v in literal.items())
             + " WHERE " + " OR ".join(f"{quote(n)} = {v}" for n, v in literal.items()))
     return rows_read
+
+
+def agreed(connector, t):
+    """What a connector says of itself, checked before it reads; its driver_version. `rowvioli read` asks it too."""
+    t["catalog"] = getattr(connector, "catalog", None)  # the source's own, unless the connector says otherwise
+    if t["catalog"] not in (None, "data", "definition"):  # else a rule would take it for neither and act by halves
+        raise Exception(f'connector "{t["type"]}" says catalog = {t["catalog"]!r}, which is neither "data" nor '
+                        '"definition"; without the entry the source has a catalog of its own')
+    version = getattr(connector, "driver_version", None)
+    if version is not None and not (isinstance(version, str) and len(version) <= 200 and not CONTROL.search(version)):
+        raise Exception(f'connector "{t["type"]}" says a driver_version that is no text of one line and at most 200 '
+                        'characters, which every run records: give it a short one, such as "mylib 2.3.1", or none')
+    if t["changed_at"] and not hasattr(connector, "read_changes"):  # a setting without effect looks like one that works
+        raise Exception(f'connector "{t["type"]}" cannot read what changed: take changed_at from the table, or give '
+                        "the connector a read_changes (docs/connector-guide.md)")
+    return version
+
+
+def short(names):
+    """Fails where a column's name is longer than Postgres keeps."""
+    def cut(name):  # Postgres keeps the first 63 bytes of a name, whole characters, and drops the rest (cases A20)
+        return name.encode()[:63].decode(errors="ignore")
+    if overlong := [n for n in names if cut(n) != n]:
+        twins = [n for n in names if cut(n) == cut(overlong[0])]
+        raise Exception(f"columns {' and '.join(twins)} of the source are equal in their first 63 bytes, the most "
+                        "Postgres keeps of a name: give them names in the source that differ there" if twins[1:] else
+                        f"column {overlong[0]} of the source is longer than 63 bytes, the most Postgres keeps of a name: "
+                        "give it a shorter name in the source")
+
+
+TWICE = ("a key combination of ({}) occurs twice in the source: make it unique there, or give the table a key that "
+         "identifies a row")
+
+
+def named(key, table, columns):
+    """Fails where the key names a column the source has not."""
+    if gone := [k for k in key or [] if k not in columns]:
+        raise Exception(f"table {table} has no column {', '.join(gone)}, which the key names: give the table a key of "
+                        "the columns it has: " + ", ".join(columns))
 
 
 # the text of a type a connector names (contract.TYPE): a name and an optional []; a modifier only for numeric, since
@@ -314,10 +333,12 @@ def without_nul(batches, raised):
     return pa.RecordBatchReader.from_batches(batches.schema, clean())
 
 
-def stream(batches, connector_type):
+def stream(batches, connector_type, key=None):
     """The driver's ingest needs the schema before the first batch; a connector may return any iterator. None for
     one without a batch. What is no record batch, or one of another schema than the first, fails naming the
-    `connector_type`, instead of Arrow's words (ticket 17)."""
+    `connector_type`, instead of Arrow's words (ticket 17). So does a batch with the keys of the one before: it could
+    only end as a duplicate key, and from a source that answers every page with the same rows it would not end before
+    max_seconds (decision 65). A RecordBatchReader is taken as it is: a driver made it, not a loop over pages."""
     if isinstance(batches, pa.RecordBatchReader):
         return batches
     batches = iter(batches)
@@ -328,10 +349,22 @@ def stream(batches, connector_type):
         raise odd(first, connector_type)
 
     def checked():
+        previous = None
         for b in itertools.chain([first], batches):
             if not isinstance(b, pa.RecordBatch) or not b.schema.equals(first.schema):
                 raise odd(b, connector_type)
+            keys = b.select(key) if key and set(key) <= set(b.schema.names) else None  # else named() says it
+            if keys is not None and b.num_rows and previous is not None and keys.equals(previous):
+                # pages that lack the key are alike too, and a table with a null in it fails in any case
+                if empty := [k for k in dict.fromkeys(key) if keys.column(k).null_count]:
+                    raise Exception(f"the key column {empty[0]} is null in rows of the source or missing from its data, "
+                                    "where it may be named otherwise, also in case")
+                raise Exception(f'connector "{connector_type}" delivered {b.num_rows:,} row{"s"[:b.num_rows > 1]} with '
+                                "the same keys twice in a row: the source answers the next page with the page before, the "
+                                f"connector asks for it again, or the key ({', '.join(map(quote, key))}) does not "
+                                "identify a row")
             yield b
+            previous = keys
     return pa.RecordBatchReader.from_batches(first.schema, checked())
 
 

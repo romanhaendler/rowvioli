@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.12.0 (2026-12-27)
+
+Writing a connector for a source of your own is easier, for a person and for a coding agent, and one that is wrong stops sooner.
+
+To upgrade, install 0.12.0 and start the workers again: no `init`, no new version of the schema.
+
+Added:
+
+- **`rowvioli read erp [public.orders]`** reads the tables of a source as a run does and says what would arrive: rows, columns, types, nulls and whether the key holds, or why a run would fail. It writes nothing and needs no target and no key pair.
+- **`batch(rows, schema, left_out=())`** in `rowvioli.contract` makes the Arrow batch of a connector whose source gives dicts. It raises where Arrow's `from_pylist` says nothing: a field that is missing, which became null, `12.5` for an integer, which became `12`, a time that is cut or loses its zone. It names the column and the row, never the value.
+- **A skill for coding agents in the package**, `rowvioli-connector`: one page with a whole example and the rules. `rowvioli --help` prints where it lies.
+
+Changed:
+
+- **A run fails when a connector delivers a batch with the keys of the one before**, for a table with a key. A source that ignores the page number was read until `max_seconds` ended the run.
+- **If you use `rest`: a column of the definition that is in no object of the whole read fails the run**, where it became null in every row without a word. A misspelt name and a field the source renamed look like that. `rowvioli read` tells you before the workers do; correct the name under `columns`, or take the column out. A field that is missing in some objects stays null there, and a table without rows says nothing. An API that leaves out empty fields fails too while a field is empty in every object: leave such a column out until it has values.
+- The example in the documents checks the status of every answer and uses `batch`. **If you wrote a connector after the old one, look at yours**: a server's error with an empty body on a later page ended the read as if that were the last page, and a renamed field arrived as null.
+
 ## 0.11.1 (2026-12-25)
 
 **If you use `changed_at` without `at`, your next `apply` is refused until the table says one.** What is in the target already loads on, and nothing else changes: no `init`, no new version of the schema.

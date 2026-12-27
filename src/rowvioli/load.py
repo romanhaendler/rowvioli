@@ -18,6 +18,7 @@ import time
 
 from . import channel, reason, target
 from .channel import long, say
+from .definition import unordered
 from .plan import acting, check, fit, owned
 from .publish import diff, publish
 from .reason import lost, missing_value, pasted, plain, reason_line, target_secrets
@@ -100,11 +101,8 @@ def claim(conn, worker, source, table, since=""):
     except BaseException:
         sql(conn, "ROLLBACK")
         raise
-    t["options"] = json.loads(t["options"])  # the source's options, overridden by the table's
-    # a dict under columns is stored as pairs (definition.ordered), any other value as written; `pinned` are the types
-    # the definition gives, none where a connector of one's own takes another value there
-    if isinstance(c := t["options"].get("columns"), list) and all(isinstance(p, list) and len(p) == 2 for p in c):
-        t["options"]["columns"] = dict(c)
+    t["options"] = unordered(json.loads(t["options"]))  # the source's options, overridden by the table's
+    # `pinned` are the types the definition gives, none where a connector of one's own takes another value there
     t["pinned"] = c if isinstance(c := t["options"].get("columns"), dict) else {}
     t["name"] = f"{t['schema']}.{t['table']}"
     t["mirror"] = f"{quote(t['schema'])}.{quote(t['table'])}"

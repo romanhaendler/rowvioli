@@ -10,13 +10,16 @@ import time
 from pathlib import Path
 
 import adbc_driver_postgresql.dbapi as adbc
+import pyarrow as pa
 
-from . import apply, contract, definition, reason, seal, target, work
+from . import apply, contract, definition, reason, seal, stage, target, work
 
 
 def main():
-    p = argparse.ArgumentParser(prog="rowvioli", epilog="ROWVIOLI_TARGET_URL: the target, a postgresql:// URL. "
-                                "ROWVIOLI_KEY_FILE: the private key of run, work and list, without it worker.key here.")
+    # raw, with the path on a line of its own: wrapped at a hyphen it could not be copied
+    p = argparse.ArgumentParser(prog="rowvioli", formatter_class=argparse.RawDescriptionHelpFormatter, epilog="ROWVIOLI_TARGET_URL: the target, a postgresql:// URL.\n"
+                                "ROWVIOLI_KEY_FILE: the private key of run, work and list, without it worker.key here.\n"
+                                f"A source no connector reads: this shows how to write one:\n{contract.SKILL}")
     p.add_argument("--version", action="version", version=importlib.metadata.version("rowvioli"))
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="create the schema _rowvioli in the target")
@@ -26,6 +29,10 @@ def main():
     lp = sub.add_parser("list", help="print the tables of a source")
     lp.add_argument("source")
     lp.add_argument("--definition", help="directory of the definition (default: sources here; without it, the target)")
+    dp = sub.add_parser("read", help="read a source as a run would and say what would arrive; needs no target")
+    dp.add_argument("source")
+    dp.add_argument("table", nargs="?")
+    dp.add_argument("--definition", default="sources", help="directory of the definition (default: sources)")
     ap = sub.add_parser("apply", help="write the definition into the target")
     ap.add_argument("directory", nargs="?", default="sources", help="directory of the definition (default: sources)")
     ap.add_argument("--check", action="store_true", help="only read and check the definition")
@@ -126,6 +133,8 @@ def command(a):
         work.ask(apply.apply, a.directory, a.key or str(Path(a.directory).resolve().parent / "worker.pub"), a.init)
     elif a.command == "list":
         print_tables(None if from_target else a.definition or "sources", a.source)
+    elif a.command == "read":
+        sys.exit(read_tables(a.definition, a.source, a.table))
     elif a.command == "status":
         sys.exit(work.ask(print_status, a.source or "", a.table or "", (a.grace or "5m") if a.check else None))
     elif a.command in ("run", "work"):
@@ -206,6 +215,95 @@ def shown(text):
     return "\n".join(map(reason.plain, text.split("\n")))
 
 
+def defined(directory, name):
+    """One source of the definition, its placeholders filled in, and its tables."""
+    sources, tables, _ = definition.read(directory, os.environ, only=name)
+    s = next((s for s in sources if s["name"] == name), None)
+    if s is None:
+        raise SystemExit(f"{directory} has no source {name}")
+    return s, [t for t in tables if t["source"] == name]
+
+
+def printed(line):
+    """A line on stdout. A reader that has gone, as `head` after its lines, ends the command without a word: only here,
+    as a broken pipe of the connector is a failure to report."""
+    try:
+        print(line, flush=True)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # or Python writes the rest again at its end
+        raise SystemExit(1) from None
+
+
+def read_tables(directory, name, table=None):
+    """`rowvioli read` (decision 65): each table read to its end by its connector, as a run reads it, and held against
+    the contract and its key. Prints what would arrive, never a value; returns 1 if a table failed. For who writes a
+    connector or a definition: it writes nothing and needs neither a target nor a key pair."""
+    s, tables = defined(directory, name)
+    if table and not (tables := [t for t in tables if t["source_table"] == table]):
+        raise SystemExit(f"{directory}: source {name} has no table {table}")
+    connector = contract.connector(s["type"])
+    values = reason.connection_values(s["connection"], reason.READABLE.get(s["type"], ()))
+    failed = 0
+    for t in tables:
+        options = definition.unordered({**s["options"], **t["options"]})
+        options.pop("renamed", None)  # the run's, not the connector's (decision 54)
+        try:
+            stage.agreed(connector, t := {"type": s["type"], **t})
+            for line in arriving(connector.read(reason.Connection(s["connection"]), t["source_table"],
+                                                reason.Options(options)), s["type"], t):
+                printed(reason.plain(line))
+        except Exception as e:  # a driver may quote the connection in its message
+            failed = 1
+            line = isinstance(e, KeyError) and reason.missing_value(e, name, t["source_table"])
+            line = reason.plain(reason.scrub(values, line)) if line else reason.reason_line(
+                values, e, "reading the source", t["source_table"], name, keyless=not t["key"])
+            printed(reason.plain(t["source_table"]) + ": failed: " + line)
+    return failed
+
+
+def arriving(batches, type, t):
+    """Reads `batches` to the end; the lines that say what they hold."""
+    batches = stage.stream(batches, type, t["key"])
+    if batches is None:
+        raise Exception("the connector delivered nothing, not even the columns")
+    schema, rows, count, largest, nulls, keys = batches.schema, 0, 0, 0, [0] * len(batches.schema), []
+    stage.short(schema.names)
+    batches = stage.whole(batches, t)
+    stage.named(t["key"], t["source_table"], schema.names)
+    for b in batches:
+        rows, count, largest = rows + b.num_rows, count + 1, max(largest, b.nbytes)
+        nulls = [n + c.null_count for n, c in zip(nulls, b.columns)]
+        if t["key"]:  # shortcut: the key columns of the whole table in memory, when that is too much ask the target
+            keys.append(pa.record_batch([key_column(b.column(k)) for k in t["key"]], names=t["key"]))
+    if t["key"]:
+        if empty := [k for k in t["key"] if nulls[schema.names.index(k)]]:
+            raise Exception(f"a key column of ({', '.join(map(target.quote, t['key']))}) is null in a row of the source: "
+                            f"{', '.join(empty)}")
+        try:
+            unique = not keys or rows == pa.Table.from_batches(keys).group_by(t["key"]).aggregate([]).num_rows
+        except pa.ArrowNotImplementedError:  # a list, say, which Postgres can compare
+            unique = None
+        if unique is False:
+            raise Exception(stage.TWICE.format(", ".join(map(target.quote, t["key"]))))
+    yield (f"{t['source_table']}: {rows:,} row{'' if rows == 1 else 's'} in {count:,} batch{'' if count == 1 else 'es'}"
+           + (f", the largest of {largest / 2**20:,.0f} MB; " if largest >= 2**20 else "; ")
+           + (f"the key ({', '.join(t['key'])}) is " + ("unique" if unique else "not checked, its type only the target "
+                                                        "compares") if t["key"] else "no key"))
+    width = max(map(len, schema.names), default=0)
+    for f, n in zip(schema, nulls):
+        named = (f.metadata or {}).get(contract.TYPE)  # the type the target casts the text to
+        yield (f"  {f.name.ljust(width)}  {named.decode(errors='replace') if named else f.type}"
+               + ("  null in every row" if rows and n == rows else f"  null in {n:,}" if n else ""))
+
+
+def key_column(c):
+    """A key's column in a type Arrow groups, copied: a part of a batch that came through Arrow's C interface keeps
+    all its columns in memory."""
+    c = c.storage if isinstance(c.type, pa.BaseExtensionType) else c
+    c = c.dictionary_decode() if pa.types.is_dictionary(c.type) else c
+    return c.take(pa.array(range(len(c)), pa.int64()))
+
+
 def print_tables(directory, name):
     """The tables of a source from its connector's `tables`, as lines for the source's tables block."""
     if directory is None:  # no definition here: the connection `apply` stored in the target, opened with the worker key
@@ -221,10 +319,7 @@ def print_tables(directory, name):
         except Exception as e:
             raise SystemExit(f"the connection of source {name} cannot be decrypted: {e}")
     else:
-        sources, _, _ = definition.read(directory, os.environ, only=name)
-        s = next((s for s in sources if s["name"] == name), None)
-        if s is None:
-            raise SystemExit(f"{directory} has no source {name}")
+        s, _ = defined(directory, name)
     connector = contract.connector(s["type"])
     if not hasattr(connector, "tables"):
         raise SystemExit(f"connector {s['type']} of source {name} cannot list tables")

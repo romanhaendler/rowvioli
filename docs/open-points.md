@@ -1,6 +1,6 @@
 # Open points
 
-What is undecided, unverified or unbuilt as of 2026-12-25, before the release of 0.11.1.
+What is undecided, unverified or unbuilt as of 2026-12-27, before the release of 0.12.0.
 
 ## Decisions for the owner
 

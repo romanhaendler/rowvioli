@@ -50,7 +50,7 @@ A JSON file holds objects, as an array or one per line. Each key becomes a colum
 
 An option the reader does not know fails the run. The options are those of DuckDB's `read_csv`, `read_xlsx`, `read_parquet` and `read_json`; for JSON, `maximum_depth` and `records` are fixed.
 
-**`rest`** reads a JSON array of flat objects from `url` + `path`, or, with the option `rows`, from a field of the answer. The connection has `url` and optionally `token`, sent as a Bearer header. `path` is a path on the connection's host and, like every option, is stored as written and readable, so a secret belongs in the `token` and not in a query string of the `path`; it starts with `/`, and one that would lead the token elsewhere (`.evil.com/x`) fails the run and `apply`. A table needs `path` and `columns`, which names every column with a type: `text`, `int8`, `float8`, `bool`, `date`, `timestamp` or `timestamptz`. The mirror has the columns in the order `columns` names them. A field not named is left out, a missing field in some objects is null, and a named column that is absent from every object of an answer is empty, as an API that leaves out null fields means it. The columns named are the catalog: a column taken out of `columns` leaves the mirror and stays in the change log, and a type changed to another family goes and comes back, both by the definition (a table without a change log stops and says how to drop the column). A renamed field is a new column unless the table says `renamed`. A field that is present with `null` stays a null. A value that is not of its column's type fails the run, naming the column and the type and never the value: `readings: column temp is not float8 in every row; change the value at the source, or its type under columns`. The connector sets no timeout; `max_seconds` bounds the run. With `page = "page"` that query parameter counts from 1 and the connector asks until a page comes back empty, and fails the run if a page repeats the one before; without `page` there is one request. The pages of one read share a connection, and a cookie a page sets is sent with the next. `rows` names the field that holds the array, one name or several joined by dots (`data`, `result.items`); without it the answer itself is the array. Paging ends when the array in the field is empty. An answer without the field, or with something else than an array of flat objects there, fails the run and names `rows`. An empty first page publishes an empty table. A `timestamptz` without a zone is read as UTC. For other paging or headers, write a [custom connector](#a-custom-connector-complete).
+**`rest`** reads a JSON array of flat objects from `url` + `path`, or, with the option `rows`, from a field of the answer. The connection has `url` and optionally `token`, sent as a Bearer header. `path` is a path on the connection's host and, like every option, is stored as written and readable, so a secret belongs in the `token` and not in a query string of the `path`; it starts with `/`, and one that would lead the token elsewhere (`.evil.com/x`) fails the run and `apply`. A table needs `path` and `columns`, which names every column with a type: `text`, `int8`, `float8`, `bool`, `date`, `timestamp` or `timestamptz`. The mirror has the columns in the order `columns` names them. A field not named is left out, and a field that is missing in some objects is null there, as an API that leaves out null fields means it. A named column that is in no object of the whole read fails the run, as a misspelt name and a field the source renamed look like that: `readings: column temp is in no object that /v1/readings answered; correct its name under columns, or take it out`. The columns named are the catalog: a column taken out of `columns` leaves the mirror and stays in the change log, and a type changed to another family goes and comes back, both by the definition (a table without a change log stops and says how to drop the column). A renamed field is a new column unless the table says `renamed`. A field that is present with `null` stays a null. A value that is not of its column's type fails the run, naming the column and the type and never the value: `readings: column temp is not float8 in every row; change the value at the source, or its type under columns`. The connector sets no timeout; `max_seconds` bounds the run. With `page = "page"` that query parameter counts from 1 and the connector asks until a page comes back empty, and fails the run if a page repeats the one before; without `page` there is one request. The pages of one read share a connection, and a cookie a page sets is sent with the next. `rows` names the field that holds the array, one name or several joined by dots (`data`, `result.items`); without it the answer itself is the array. Paging ends when the array in the field is empty. An answer without the field, or with something else than an array of flat objects there, fails the run and names `rows`. An empty first page publishes an empty table. A `timestamptz` without a zone is read as UTC. For other paging or headers, write a [custom connector](#a-custom-connector-complete).
 
 ## Licences
 
@@ -77,6 +77,7 @@ Installing connectors on the workers is the operator's task. A shipped connector
 # rowvioli_weather.py
 import httpx
 import pyarrow as pa
+from rowvioli.contract import batch
 
 SCHEMA = pa.schema([("station", pa.string()),
                     ("time", pa.timestamp("s", tz="UTC")),  # the API sends seconds since 1970
@@ -88,11 +89,16 @@ def read(connection, table, options):
     with httpx.Client(base_url=connection["url"], timeout=None,  # max_seconds bounds the run
                       headers={"Authorization": "Bearer " + connection["token"]}) as client:
         page = 1
-        while rows := client.get(options["path"], params={"page": page}).json():
-            yield pa.RecordBatch.from_pylist(rows, schema=SCHEMA)
+        while True:
+            response = client.get(options["path"], params={"page": page})
+            if response.status_code != 200:  # an error's body can look like an empty page
+                raise Exception(f"{table}: page {page} answered {response.status_code}")
+            rows = response.json()
+            if rows or page == 1:  # an empty table still needs its columns
+                yield batch(rows, SCHEMA)
+            if not rows:
+                return
             page += 1
-    if page == 1:  # an empty table still needs its columns
-        yield pa.RecordBatch.from_pylist([], schema=SCHEMA)
 ```
 
 ```toml
@@ -115,6 +121,10 @@ token = "$WEATHER_TOKEN"
 readings = { key = ["station", "time"], path = "/v1/readings" }
 ```
 
+`batch(rows, schema, left_out=())` makes an Arrow batch of dicts and raises where one does not fit, naming the column and the row, never the value: a field that is missing (a null passes; name in `left_out` only the fields the source leaves out of a row where they are empty), `12.5` or `true` for an integer, a number for a text, a time finer than its column. Arrow's own `from_pylist` makes null, `12` or a cut time of these without a word, and the run would publish them. A date, a timestamp and a decimal may come as text (of a timestamp the digits beyond the microsecond are cut, which Postgres does not hold), a `timestamp("s")` or `("ms")` as a whole number since 1970, and one that lies outside the years 1 to 9999, as milliseconds taken for seconds do, is refused. A `timestamptz` without a zone is read as UTC: where the source writes local time, give it its zone first (`value.replace(tzinfo=ZoneInfo("Europe/Berlin"))`).
+
+`rowvioli read weather` tries it without a target: it reads each table of the definition as a run does and prints its rows, columns, types, nulls and whether its key holds ([commands](commands.md)). For a coding agent, the package brings a skill, `rowvioli-connector`, with a whole example (a header of its own, a cursor, a limit on requests) and the rules; `rowvioli --help` prints where it lies. A copy or a link of its directory in the project's `.claude/skills/` or `.agents/skills/` makes an agent find it by itself.
+
 The shipped `rest` connector does the same without code for the simple case. The columns are then named in the definition:
 
 ```toml
@@ -124,7 +134,7 @@ path    = "/v1/readings"
 columns = { station = "text", time = "timestamptz", temp = "float8" }
 ```
 
-A connector that needs licensed software, worked through from an empty directory to a mirrored table: [docs/connector-guide.md](connector-guide.md).
+The contract in full, a package from an empty directory to a mirrored table, and what a source with licensed software needs: [docs/connector-guide.md](connector-guide.md).
 
 ## Types
 
