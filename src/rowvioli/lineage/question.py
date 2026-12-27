@@ -85,6 +85,8 @@ def asked(connection, manifest):
             cursor.execute("SET LOCAL quote_all_identifiers = off")
             cursor.execute("SET LOCAL standard_conforming_strings = on")
             yield Question(ask, cursor.execute, manifest)
+        except RecursionError:
+            raise Unknown("the SQL is nested too deeply to be followed") from None
         finally:
             cursor.execute("ROLLBACK")
 
@@ -92,17 +94,22 @@ def asked(connection, manifest):
 class Refused(Exception):
     """What the database said to a step that can be left out."""
 
+    def __init__(self, error):
+        super().__init__(short(error))
+        self.late = getattr(error, "sqlstate", None) == "57014"  # a statement_timeout: asked again it comes again
+
 
 class Question:
     def __init__(self, ask, execute, manifest):
         self.ask, self.execute = ask, execute
-        self.relations, self.leaves, self.models, self.notes = {}, {}, {}, []
+        self.relations, self.bodies, self.leaves, self.notes = {}, {}, {}, []
         nodes = [n for n in (manifest or {}).get("nodes", {}).values() if n["resource_type"] in ("model", "test")]
         self.snapshots = [n["name"] for n in (manifest or {}).get("nodes", {}).values() if n["resource_type"] == "snapshot"]
         self.aggregates = frozenset(name for name, in ask("SELECT DISTINCT proname FROM pg_proc WHERE prokind = 'a'"))
         self.named = {}
         for n in nodes:
             self.named.setdefault(n["name"], []).append(n)
+        self.names = {}
         self.built = {(n["schema"], n.get("alias") or n["name"]): n for n in nodes if n["resource_type"] == "model"}
 
     # what a name stands for
@@ -119,81 +126,108 @@ class Question:
                 [(r["sql"],)] = self.ask(f"SELECT pg_get_viewdef({literal(quoted(r))}::regclass)")
                 self.execute(f"SELECT set_config('search_path', {literal(path)}, true)")
             elif r and (node := self.built.get((r["schema"], r["name"]))):
-                r["sql"] = compiled(node)
+                r["sql"], r["incremental"] = compiled(node), node.get("config", {}).get("materialized") == "incremental"
             self.relations[text] = r
         return self.relations[text]
 
     def start(self, text):
-        """(the query that gives what `text` names, what the database has of it: a relation, a test's SQL or None)."""
+        """(what `text` names, a relation or the SQL of a test or model; the SQL for what the database has of it)."""
         nodes = self.named.get(text) or [n for (s, t), n in self.built.items() if f"{s}.{t}" == text]
         if len(nodes) > 1:
             raise Unknown(f"{text} is the name of {len(nodes)} nodes of the dbt project: give schema.table")
-        if nodes and nodes[0]["resource_type"] == "test":
-            return parse(compiled(nodes[0]), text), compiled(nodes[0]).strip().rstrip(";")
         if nodes:
-            text = quoted({"schema": nodes[0]["schema"], "name": nodes[0].get("alias") or nodes[0]["name"]})
-        if (r := self.relation(text)) is None and nodes:  # ephemeral, or not built yet
-            return parse(compiled(nodes[0]), text), None
-        if r is None:
+            return self.start_of(nodes[0])
+        if (r := self.relation(text)) is None:
             raise Unknown(f"{text} is no table or view that this role sees, and no model or test "
                           + ("of the dbt project" if self.named else "is known without dbt's manifest.json"))
-        return (parse(r["sql"], text) if "sql" in r else exp.select("*").from_(exp.to_table(quoted(r), dialect="postgres")),
-                f"SELECT * FROM {quoted(r)}" if "sql" in r else None)
+        return r, f"SELECT * FROM {quoted(r)}" if "sql" in r else None
 
-    def together(self, query):
-        """`query` with its tables looked up: those with a definition are put into WITH, in the order they need each
-        other; the others are the leaves, which `whole` gives a content."""
-        ready, path = [], []
+    def start_of(self, node):
+        if node["resource_type"] == "test":
+            return parse(compiled(node), node["name"]), compiled(node).strip().rstrip(";")
+        r = self.relation(quoted({"schema": node["schema"], "name": node.get("alias") or node["name"]}))
+        if r is None:  # ephemeral, or not built yet
+            return parse(compiled(node), node["name"]), None
+        return r, f"SELECT * FROM {quoted(r)}" if "sql" in r else None
 
-        def need(q):
-            unnamed(q)
-            tables = [node for scope in traverse_scope(q) for node, source in scope.selected_sources.values()
-                      if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)]
-            found = []
-            for node in tables:
-                if node.args.get("only") or node.args.get("sample") or isinstance(node.parent, exp.TableSample):
-                    raise Unknown(f"the SQL reads a part of {node.name} by ONLY or TABLESAMPLE, which is not followed")
-                text = exp.Table(**{k: node.args[k].copy() for k in ("this", "db", "catalog") if node.args.get(k)}
-                                 ).sql("postgres")
-                if (r := self.relation(text)) is None:
-                    raise Unknown(f"{text}, which the SQL reads, is no table or view that this role sees")
-                node.set("this", name(r["name"]))
-                node.set("db", name(r["schema"]))
-                node.set("catalog", None)
-                found.append((r["schema"], r["name"], r))
-            schema = {}
-            for s, n, r in found:
-                schema.setdefault(s, {})[n] = dict(r["columns"] or [])
-            # the catalog's names are as they are: normalized, "Name" would become name
-            q = qualify(q, schema=MappingSchema(schema, dialect="postgres", normalize=False), dialect="postgres",
-                        validate_qualify_columns=False, quote_identifiers=True)
-            for node in list(q.find_all(exp.Table)):
-                if not node.db:
-                    continue
-                full = f"{node.db}.{node.name}"
-                if (r := next((r for s, n, r in found if (s, n) == (node.db, node.name)), None)) is None:
-                    raise Unknown(f"{full} is read in a way that is not followed, such as (a join b) as c")
+    def together(self, start):
+        """One query from the base tables to `start`: what has a definition goes into WITH, in the order it is needed;
+        the base tables are the leaves, which `whole` gives a content."""
+        if isinstance(start, dict) and "sql" not in start:
+            start = exp.select("*").from_(exp.to_table(quoted(start), dialect="postgres"))
+        q, reads = self.body(start, ()) if isinstance(start, dict) else self.read(start, ())
+        q, ready, self.leaves, self.stale = q.copy(), {}, {}, isinstance(start, dict) and start.get("incremental")
+
+        def gather(reads):
+            for full, r in reads.items():
                 if "sql" not in r:
                     self.leaves[full] = r
-                elif full in path:
-                    raise Unknown(f"the compiled SQL of {full} reads {full} itself, as an incremental model's does: "
-                                  "`dbt compile --full-refresh` writes the SQL that builds it whole")
-                elif full not in [n for n, _ in ready]:
-                    path.append(full)
-                    ready.append((full, need(parse(r["sql"], full))))
-                    path.pop()
-                node.set("this", name(full))
-                node.set("db", None)
-            for select in q.find_all(exp.Select):
-                self.dependent(select)
-            return q
-        q = need(query)
-        # `ready` appends a definition after those it needs
+                elif full not in ready:
+                    self.stale = self.stale or r.get("incremental")
+                    body, below = self.body(r, ())
+                    gather(below)
+                    ready[full] = body
+        gather(reads)
         own = q.args.get("with_")
         q.set("with_", exp.With(expressions=[
-            exp.CTE(this=body, alias=exp.TableAlias(this=name(n)), materialized=False) for n, body in ready
-        ] + (own.expressions if own else []), recursive=own and own.args.get("recursive")) if ready or own else None)
+            exp.CTE(this=body.copy(), alias=exp.TableAlias(this=name(self.short(full))), materialized=False)
+            for full, body in ready.items()] + (own.expressions if own else []),
+            recursive=own and own.args.get("recursive")) if ready or own else None)
+        for select in q.find_all(exp.Select):
+            self.dependent(select)
         return q
+
+    def body(self, r, path):
+        """`read` of the definition of a relation, once for all who ask."""
+        full = f"{r['schema']}.{r['name']}"
+        if full in path:
+            raise Unknown(f"the compiled SQL of {full} reads {full} itself, as an incremental model's does: "
+                          "`dbt compile --full-refresh` writes the SQL that builds it whole")
+        if full not in self.bodies:
+            try:
+                self.bodies[full] = self.read(parse(r["sql"], full), (*path, full))
+            except (Unknown, SqlglotError) as e:
+                self.bodies[full] = e
+        if isinstance(self.bodies[full], Exception):
+            raise self.bodies[full]
+        return self.bodies[full]
+
+    def short(self, full):
+        """The name of a relation in the query put together: Postgres cuts a name after 63 bytes."""
+        return self.names.setdefault(full, f"_rowvioli_{len(self.names) + 1}")
+
+    def read(self, q, path):
+        """(`q` with its tables looked up and its columns named by table, {schema.name: relation} of what it reads)."""
+        unnamed(q)
+        tables = [node for scope in traverse_scope(q) for node, source in scope.selected_sources.values()
+                  if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)]
+        found, schema = {}, {}
+        for node in tables:
+            if node.args.get("only") or node.args.get("sample") or isinstance(node.parent, exp.TableSample):
+                raise Unknown(f"the SQL reads a part of {node.name} by ONLY or TABLESAMPLE, which is not followed")
+            text = exp.Table(**{k: node.args[k].copy() for k in ("this", "db", "catalog") if node.args.get(k)}
+                             ).sql("postgres")
+            if (r := self.relation(text)) is None:
+                raise Unknown(f"{text}, which the SQL reads, is no table or view that this role sees")
+            node.set("this", name(r["name"]))
+            node.set("db", name(r["schema"]))
+            node.set("catalog", None)
+            found[f"{r['schema']}.{r['name']}"] = r
+            schema.setdefault(r["schema"], {})[r["name"]] = dict(r["columns"] or [])
+        # the catalog's names are as they are: normalized, "Name" would become name
+        q = qualify(q, schema=MappingSchema(schema, dialect="postgres", normalize=False), dialect="postgres",
+                    validate_qualify_columns=False, quote_identifiers=True)
+        for node in list(q.find_all(exp.Table)):
+            if node.db:
+                full = f"{node.db}.{node.name}"
+                if full not in found:
+                    raise Unknown(f"{full} is read in a way that is not followed, such as (a join b) as c")
+                node.set("this", name(self.short(full) if "sql" in found[full] else full))
+                node.set("db", None)
+        for r in found.values():
+            if "sql" in r:
+                self.body(r, path)
+        return q, found
 
     def dependent(self, select):
         """Adds to a GROUP BY that has the primary key of a leaf the leaf's other columns the SELECT uses. Postgres
@@ -215,9 +249,12 @@ class Question:
 
     def whole(self, query, contents=None):
         """The text of `query` with each leaf in its WITH: the table, or the SELECT `contents` has for it."""
-        leaves = ", ".join(f"{quote(n)} AS {'' if '#' in n else 'NOT '}MATERIALIZED ({body})"
-                           for n, body in {**{n: self.table(n) for n in self.leaves}, **(contents or {})}.items())
-        q = query.copy()
+        q, short = query.copy(), {}
+        for t in q.find_all(exp.Table):
+            if not t.db and (t.name in self.leaves or t.name in (contents or {})):
+                t.set("this", name(short.setdefault(t.name, f"_rowvioli_base{len(short) + 1}")))
+        leaves = ", ".join(f"{quote(new)} AS {'' if '#' in n else 'NOT '}MATERIALIZED "
+                           f"({(contents or {}).get(n) or self.table(n)})" for n, new in short.items())
         own = q.args.get("with_")
         q.set("with_", None)
         rest = ", ".join(c.sql("postgres") for c in own.expressions) if own else ""
@@ -267,9 +304,9 @@ class Question:
     # the answer
 
     def answer(self, relation, where, since):
-        query, shown = self.start(relation)
+        start, shown = self.start(relation)
         try:
-            self.query = self.together(query)
+            self.query = self.together(start)
         except SqlglotError as e:
             raise Unknown(f"the SQL behind {relation} cannot be read: {short(e)}") from None
         columns = self.query.named_selects
@@ -281,7 +318,7 @@ class Question:
         now = sorted(self.rows(limit=ROWS + 1))
         if len(now) > ROWS:
             raise Unknown(f"more than {ROWS} rows of {relation} match: pick with column=value, the first is {now[0]}")
-        self.uses = self.followed(where)
+        self.uses = self.followed(where) if now or since is not None else []
         out = {"relation": relation, "where": where, "rows": []}
         for row in now:
             out["rows"].append({"row": loads(row), **self.made_of(row)})
@@ -303,6 +340,9 @@ class Question:
         true = [r["row"] for r in out["rows"]]
         if any(r not in true for r in there) or any(r not in there for r in true):
             out["stored"] = [r for r in there if r not in true]
+            if self.stale:
+                self.notes.append("an incremental model is on the way: `dbt compile --full-refresh` writes the SQL that "
+                                  "builds it whole")
 
     @contextlib.contextmanager
     def tried(self):
@@ -315,7 +355,7 @@ class Question:
             raise
         except Exception as e:  # of any driver
             self.execute("ROLLBACK TO SAVEPOINT tried")  # which fails, and says so, where the connection is lost
-            raise Refused(short(e)) from None
+            raise Refused(e) from None
         self.execute("RELEASE SAVEPOINT tried")
 
     def followed(self, known):
@@ -335,10 +375,13 @@ class Question:
                 break
             try:
                 with self.tried():
-                    return self.proof(row)
+                    out = self.proof(row)
+                if out["proven"] or last or not self.where:
+                    return out
+                self.uses = self.followed({})  # a value may be equal in one type and not in another
             except Refused as e:
-                # a value asked for may not fit where it is taken to, as 37.5 not the integer side of a union
-                self.uses = self.untold(str(e)) if last else self.followed({})
+                # or not fit where it is taken to, as 37.5 not the integer side of a union
+                self.uses = self.untold(str(e)) if last or e.late or not self.where else self.followed({})
         return {"proven": False, "made_of": None}
 
     def place_of(self, table):
@@ -392,20 +435,20 @@ class Question:
                               "found by asking about it")
         if self.snapshots:
             self.notes.append(f"dbt's snapshots are not looked at: {', '.join(self.snapshots)}")
-        for kind, text, query in self.above(quoted(leaf)):
-            self.leaves, self.cond = {}, ""
+        for kind, text, start in self.above(quoted(leaf)):
+            self.cond = ""
             try:
                 with self.tried():
-                    self.query = self.together(query() if callable(query) else query)
+                    self.query = self.together(start())
                     if full not in self.leaves:
                         continue
                     self.columns = self.query.named_selects
                     uses = makers(self.query, self.place_of, aggregates=self.aggregates, only=lambda t: parse_one(
-                        cond if t.name == full else "false", read="postgres"))
-                    if rows := [u for u in uses if u.table.name == full]:
-                        rows = self.ask(f"SELECT row, count(*) OVER () FROM ({' UNION '.join(map(self.touched_by, rows))}) t "
+                        cond, read="postgres") if t.name == full else None)
+                    if rows := uses:
+                        rows = self.ask(f"SELECT row, count(*) OVER () FROM ({' UNION '.join(map(self.touched_by, uses))}) t "
                                         f"ORDER BY 1 LIMIT {ROWS}")
-            except (Unknown, Unsupported, SqlglotError, Refused) as e:
+            except (Unknown, Unsupported, SqlglotError, Refused, RecursionError) as e:
                 self.notes.append(f"{text} is not looked at: " + ("no rule for " if isinstance(e, Unsupported) else "") + short(e))
                 continue
             if rows:
@@ -416,13 +459,13 @@ class Question:
         return f"SELECT row FROM ({self.found(use)}) f WHERE {PLACE} IS NOT NULL"
 
     def above(self, table):
-        """(kind, name, query) of what may be made from a table: the models and tests of dbt, and the views."""
+        """(kind, name, function that gives its start) of what may be made from a table: the models and tests of dbt, and the views."""
         for nodes in self.named.values():
             for node in nodes:
                 if node.get("config", {}).get("materialized") != "ephemeral":  # those are inside the others
                     test = node["resource_type"] == "test"
                     text = node["name"] if test else f"{node['schema']}.{node.get('alias') or node['name']}"
-                    yield node["resource_type"], text, lambda node=node, text=text: parse(compiled(node), text)
+                    yield node["resource_type"], text, lambda node=node: self.start_of(node)[0]
         for schema, view in self.ask(f"""WITH RECURSIVE above(oid) AS (
                 SELECT {literal(table)}::regclass::oid UNION SELECT r.ev_class FROM above a JOIN pg_depend d
                     ON d.refobjid = a.oid AND d.refclassid = 'pg_class'::regclass AND d.classid = 'pg_rewrite'::regclass
@@ -430,8 +473,7 @@ class Question:
                 SELECT n.nspname, c.relname FROM above a JOIN pg_class c ON c.oid = a.oid JOIN pg_namespace n
                     ON n.oid = c.relnamespace WHERE c.relkind IN ('v', 'm') ORDER BY 1, 2"""):
             if (schema, view) not in self.built:
-                yield "view", f"{schema}.{view}", exp.select("*").from_(
-                    exp.to_table(quoted({"schema": schema, "name": view}), dialect="postgres"))
+                yield "view", f"{schema}.{view}", lambda text=quoted({"schema": schema, "name": view}): self.relation(text)
 
     # the past
 

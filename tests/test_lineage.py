@@ -2,6 +2,7 @@
 import json
 import random
 import re
+import time
 from decimal import Decimal
 
 import psycopg
@@ -311,6 +312,76 @@ def test_what_the_review_found(shop):
             why(conn, "marts.paid", {"id": 10})
     with psycopg.connect(shop.target_url, row_factory=psycopg.rows.dict_row) as conn:
         assert why(conn, "marts.paid", {"id": 10})["rows"][0]["proven"]
+
+
+def test_a_project_as_deep_and_as_long_named_as_they_are(shop):
+    """What real dbt projects do: the same names of WITH in every model, long names, many layers, and a key that only a
+    join takes down to the big tables. The rewriting took minutes, and names cut after 63 bytes met each other."""
+    long = "a_schema_named_for_a_developer.stg_payment_method_card_details_enhanced"
+    shop.target(f"""create schema a_schema_named_for_a_developer;
+        create view {long}_tmp as select * from raw_shop.orders;
+        create view {long} as with source as (select * from {long}_tmp), final as (select * from source) select * from final;
+        create view marts.l0 as select * from {long}""")
+    for i in range(1, 31):
+        shop.target(f"""create view marts.l{i} as with source as (select * from marts.l{i - 1}), renamed as (
+            select id, customer_id, amount, currency, status from source), final as (select * from renamed) select * from final""")
+    start = time.monotonic()
+    answer = shop.why("marts.l30", {"id": 10})
+    assert answer["rows"][0]["proven"] and made(answer) == {"raw_shop.orders": [(10,)]}
+    with psycopg.connect(shop.target_url) as conn:
+        touched = touches(conn, "raw_shop.orders", {"id": 10}, shop.manifest)
+    assert {"marts.l1", "marts.l30", long} <= {t["relation"] for t in touched["touches"]} and touched["notes"] == []
+    assert time.monotonic() - start < 30  # it was minutes; seconds on a quiet machine
+
+    shop.target("""create table marts.c(id int primary key); insert into marts.c select generate_series(1, 600);
+        create table marts.o(id int primary key, customer int); insert into marts.o select g, 1 + g % 600 from generate_series(1, 30000) g;
+        create table marts.i(id int primary key, order_id int, price int); insert into marts.i select g, 1 + g % 30000, g % 50 from generate_series(1, 45000) g;
+        create view marts.per_order as with final as (select o.id, o.customer, t.total, row_number() over (partition by o.customer order by o.id) as n
+          from marts.o left join (select order_id, sum(price) as total from marts.i group by order_id) t on t.order_id = o.id) select * from final;
+        create view marts.per_customer as with sums as (select customer, sum(total) as spend, max(n) as n from marts.per_order group by customer),
+          final as (select c.id, s.spend, s.n from marts.c left join sums s on c.id = s.customer) select * from final""")
+    start = time.monotonic()
+    answer = shop.why("marts.per_customer", {"id": 7})
+    assert answer["rows"][0]["proven"]
+    assert {m["table"]: m["count"] for m in answer["rows"][0]["made_of"]} == {"marts.c": 1, "marts.i": 75, "marts.o": 50}
+    assert time.monotonic() - start < 15
+
+
+def test_what_is_known_crosses_only_the_joins_that_let_it():
+    from sqlglot import parse_one
+    from rowvioli.lineage.makers import learned
+
+    def known(sql):
+        return {t: {c: v.name for c, v in cs.items()} for t, cs in learned(parse_one("select 1 from " + sql, read="postgres")).items()}
+    a, b, c = {"a": {"x": "5"}}, {"b": {"y": "5"}}, {"c": {"z": "5"}}
+    assert known("a join b on a.x = b.y where a.x = 5") == {**a, **b} == known("a, b where a.x = b.y and b.y = 5")
+    assert known("a left join b on a.x = b.y where a.x = 5") == {**a, **b} == known("a left join b on a.x = b.y where b.y = 5")
+    assert known("a left join b on a.x = b.y join c on c.z = b.y where a.x = 5") == {**a, **b, **c}
+    assert known("a right join b on a.x = b.y where b.y = 5") == {**a, **b}
+    assert known("a full join b on a.x = b.y where a.x = 5") == {**a, **b}
+    # c keeps its rows without a b, whatever their z
+    assert known("a cross join c left join b on a.x = b.y and c.z = b.y where a.x = 5") == {**a, **b}
+    assert known("a left join b on a.x = b.y where a.x is null") == {"a": {"x": "NULL"}}
+    assert known("a join b on a.x = b.y or a.x = 1 where a.x = 5") == a
+
+
+def test_a_model_whose_sql_only_adds_to_it_says_how_to_get_the_whole(shop):
+    shop.manifest["nodes"]["i"] = {**node("model", "lately", "select id, amount from raw_shop.orders where id >= 12"),
+                                   "config": {"materialized": "incremental"}}
+    shop.target("create table marts.lately as select id, amount from raw_shop.orders; create view marts.on_it as select * from marts.lately")
+    for relation in ("lately", "marts.on_it"):
+        answer = shop.why(relation, {"id": 10})
+        assert answer["stored"] == [{"id": 10, "amount": 100}] and "dbt compile --full-refresh" in answer["notes"][-1]
+
+
+def test_a_statement_timeout_is_waited_for_once(shop):
+    shop.target("create view marts.slow as select id, (select count(*) from generate_series(1, 300000000)) n from raw_shop.orders")
+    with psycopg.connect(shop.target_url, autocommit=True) as conn:
+        conn.execute("set statement_timeout = '1s'")
+        start = time.monotonic()
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            why(conn, "marts.slow", {"id": 10})
+        assert time.monotonic() - start < 10
 
 
 def test_the_past_begins_where_the_change_log_is_whole(shop):
