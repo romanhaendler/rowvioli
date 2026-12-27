@@ -1,11 +1,15 @@
 """`rowvioli read` (decision 65): a source read as a run reads it, without a target. And `batch`, which makes the batches of
 a connector whose source gives dicts."""
 import datetime
+import os
+import subprocess
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pytest
+
+from conftest import ROWVIOLI
 
 from rowvioli import stage
 from rowvioli.contract import batch
@@ -32,7 +36,7 @@ def test_read_counts_nulls_and_names_a_column_without_a_value_and_the_type_the_t
     r = read(rv, "rows = []", key="")
     assert r.stdout.startswith("numbers: 0 rows in 1 batch; no key\n")
     r = read(rv, 'rows = ["10.0.0.1"], meta = { "rowvioli:type" = "inet" }', key="")
-    assert r.stdout == "numbers: 1 rows in 1 batch; no key\n  n  inet\n", r.stdout
+    assert r.stdout == "numbers: 1 row in 1 batch; no key\n  n  inet\n", r.stdout
 
 
 @pytest.mark.parametrize("options, key, said", [
@@ -40,11 +44,21 @@ def test_read_counts_nulls_and_names_a_column_without_a_value_and_the_type_the_t
     ("rows = [1]", 'key = ["id"]', "table numbers has no column id, which the key names: give the table a key of the "
                                    "columns it has: n"),
     ('odd = "list"', 'key = ["n"]', 'connector "testing" delivered a list, not an Arrow record batch'),
-    ('odd = "again"', 'key = ["n"]', 'connector "testing" delivered the same 3 rows twice in a row'),
+    ('odd = "again"', 'key = ["n"]', 'connector "testing" delivered 3 rows with the same keys twice in a row'),
     ("nothing = true", 'key = ["n"]', "the connector delivered nothing, not even the columns")])
 def test_read_fails_where_a_run_would(rv, options, key, said):
     r = read(rv, options, key=key)
     assert r.returncode == 1 and r.stdout.startswith("numbers: failed: ") and said in r.stdout, r.stdout + r.stderr
+
+
+def test_read_into_a_pipe_nobody_reads_ends_without_a_word(rv):
+    read(rv, "records = [{ n = 1 }]")  # writes the definition
+    reader, writer = os.pipe()
+    os.close(reader)
+    p = subprocess.run([ROWVIOLI, "read", "erp"], cwd=rv.dir, stdout=writer, stderr=subprocess.PIPE, text=True, timeout=60,
+                       env={**os.environ, "PW": "x", "ROWVIOLI_TARGET_URL": "", "ROWVIOLI_KEY_FILE": ""})
+    os.close(writer)
+    assert (p.returncode, p.stderr) == (1, "")
 
 
 def test_read_keeps_the_connections_values_out_of_a_failure(rv):
@@ -72,7 +86,7 @@ def test_a_run_ends_when_the_source_gives_the_same_page_again(rv):
     rv.definition({"erp.toml": '[erp]\ntype = "testing"\nmax_age = "1h"\n[erp.connection]\nurl = "x://a:b@c/d"\n[erp.tables]\n'
                                'keyed = { key = ["n"], odd = "again" }\nkeyless = { odd = "again" }\n'})
     assert rv.run("apply", "sources").returncode == 0
-    assert "delivered the same 3 rows twice in a row" in rv.run("run", "erp", "keyed").stdout
+    assert "delivered 3 rows with the same keys twice in a row" in rv.run("run", "erp", "keyed").stdout
     assert rv.run("run", "erp", "keyless").returncode == 0  # rows may occur more than once there
     assert rv.target("select count(*) from raw_erp.keyless") == [(6,)]
 
@@ -100,6 +114,7 @@ def test_batch_takes_what_fits(value, type, arrives):
     ("n/a", pa.decimal128(10, 2)), ("1.234", pa.decimal128(10, 2)), (True, pa.decimal128(10, 2)),
     (datetime.datetime(2026, 1, 1, 5), pa.date32()), ("2026-01-01T10:00:00Z", pa.timestamp("us")),
     (datetime.datetime(2026, 1, 1, 0, 0, 0, 500000), pa.timestamp("s")), (1767225600, UTC), (True, pa.timestamp("s")),
+    (1767225600000, pa.timestamp("s", tz="UTC")),  # milliseconds: the year 57,000
     (datetime.time(10, 0, 0, 5), pa.time32("ms")), (datetime.time(10, tzinfo=datetime.timezone.utc), pa.time64("us")),
     (datetime.timedelta(seconds=1, microseconds=5), pa.duration("s")), (1e40, pa.float32()), (1e6, pa.float16()),
     (12.5, pa.dictionary(pa.int32(), pa.int64())), (b"x", pa.string_view()),
@@ -110,6 +125,13 @@ def test_batch_refuses_what_arrow_would_bend_and_does_not_say_the_value(value, t
     assert e.type is Exception and repr(value) not in str(e.value) and str(value) not in str(e.value)
 
 
+def test_batch_takes_the_ends_of_the_calendar_in_any_zone():
+    """.NET's date for none, written with a local offset; Python cannot show it in UTC."""
+    ends = [{"at": "0001-01-01T00:00:00+01:00"}, {"at": "9999-12-31T23:59:59-01:00"}]
+    assert batch(ends, pa.schema([("at", UTC)])).column(0).cast(pa.int64()).to_pylist() == [
+        -62135600400000000, 253402304399000000]
+
+
 def test_batch_checks_each_value_and_names_the_row():
     at = pa.schema([("at", pa.timestamp("s"))])
     with pytest.raises(Exception, match="column at, row 2 of the batch"):
@@ -118,6 +140,9 @@ def test_batch_checks_each_value_and_names_the_row():
         batch(({"n": n, "m": 1} for n in (1, None, 2**70)), pa.schema([("n", pa.int64()), ("m", pa.int64())]))
     [row] = batch([{"n": [1.5, float("nan")]}], pa.schema([("n", pa.list_(pa.float64()))])).to_pylist()
     assert row["n"][0] == 1.5 and row["n"][1] != row["n"][1]
+    for row, said in ((5, "an int"), ((1, 2), "a tuple"), (None, "a NoneType")):
+        with pytest.raises(Exception, match=f"row 2 of the batch is {said}, not a dict"):
+            batch([{"at": 5}, row], at)
     with pytest.raises(Exception, match="left_out is a list of names"):
         batch([{}], at, left_out="attached")
 
@@ -129,15 +154,24 @@ def test_read_agrees_with_a_run_on_an_empty_table_and_on_keys_arrow_cannot_group
                    + "".join(f'"public.{t}" = {{ key = ["id"] }}\n' for t in ("empty", "u", "l"))})
     r = rv.run("read", "pg")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "public.empty: 0 rows in 0 batch" in r.stdout and "public.u: 2 rows in 1 batch; the key (id) is unique" in r.stdout
-    assert "public.l: 1 rows in 1 batch; the key (id) is " in r.stdout
+    assert "public.empty: 0 rows in 0 batches" in r.stdout and "public.u: 2 rows in 1 batch; the key (id) is unique" in r.stdout
+    assert "public.l: 1 row in 1 batch; the key (id) is " in r.stdout
 
 
 def test_a_page_that_repeats_is_found_by_its_keys_also_with_a_nan_in_it():
     page = pa.record_batch({"n": [1, 2], "temp": [1.5, float("nan")]})
-    with pytest.raises(Exception, match="the same 2 rows twice in a row"):
+    with pytest.raises(Exception, match="2 rows with the same keys twice in a row"):
         list(stage.stream(iter([page, page]), "x", ["n"]))
     assert len(list(stage.stream(iter([page, page]), "x"))) == 2
+
+
+def test_pages_that_lack_the_key_are_not_taken_for_a_page_that_repeats():
+    page = pa.record_batch({"id": pa.nulls(2, pa.int64()), "n": [1, 2]})
+    with pytest.raises(Exception, match="the key column id is null in rows of the source or missing from its data"):
+        stage.stream([page, page], "mine", ["id"]).read_all()
+    pages = [pa.record_batch({"id": [1, 2], "hour": [hour] * 2}) for hour in (1, 2)]
+    with pytest.raises(Exception, match=r"or the key \(\"id\"\) does not identify a row"):
+        stage.stream(pages, "mine", ["id"]).read_all()
 
 
 def test_batch_refuses_a_missing_field_unless_it_is_named_as_left_out():

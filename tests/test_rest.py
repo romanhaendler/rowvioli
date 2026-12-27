@@ -272,6 +272,10 @@ def test_F1_a_column_left_out_of_columns_leaves_the_mirror_and_one_in_no_object_
     assert r.returncode == 1 and reason(api) == ("a: column n is in no object that /renamed answered; correct its name "
                                                  "under columns, or take it out")
     assert api.target("select station from raw_weather.a") == [("a",)]  # as it was
+    api.target("update _rowvioli.tables set requested_at = now()")
+    r, _ = load(api, 'a = { key = ["station"], path = "/renamed", columns = { station = "text", n = "int8", o = "text" } }')
+    assert r.returncode == 1 and ("a: columns n, o are in no object that /renamed answered; correct their names under "
+                                  "columns, or take them out") in r.stdout + r.stderr
 
 
 def test_a_column_that_one_page_of_several_has_is_null_in_the_others(api):

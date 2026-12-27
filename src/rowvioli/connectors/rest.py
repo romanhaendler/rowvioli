@@ -80,5 +80,6 @@ def read(connection, table, options):
                 break
             page += 1
     if nowhere and previous:  # misspelt, or renamed by the source: the mirror's values would become null in one run
-        raise Exception(f"{table}: column {nowhere[0]} is in no object that {shown} answered; correct its name under "
-                        "columns, or take it out")
+        what, them = ("column", ("its name", "it")) if len(nowhere) == 1 else ("columns", ("their names", "them"))
+        raise Exception(f"{table}: {what} {', '.join(nowhere)} {'is' if len(nowhere) == 1 else 'are'} in no object that "
+                        f"{shown} answered; correct {them[0]} under columns, or take {them[1]} out")

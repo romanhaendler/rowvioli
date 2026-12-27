@@ -8,7 +8,7 @@ Everything it needs is there today:
 
 | Part of the way | Read from |
 |---|---|
-| Source table to mirror, with age, status and reason | the view `_rowvioli.status` |
+| Source table to mirror, with age, status and reason | the view `_rowvioli.status`, which has the tables of the current definition; the source is its name there, as its address is encrypted |
 | Mirror to the last layer, with SQL, descriptions and tests | dbt's `manifest.json`, which the job that runs dbt puts where the application can read it, right after `dbt build` |
 | Last layer to dashboard | the exposures in the same manifest |
 

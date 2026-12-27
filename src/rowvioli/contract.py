@@ -9,6 +9,7 @@ entry point group `rowvioli.connectors` under their `type`; the shipped ones do 
 gives rows as dicts makes its batches with `batch` (decision 65)."""
 import importlib.metadata
 import math
+from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from importlib.metadata import entry_points
@@ -78,6 +79,9 @@ def batch(rows, schema, left_out=()):
     if isinstance(left_out, str):  # `in` would find a part of its name
         raise Exception(f"left_out is a list of names: [{left_out!r}]")
     rows = list(rows)
+    for n, row in enumerate(rows, 1):
+        if not isinstance(row, Mapping):
+            raise Exception(f"row {n} of the batch is {article(row)}, not a dict of the columns by name")
     return pa.record_batch([column(rows, field, field.name in left_out) for field in schema], schema=schema)
 
 
@@ -126,6 +130,7 @@ def taker(field):
     """The function that gives a value as Arrow takes it whole for the type of `field`, or raises."""
     type, of = field.type, pa.types
     # a time finer than its column is cut without a word
+    epoch = datetime(1970, 1, 1)
     finest = timedelta(microseconds={"s": 10**6, "ms": 1000}.get(getattr(type, "unit", None), 1))
 
     def only(*classes):
@@ -137,6 +142,7 @@ def taker(field):
 
     def moment(value):
         if value.__class__ is int and type.unit in ("s", "ms"):  # since 1970; of another unit it would be a guess
+            epoch + value * finest  # raises outside the years 1 to 9999: milliseconds taken for seconds
             return value
         value = datetime.fromisoformat(value) if value.__class__ is str else only(datetime)(value)
         if type.tz is None and value.tzinfo:
@@ -144,8 +150,8 @@ def taker(field):
         if timedelta(microseconds=value.microsecond) % finest:
             raise ValueError("finer than the column")
         # shortcut: no zone means UTC, when sources differ add an option
-        return value if type.tz is None else (value.replace(tzinfo=timezone.utc) if value.tzinfo is None else
-                                              value.astimezone(timezone.utc))
+        # one with a zone goes as it is: Arrow converts it, also the year 1 east of UTC, where astimezone overflows
+        return value if type.tz is None or value.tzinfo else value.replace(tzinfo=timezone.utc)
 
     def clock(value):
         if only(time)(value).tzinfo or timedelta(microseconds=value.microsecond) % finest:

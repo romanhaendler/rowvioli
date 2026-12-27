@@ -224,6 +224,16 @@ def defined(directory, name):
     return s, [t for t in tables if t["source"] == name]
 
 
+def printed(line):
+    """A line on stdout. A reader that has gone, as `head` after its lines, ends the command without a word: only here,
+    as a broken pipe of the connector is a failure to report."""
+    try:
+        print(line, flush=True)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # or Python writes the rest again at its end
+        raise SystemExit(1) from None
+
+
 def read_tables(directory, name, table=None):
     """`rowvioli read` (decision 65): each table read to its end by its connector, as a run reads it, and held against
     the contract and its key. Prints what would arrive, never a value; returns 1 if a table failed. For who writes a
@@ -241,13 +251,13 @@ def read_tables(directory, name, table=None):
             stage.agreed(connector, t := {"type": s["type"], **t})
             for line in arriving(connector.read(reason.Connection(s["connection"]), t["source_table"],
                                                 reason.Options(options)), s["type"], t):
-                print(reason.plain(line), flush=True)
+                printed(reason.plain(line))
         except Exception as e:  # a driver may quote the connection in its message
             failed = 1
             line = isinstance(e, KeyError) and reason.missing_value(e, name, t["source_table"])
             line = reason.plain(reason.scrub(values, line)) if line else reason.reason_line(
                 values, e, "reading the source", t["source_table"], name, keyless=not t["key"])
-            print(reason.plain(t["source_table"]) + ": failed: " + line, flush=True)
+            printed(reason.plain(t["source_table"]) + ": failed: " + line)
     return failed
 
 
@@ -275,7 +285,7 @@ def arriving(batches, type, t):
             unique = None
         if unique is False:
             raise Exception(stage.TWICE.format(", ".join(map(target.quote, t["key"]))))
-    yield (f"{t['source_table']}: {rows:,} rows in {count:,} batch{'es' if count > 1 else ''}"
+    yield (f"{t['source_table']}: {rows:,} row{'' if rows == 1 else 's'} in {count:,} batch{'' if count == 1 else 'es'}"
            + (f", the largest of {largest / 2**20:,.0f} MB; " if largest >= 2**20 else "; ")
            + (f"the key ({', '.join(t['key'])}) is " + ("unique" if unique else "not checked, its type only the target "
                                                         "compares") if t["key"] else "no key"))

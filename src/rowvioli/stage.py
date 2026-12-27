@@ -355,9 +355,14 @@ def stream(batches, connector_type, key=None):
                 raise odd(b, connector_type)
             keys = b.select(key) if key and set(key) <= set(b.schema.names) else None  # else named() says it
             if keys is not None and b.num_rows and previous is not None and keys.equals(previous):
-                raise Exception(f'connector "{connector_type}" delivered the same {b.num_rows:,} rows twice in a row: '
-                                "the source answers the next page with the page before, or the connector asks for it "
-                                "again")
+                # pages that lack the key are alike too, and a table with a null in it fails in any case
+                if empty := [k for k in dict.fromkeys(key) if keys.column(k).null_count]:
+                    raise Exception(f"the key column {empty[0]} is null in rows of the source or missing from its data, "
+                                    "where it may be named otherwise, also in case")
+                raise Exception(f'connector "{connector_type}" delivered {b.num_rows:,} row{"s"[:b.num_rows > 1]} with '
+                                "the same keys twice in a row: the source answers the next page with the page before, the "
+                                f"connector asks for it again, or the key ({', '.join(map(quote, key))}) does not "
+                                "identify a row")
             yield b
             previous = keys
     return pa.RecordBatchReader.from_batches(first.schema, checked())

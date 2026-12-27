@@ -34,7 +34,7 @@ readings: 910 rows in 10 batches; the key (station, time) is unique
 customers: failed: a key combination of ("name") occurs twice in the source: make it unique there, or give the table a key that identifies a row
 ```
 
-A column that is `null in every row` may be one the source names otherwise. What only the target knows, `read` does not see: whether the rows fit the mirror that is there, `max_delete_share`, a type or a name the target refuses (a struct, a column `_op`, what `rowvioli:type` names), and two keys that are equal only there (`1.0` and `1` as `numeric`). What a connector prints is shown here, also a secret it prints; a run drops it. It reads whole tables, so a large one takes as long as its run, and keeps the columns of its key in memory.
+A column that is `null in every row` may be one the source names otherwise. What only the target knows, `read` does not see: whether the rows fit the mirror that is there, `max_delete_share`, a type or a name the target refuses (a struct, a column `_op`, what `rowvioli:type` names), and two keys that are equal only there (`1.0` and `1` as `numeric`). What a connector prints is shown here, also a secret it prints; a run drops it. It reads whole tables, so a large one takes as long as its run; `max_seconds` does not end it, Ctrl+C does. It keeps the columns of its key in memory.
 
 Naming something means "this, now". `run` without a name means "whatever is due". `run` takes `--slots` too.
 

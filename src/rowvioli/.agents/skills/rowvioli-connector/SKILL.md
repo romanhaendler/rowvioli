@@ -74,7 +74,7 @@ def flat(row):  # nested fields as columns of their own
 def get(client, path, params):
     while True:
         response = client.get(path, params=params)
-        if response.status_code == 429:  # asked to wait; max_seconds of the table bounds the run
+        if response.status_code == 429:  # asked to wait; max_seconds of the table bounds a run, not `rowvioli read`
             time.sleep(int(response.headers.get("Retry-After", 5)))
             continue
         if response.status_code != 200:  # an error's body can look like an empty page
@@ -103,19 +103,19 @@ A database gives tuples: `batch([dict(zip(names, row)) for row in cursor.fetchma
 
 A failed run is harmless: the mirror stays as it was and the next run tries again. Wrong rows are not. So whatever is not as the documentation says, raise.
 
-- **Make every batch with `batch(rows, schema, left_out)`**, not with Arrow's `from_pylist` or `pa.array`: those fill a missing field with null, make 12 of 12.5 and cut times, without a word. `batch` raises. A null always passes; `left_out` is only for a field that is missing from a row, and one named there is never noticed when the source renames it. `batch` takes text for a date, a timestamp and a decimal, and seconds since 1970 for `pa.timestamp("s", tz="UTC")` (milliseconds for `"ms"`).
+- **Make every batch with `batch(rows, schema, left_out)`**, not with Arrow's `from_pylist` or `pa.array`: those fill a missing field with null, make 12 of 12.5 and cut times, without a word. `batch` raises. A null always passes; `left_out` is only for a field that is missing from a row, and one named there is never noticed when the source renames it. `batch` takes text for a date, a timestamp and a decimal, and seconds since 1970 for `pa.timestamp("s", tz="UTC")` (milliseconds for `"ms"`). A time without a zone counts as UTC in a column with one: where the source writes local time, give it its zone first (`.replace(tzinfo=ZoneInfo(...))`).
 - **What you translate needs an else that raises**: `{"Y": True, "N": False}[value]`, not `value == "Y"`, which makes false of a value nobody knew.
 - **Money is `pa.decimal128(p, s)`**, not a float.
 - **Check the status of every answer** before its body, and end only where the documentation says the pages end. Where an answer says how many rows there are (`total`), count yours, and raise after the last page if you have fewer than its `total`. (More is no fault: rows can go while you read, and the key finds one that came twice.)
 - **Yield one batch per page, or 10,000 rows, not the whole table**, and at least one, empty with the schema when there are no rows.
 - **The source's own words stay out of your errors**, and so do a row's values and the connection's: name the table, the column, the status. Raise a plain `Exception`: the text of a `ValueError` is withheld.
-- **Leave to the run what it does**: it refuses a key that is null or double, a source that answers with the same page again, a table that is suddenly empty or half gone. Read the source once, not twice to compare, and do not collect the keys.
+- **Leave to the run what it does**: it refuses a key that is null or double, a source that answers with the same page again (these for a table with a key; without one, compare a page with the one before yourself), a table that is suddenly empty or half gone. Read the source once, not twice to compare, and do not collect the keys.
 
 Beside `read`, a module may have `tables(connection)`, which returns `{"orders": ["id"], "notes": None}` (each table with its key) for `rowvioli list`; write it where the source has a catalog.
 
 ## 4. Try it
 
-`rowvioli read` reads each table of the definition to its end as a run does and says what would arrive: rows, columns, types, nulls, whether the key holds. It writes nothing and needs no target. Install the package again after each change.
+`rowvioli read` reads each table of the definition to its end as a run does and says what would arrive: rows, columns, types, nulls, whether the key holds. It writes nothing and needs no target. `max_seconds` does not end it: where it goes on and on, the source does not page; stop it with Ctrl+C. Install the package again after each change.
 
 ```sh
 uv pip install --reinstall ./connector      # beside rowvioli; as a tool: uv tool install rowvioli --with ./connector
