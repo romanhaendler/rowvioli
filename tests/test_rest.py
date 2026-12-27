@@ -256,7 +256,7 @@ LAST = ('select _op, "column", mirror, was, "by" from _rowvioli.columns__log whe
         '_rowvioli.runs) order by "column"')
 
 
-def test_F1_a_column_left_out_of_columns_leaves_the_mirror_and_one_absent_from_every_row_is_empty(api):
+def test_F1_a_column_left_out_of_columns_leaves_the_mirror_and_one_in_no_object_fails_the_run(api):
     load(api, 'a = { key = ["station"], path = "/readings", columns = { station = "text", n = "int8" } }')
     api.target("update _rowvioli.tables set requested_at = now()")
     r, _ = load(api, 'a = { key = ["station"], path = "/readings", columns = { station = "text" } }')
@@ -269,9 +269,18 @@ def test_F1_a_column_left_out_of_columns_leaves_the_mirror_and_one_absent_from_e
     log_replays(api, "raw_weather.a")
     api.target("update _rowvioli.tables set requested_at = now()")
     r, _ = load(api, 'a = { key = ["station"], path = "/renamed", columns = { station = "text", n = "int8" } }')
-    assert r.returncode == 0, r.stdout
-    assert api.target("select station, n from raw_weather.a order by 1") == [("a", None), ("b", None)]
-    log_replays(api, "raw_weather.a")
+    assert r.returncode == 1 and reason(api) == ("a: column n is in no object that /renamed answered; correct its name "
+                                                 "under columns, or take it out")
+    assert api.target("select station from raw_weather.a") == [("a",)]  # as it was
+
+
+def test_a_column_that_one_page_of_several_has_is_null_in_the_others(api):
+    READINGS[1][0]["rare"] = 5
+    try:
+        r, _ = load(api, 'a = { key = ["station"], path = "/readings", page = "page", columns = { station = "text", rare = "int8" } }')
+    finally:
+        del READINGS[1][0]["rare"]
+    assert r.returncode == 0 and api.target("select rare from raw_weather.a order by station") == [(None,), (5,), (None,)]
 
 
 def test_a_column_a_person_added_to_the_mirror_is_not_taken_for_one_left_out_of_columns_and_stops_the_run(api):

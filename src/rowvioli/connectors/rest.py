@@ -3,7 +3,7 @@ option `path` is appended to `url`, `columns` names every column with a type (te
 timestamptz) and `page` names a query parameter that counts from 1 until a page comes back empty; a page equal to the one
 before fails the run. Each response is a JSON array of flat objects and becomes one batch; with the option `rows` the
 array sits in a field of a JSON object instead, `rows = "data"` or `rows = "result.items"` (names joined by dots), and a
-page ends the paging when the array in the field is empty."""
+page ends the paging when the array in the field is empty. A column that no object of the whole read has fails the run."""
 from urllib.parse import urlsplit
 
 import httpx
@@ -34,7 +34,7 @@ def read(connection, table, options):
     if not connection.get("token", "").isascii():  # httpx's own error would show the character
         raise Exception(f"{table}: the token holds a character outside ASCII")
     headers = {"Authorization": f"Bearer {connection['token']}"} if connection.get("token") else {}
-    path, paged, page, previous = options["path"], "page" in options, 1, None
+    path, paged, page, previous, nowhere = options["path"], "page" in options, 1, None, list(columns)
     address, shown = connection["url"] + path, urlsplit(path).path  # a query string may hold a secret
     try:  # Python's ValueError, `Port out of range 0-65535`, a reason would withhold as a value's
         here = (u := urlsplit(connection["url"])).scheme, u.hostname, u.port
@@ -63,11 +63,12 @@ def read(connection, table, options):
             if paged and not rows:
                 if page == 1:  # an empty table still needs its columns
                     yield pa.RecordBatch.from_pylist([], schema=schema)
-                return
+                break
             if rows == previous:  # an API that ignores the page would otherwise be asked until max_seconds
                 raise Exception(f"{table}: {shown} answered page {page} like page {page - 1}, so it does not page")
             previous = rows
-            arrays = []  # a column absent from every row is empty, as an API that leaves out null fields means it
+            nowhere = [name for name in nowhere if not any(name in r for r in rows)]
+            arrays = []  # a column absent from a row is null, as an API that leaves out null fields means it
             for field in schema:
                 try:
                     arrays.append(column(rows, field, left_out=True))
@@ -76,5 +77,8 @@ def read(connection, table, options):
                                     "the value at the source, or its type under columns") from None
             yield pa.RecordBatch.from_arrays(arrays, schema=schema)
             if not paged:
-                return
+                break
             page += 1
+    if nowhere and previous:  # misspelt, or renamed by the source: the mirror's values would become null in one run
+        raise Exception(f"{table}: column {nowhere[0]} is in no object that {shown} answered; correct its name under "
+                        "columns, or take it out")
