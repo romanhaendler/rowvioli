@@ -400,6 +400,31 @@ def test_a_share_of_a_total_costs_no_square(shop):
     assert time.monotonic() - start < 15
 
 
+def test_two_columns_of_one_name_are_not_told_apart(shop):
+    """The last of them was taken for both, and a row that had no part was proven to have one."""
+    shop.manifest["nodes"]["d"] = node("test", "pairs", "select a.id, b.id from raw_shop.orders a join raw_shop.orders b on a.customer_id = b.customer_id")
+    answer = shop.why("pairs")
+    assert {r["proven"] for r in answer["rows"]} == {False} and {r["made_of"] is None for r in answer["rows"]} == {True}
+    assert "two columns of one name" in answer["notes"][0]
+
+
+def test_a_timeout_blames_no_row_that_did_nothing(shop):
+    shop.source("insert into orders values (20, 3, 100, 'EUR', 'paid'), (21, 3, 10, 'EUR', 'paid')")
+    shop.load()
+    start = moment(shop)
+    shop.source("update orders set amount = 101 where id = 20; update orders set status = 'PAID' where id = 21")
+    shop.load()
+    # slow only over what never was: the second changed and the first not
+    shop.target("""create view marts.odd_state as select sum(amount) + case when bool_or(id = 20 and amount = 100) and bool_or(status = 'PAID')
+        then length(pg_sleep(4)::text) else 0 end s from raw_shop.orders where id >= 20""")
+    [change] = shop.why("marts.odd_state", since=start)["changes"]
+    with psycopg.connect(shop.target_url, autocommit=True) as conn:
+        conn.execute("set statement_timeout = '2s'")
+        answer = why(conn, "marts.odd_state", since=start)
+    assert [r["key"]["id"] for r in change["by"][0]["rows"]] == [20]
+    assert not any("alone" in r for r in answer["changes"][0]["by"][0]["rows"]) and "which of the 2 changed rows did it" in answer["notes"][-1]
+
+
 def test_each_row_that_is_touched_counts_once(shop):
     with psycopg.connect(shop.target_url) as conn:
         [revenue] = [t for t in touches(conn, "raw_shop.customers", {"country": "DE"}, shop.manifest)["touches"]
@@ -586,6 +611,9 @@ SHAPES = {
 "offset of distinct on": "select distinct on (customer_id) customer_id c, id from base.orders order by 1, 2 offset 1",
 "left of in": "select id from base.customers where (select max(customer_id) from base.orders) in (select id from base.customers)",
 "one name inside and out": "select o.c, max(x.t) t from (select x.customer_id c from base.orders x left join base.customers y on y.id = x.customer_id) o cross join (select sum(amount) t from base.orders) x group by 1",
+"subquery as a column": "select id, (select max(id) from base.orders) m from base.customers",
+"subquery as the only column": "select distinct (select max(amount) from base.orders where id < 9) from base.customers",
+"subquery as a column in an aggregate": "select customer_id, (select max(id) from base.customers) m, count(*) from base.orders group by 1",
 "distinct limit of groups": "select distinct customer_id % 2 k, count(*) > 5 n from base.orders group by customer_id order by 1 nulls last, 2 limit 2",
 "array of": "select c.id, array_to_string(array(select o.id from base.orders o where o.customer_id = c.id order by 1), ',') a from base.customers c",
 "jsonb_agg": "select jsonb_agg(amount order by id)::text from base.orders where customer_id = 3",

@@ -73,15 +73,18 @@ def asked(connection, manifest):
         if hasattr(cursor, "row_factory"):  # psycopg's: dicts would lose columns of one name
             from psycopg.rows import tuple_row
             cursor.row_factory = tuple_row
-        def ask(query):
+        def execute(query, fetch=False):
             start = time.monotonic()
             try:
                 cursor.execute(query)
-                return cursor.fetchall()
+                return cursor.fetchall() if fetch else None  # ADBC raises some errors only here
             except Exception as e:
                 # a cancel, which is Ctrl+C under ADBC, and a timeout are one SQLSTATE; a timeout takes its time
                 e.canceled = getattr(e, "sqlstate", None) == "57014" and not 0 < limit <= time.monotonic() - start + 0.05
                 raise
+
+        def ask(query):
+            return execute(query, fetch=True)
         # one snapshot for all, so that the makers are those of the row; fails in a transaction that asked something
         cursor.execute("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         try:
@@ -93,7 +96,7 @@ def asked(connection, manifest):
             cursor.execute("SET LOCAL standard_conforming_strings = on")
             cursor.execute("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")
             limit = cursor.fetchone()[0] / 1000
-            yield Question(ask, cursor.execute, manifest)
+            yield Question(ask, execute, manifest)
         except RecursionError:
             raise Unknown("the SQL is nested too deeply to be followed") from None
         finally:
@@ -626,8 +629,12 @@ class Question:
         def together(moved):
             """The rows asked for when, of this publish, only the rows `moved` had come. None where the SQL does not run
             over that, which never was: two rows may be the current one."""
-            with contextlib.suppress(Refused), self.tried():
-                return self.rows(self.state(before_it, moved, moment))
+            try:
+                with self.tried():
+                    return self.rows(self.state(before_it, moved, moment))
+            except Refused as e:
+                if e.late:
+                    raise
 
         def listing(among):
             """([(table, place, row)] of the changed rows, how many there are by table); `among` the makers, as SQL."""
@@ -644,31 +651,45 @@ class Question:
             absence counted is no maker (NOT EXISTS)."""
             among = {n: " UNION ALL ".join(self.places_of(n, self.state(m)) for m in (before_it, moment))
                      for n in runs if any(u.table.name == n for u in self.uses or ())}
-            with contextlib.suppress(Refused), self.tried():
-                if among and together(among) == after:
-                    return listing(among)
+            try:
+                with self.tried():
+                    if among and together(among) == after:
+                        return listing(among)
+            except Refused as e:
+                if e.late:
+                    raise
+
+        def causes(listed, counts):
+            """Of the listing of all changed rows what can be told to have done it."""
+            if (total := sum(counts.values())) > SHOWN:
+                if some := of_makers():
+                    listed, counts = some
+                else:
+                    self.notes.append(f"which of the {total:,} changed rows did it at {moment} is not known: it is none of the "
+                                      "makers, as with NOT EXISTS")
+            # which of them did it: each alone, on what was before; and those that did, together, must give what came after
+            if len(listed) == sum(counts.values()) > 1:
+                did = []
+                for one in listed:
+                    alone = together(places([one]))
+                    if alone is not None:
+                        one[2]["alone"] = [loads(r) for r in sorted(alone - before)]
+                    if alone != before:
+                        did.append(one)
+                if did and (len(did) == len(listed) or together(places(did)) == after):
+                    listed, counts = did, {n: sum(leaf == n for leaf, _, _ in did) for n in runs}
+                elif not did and (some := of_makers()):  # none alone, as with a threshold
+                    listed, counts = some
+                if len(listed) == 1:
+                    listed[0][2].pop("alone", None)  # what came after says it
+            return listed, counts
         listed, counts = listing(None)
-        if (total := sum(counts.values())) > SHOWN:
-            if some := of_makers():
-                listed, counts = some
-            else:
-                self.notes.append(f"which of the {total:,} changed rows did it at {moment} is not known: it is none of the "
-                                  "makers, as with NOT EXISTS")
-        # which of them did it: each alone, on what was before; and those that did, together, must give what came after
-        if len(listed) == sum(counts.values()) > 1:
-            did = []
-            for one in listed:
-                alone = together(places([one]))
-                if alone is not None:
-                    one[2]["alone"] = [loads(r) for r in sorted(alone - before)]
-                if alone != before:
-                    did.append(one)
-            if did and (len(did) == len(listed) or together(places(did)) == after):
-                listed, counts = did, {n: sum(leaf == n for leaf, _, _ in did) for n in runs}
-            elif not did and (some := of_makers()):  # none alone, as with a threshold
-                listed, counts = some
-            if len(listed) == 1:
-                listed[0][2].pop("alone", None)  # what came after says it
+        try:
+            listed, counts = causes(listed, counts)
+        except Refused as e:  # the time ran out: then any of them may be it
+            for _, _, row in listed:
+                row.pop("alone", None)
+            self.notes.append(f"which of the {sum(counts.values()):,} changed rows did it at {moment} is not known: {e}")
         return {"at": moment, "before": [loads(r) for r in sorted(before - after)],
                 "after": [loads(r) for r in sorted(after - before)],
                 "by": [{"table": n, "run": run, "count": counts[n], "rows": [row for leaf, _, row in listed if leaf == n]}
@@ -712,6 +733,8 @@ def unnamed(q):
 def figured(e):
     """The name Postgres figures for an expression (FigureColname in its parser), None for ?column?."""
     if isinstance(e, exp.Column):
+        return e.name
+    if isinstance(e, exp.Dot):  # a field of a composite, (address).city
         return e.name
     if isinstance(e, exp.Paren):
         return figured(e.this)

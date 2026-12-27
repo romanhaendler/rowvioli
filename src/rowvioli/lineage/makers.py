@@ -128,6 +128,15 @@ def aliased(expression, text):
     return exp.alias_(expression, name(text))
 
 
+def value(e):
+    """A column of a SELECT without its name, which a subquery has as its own."""
+    if isinstance(e, exp.Subquery):
+        e = e.copy()
+        e.set("alias", None)
+        return e
+    return e.unalias()
+
+
 def record(expressions):
     """The expressions as one value: two nulls in it are equal, and a hash join takes it (Postgres 14)."""
     # the cast, as Postgres compares two bare ROW(...) field by field, where a null equals nothing
@@ -159,6 +168,8 @@ class Follow:
         of `q`."""
         if self.use not in q.meta.get("uses", (self.use,)):
             return None
+        if len(set(every := named(q))) < len(every):  # the columns are told apart by their names
+            raise Unsupported("two columns of one name")
         if isinstance(q, exp.Subquery) and not q.alias:
             return self.query(q.this, ctes, known, need)
         if with_ := q.args.get("with_"):
@@ -227,7 +238,7 @@ class Follow:
         for plus, side in sides:
             a, last = self.fresh("u"), side.unnest() if isinstance(side, exp.Subquery) else side
             # a bare NULL is a text once it is inside a subquery
-            nulls = [isinstance(e.unalias(), exp.Null) for e in last.expressions] if isinstance(last, exp.Select) else []
+            nulls = [isinstance(value(e), exp.Null) for e in last.expressions] if isinstance(last, exp.Select) else []
             out.append(exp.select(
                 *[aliased(null(n).subquery() if is_null else column(a, o), n) for n, o, is_null in zip(
                     named(q), named(side), nulls or [False] * len(named(q))) if n in need], column(a, PLACE)).from_(
@@ -285,12 +296,12 @@ class Follow:
         elif q.args.get("offset"):  # what it skips counts too
             shared = [[]]
         elif limited:  # as text: both sides compute it of the same row, and json has no equality
-            row = text([e.unalias() for e in q.expressions])
+            row = text([value(e) for e in q.expressions])
             shared = [[(row, row)]]
         else:
             shared = None
 
-        given = {e.alias_or_name: e.unalias() for e in q.expressions}
+        given = {e.alias_or_name: value(e) for e in q.expressions}
         if shared is None:
             wanted = [aliased(e.copy(), n) for n, e in given.items() if n in need]
             out = []
@@ -351,7 +362,7 @@ class Follow:
         d, s, p, k = (self.fresh(x) for x in "dspk")
         names = [e.alias for e in plain.expressions]
         plain = plain.select(aliased(text(on), k), copy=False)
-        plain = plain.distinct(text([e.unalias() for e in plain.expressions]))
+        plain = plain.distinct(text([value(e) for e in plain.expressions]))
         part = exp.select(aliased(text([column(p, c) for c in columns]), k), column(p, PLACE)).distinct().from_(part.subquery(name(p)))
         return exp.select(*[column(d, n) for n in names], column(s, PLACE)).from_(plain.subquery(name(d))).join(
             part.subquery(name(s)), on=exp.EQ(this=column(d, k), expression=column(s, k)))
@@ -572,7 +583,7 @@ def named(q):
 
 def at(q, e):
     """An expression of GROUP BY or DISTINCT ON, a number being the column of that place."""
-    return q.expressions[int(e.name) - 1].unalias() if isinstance(e, exp.Literal) and e.is_int else e.unalias()
+    return value(q.expressions[int(e.name) - 1]) if isinstance(e, exp.Literal) and e.is_int else value(e)
 
 
 def sets(group):
@@ -650,7 +661,7 @@ def split(q, aggregates):
         group.set("expressions", [at(q, e).copy() for e in q.args["group"].expressions])
     for k in ("from_", "joins", "laterals", "where", "group", "having"):
         outer.set(k, None)
-    outer.set("expressions", [aliased(e.unalias().transform(moved), e.alias_or_name) for e in outer.expressions])
+    outer.set("expressions", [aliased(value(e).transform(moved), e.alias_or_name) for e in outer.expressions])
     for k in ("order", "windows", "distinct"):
         if isinstance(node := outer.args.get(k), list):
             outer.set(k, [n.transform(moved) for n in node])
