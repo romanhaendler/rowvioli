@@ -31,6 +31,7 @@ Only the last is a flaw. A connector is *clean* when it has none and the healthy
 | 8 | the same | and one more sentence in the skill: count against `total` | 3 | 3 |
 | 9 | in passing, the GraphQL API | 0.11.1 | 3 | 0 |
 | 10 | the same | the final state, nothing changed for this API | 3 | 3 |
+| 11 | in passing, the helpdesk API | the final state, its sentence on `total` made more exact | 3 | 3 |
 
 - **Round 2**: two published nulls for a renamed field and `12` for `12.5`; two read the same page without end.
 - **Round 3**: one connector named a table otherwise than asked (`lab results`); its data were right.
@@ -44,5 +45,5 @@ Only the last is a flaw. A connector is *clean* when it has none and the healthy
 
 - The samples are small: a round of three says "this happens", not how often.
 - The orders API resembles the skill's example, so rounds 3 and 5 flatter it there. Rounds 7 and 10 are the honest figures for an API the texts do not know.
-- The sentence of round 8 was written after the fault of round 7 was seen. Round 10 is the test of it with another API. After it the sentence was made more exact (only fewer rows than `total` are a fault), which no agent has tried.
+- The sentence of round 8 was written after the fault of round 7 was seen. Round 10 is the test of it with another API. After it the sentence was made more exact (only fewer rows than `total` are a fault). Round 11 tried that with the helpdesk API, which the sentence was first written for: all 28 cases under faults were right or stopped, three times.
 - The agents were all of one maker.
