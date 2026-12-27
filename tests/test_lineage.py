@@ -172,7 +172,7 @@ def test_the_command_answers_a_person_and_a_program(shop):
     assert "id=12 note=null\n" in shop.run("why", "marts.none", "id=12", "--null", "note").stdout
     for args, says in [(["nothing"], "nothing is no table or view"), (["revenue", "land=DE"], "has no column land"),
                        (["revenue", "DE"], "say which row as column=value"), (["revenue", "--manifest", "x"], "x: No such file"),
-                       (["raw_shop.orders", "id=x"], "the target: invalid input syntax for type integer: \"x\"\n")]:
+                       (["raw_shop.orders", "id=x"], "the question about raw_shop.orders does not run: invalid input syntax for type integer: \"x\"\n")]:
         r = shop.run("why", *args)
         assert r.returncode == 1 and says in r.stderr and "Traceback" not in r.stderr, r.stderr
 
@@ -363,6 +363,7 @@ def test_what_is_known_crosses_only_the_joins_that_let_it():
     assert known("a cross join c left join b on a.x = b.y and c.z = b.y where a.x = 5") == {**a, **b}
     assert known("a left join b on a.x = b.y where a.x is null") == {"a": {"x": "NULL"}}
     assert known("a join b on a.x = b.y or a.x = 1 where a.x = 5") == a
+    assert known("((a join b on a.x = b.y) left join c on b.y = c.z) where a.x = 5") == {**a, **b, **c}  # as in a view
 
 
 def test_a_model_whose_sql_only_adds_to_it_says_how_to_get_the_whole(shop):
@@ -379,9 +380,61 @@ def test_a_statement_timeout_is_waited_for_once(shop):
     with psycopg.connect(shop.target_url, autocommit=True) as conn:
         conn.execute("set statement_timeout = '1s'")
         start = time.monotonic()
-        with pytest.raises(psycopg.errors.QueryCanceled):
+        with pytest.raises(Unknown, match="does not run: canceling statement due to statement timeout"):
             why(conn, "marts.slow", {"id": 10})
         assert time.monotonic() - start < 10
+
+
+def test_a_share_of_a_total_costs_no_square(shop):
+    """Every row of the table is a maker of every share: joined as they come, 20,000 rows were 20 million pairs."""
+    shop.target("""create table marts.big(id int primary key, c int, a int); insert into marts.big select g, g % 20, g % 97 from generate_series(1, 20000) g;
+        create view marts.share as select c, sum(a) / (select sum(a) from marts.big)::numeric s from marts.big group by c;
+        create view marts.share2 as select c, sum(a::numeric / t) s from (select c, a, sum(a) over () t from marts.big) x group by c;
+        create view marts.share3 as select c, sum(a) / max(t)::numeric s from marts.big cross join (select sum(a) t from marts.big) x group by c""")
+    start = time.monotonic()
+    for view in ("share", "share2", "share3"):
+        [row] = shop.why(f"marts.{view}", {"c": 3})["rows"]
+        assert row["proven"] and row["made_of"][0]["count"] == 20000
+    assert time.monotonic() - start < 15
+
+
+def test_each_row_that_is_touched_counts_once(shop):
+    with psycopg.connect(shop.target_url) as conn:
+        [revenue] = [t for t in touches(conn, "raw_shop.customers", {"country": "DE"}, shop.manifest)["touches"]
+                     if t["relation"] == "marts.revenue"]
+    assert revenue["count"] == len(revenue["rows"]) == 1
+
+
+def test_a_past_in_which_the_sql_fails_loses_no_answer(shop):
+    shop.target("""create view marts.one as select c.id, (select amount from raw_shop.orders o where o.customer_id = c.id and o.status = 'current') a
+          from raw_shop.customers c;
+        create view marts.ratio as select 1000 / (select sum(amount) from raw_shop.orders where id = 10) r""")
+    shop.source("update orders set customer_id = 3, status = case id when 10 then 'current' else 'old' end where id in (10, 11)")
+    shop.load()
+    start = moment(shop)
+    # each alone gives two current rows or none, which never was
+    shop.source("update orders set status = case id when 11 then 'current' else 'old' end where id in (10, 11)")
+    shop.load()
+    [change] = shop.why("marts.one", {"id": 3}, since=start)["changes"]
+    assert change["by"][0]["count"] == 2 and any("alone" not in r for r in change["by"][0]["rows"])
+    shop.source("update orders set amount = 0 where id = 10")
+    shop.load()
+    shop.source("update orders set amount = 50 where id = 10")
+    shop.load()
+    answer = shop.why("marts.ratio", since=start)
+    assert answer["rows"][0]["row"]["r"] == 20 and answer["rows"][0]["proven"]
+    assert "the SQL does not run: division by zero" in answer["notes"][-1]
+
+
+def test_a_threshold_that_two_rows_crossed_together_names_makers_only(shop):
+    shop.source("insert into orders values (20, 3, 10, 'EUR', 'paid'), (21, 3, 10, 'EUR', 'paid'), (22, 1, 10, 'EUR', 'paid')")
+    shop.load()
+    shop.target("create view marts.large as select customer_id c, sum(amount) > 50 as large from raw_shop.orders where id >= 20 group by 1")
+    start = moment(shop)
+    shop.source("update orders set amount = 30 where id >= 20")
+    shop.load()
+    [change] = shop.why("marts.large", {"c": 3}, since=start)["changes"]
+    assert sorted(r["key"]["id"] for r in change["by"][0]["rows"]) == [20, 21]
 
 
 def test_the_past_begins_where_the_change_log_is_whole(shop):
@@ -502,6 +555,19 @@ SHAPES = {
 "offset": "select id, amount from base.orders order by amount nulls last, id limit 2 offset 3",
 "offset of union": "select id from base.customers union select customer_id from base.orders order by id nulls last limit 2 offset 1",
 "is not null": "select customer_id, sum(amount) s from (select customer_id, amount from base.orders where customer_id is not null) o group by 1",
+"share by scalar": "select customer_id c, sum(amount) / (select sum(amount) from base.orders) s from base.orders group by 1",
+"share by window": "select customer_id c, sum(amount / t) s from (select customer_id, amount, sum(amount) over () t from base.orders) x group by 1",
+"share by join": "select customer_id c, sum(amount) / max(t) s from base.orders cross join (select sum(amount) t from base.orders) x group by 1",
+"share by left join": "select o.customer_id c, max(s) s from base.orders o left join (select customer_id, sum(amount) s from base.orders where amount > 20 group by 1) x on x.customer_id = o.customer_id group by 1",
+"left join of nulls": "select o.customer_id c, count(x.id) n from base.orders o left join (select null::int id from base.customers) x on o.amount > 30 group by 1",
+"layer read twice": "with a as (select id, customer_id c, amount v from base.orders), b as (select c, sum(v) v from a group by c), a1 as (select a.c, a.v + b.v v from a left join b on a.c = b.c) select a1.c, sum(a1.v + b.v) v from a1 join b on a1.c = b.c group by 1",
+"with inside with": "with t as (select customer_id c, amount a from base.orders) select * from (with t as (select c, count(*) n from t group by c) select * from t) x",
+"with inside with, window": "with t as (select customer_id c, amount a from base.orders), u as (with t as (select c, a, sum(a) over (partition by c) n from t), v as (select * from t) select * from v) select u.c, u.n, t.a from u join t on t.c = u.c",
+"offset of groups": "select customer_id c, sum(amount) s from base.orders where customer_id is not null group by 1 order by 1 limit 2 offset 1",
+"offset of windows": "select id, sum(amount) over (partition by customer_id) s from base.orders order by id limit 3 offset 2",
+"offset of distinct on": "select distinct on (customer_id) customer_id c, id from base.orders order by 1, 2 offset 1",
+"left of in": "select id from base.customers where (select max(customer_id) from base.orders) in (select id from base.customers)",
+"one name inside and out": "select o.c, max(x.t) t from (select x.customer_id c from base.orders x left join base.customers y on y.id = x.customer_id) o cross join (select sum(amount) t from base.orders) x group by 1",
 "distinct limit of groups": "select distinct customer_id % 2 k, count(*) > 5 n from base.orders group by customer_id order by 1 nulls last, 2 limit 2",
 "array of": "select c.id, array_to_string(array(select o.id from base.orders o where o.customer_id = c.id order by 1), ',') a from base.customers c",
 "jsonb_agg": "select jsonb_agg(amount order by id)::text from base.orders where customer_id = 3",

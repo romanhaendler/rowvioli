@@ -315,7 +315,11 @@ class Question:
         self.cond = "WHERE " + " AND ".join(
             f"z.{quote(c)} " + ("IS NULL" if v is None else f"= {literal(v)}") for c, v in where.items()) if where else ""
         self.columns, self.where = columns, where
-        now = sorted(self.rows(limit=ROWS + 1))
+        try:
+            with self.tried():
+                now = sorted(self.rows(limit=ROWS + 1))
+        except Refused as e:
+            raise Unknown(f"the question about {relation} does not run: {e}") from None
         if len(now) > ROWS:
             raise Unknown(f"more than {ROWS} rows of {relation} match: pick with column=value, the first is {now[0]}")
         self.uses = self.followed(where) if now or since is not None else []
@@ -388,32 +392,37 @@ class Question:
         return parse_one(self.place(table.name), read="postgres")
 
     def proof(self, row):
+        found = [(u, f"SELECT {PLACE} FROM ({self.found(u)}) f WHERE row = {literal(row)} AND {PLACE} IS NOT NULL") for u in self.uses]
+        by_use, by_leaf = {}, {}
+        if found:
+            made = ", ".join(f"_made{u.number} AS MATERIALIZED ({sql})" for u, sql in found)
+            each = " UNION ALL ".join(f"SELECT {u.number} AS use, {literal(u.table.name)} AS leaf, {PLACE}::text AS place "
+                                      f"FROM _made{u.number}" for u, _ in found)
+            for use, leaf, place, count in self.ask(
+                    f"WITH {made}, _all AS MATERIALIZED ({each}) SELECT use, leaf, place, count FROM (SELECT *, count(*) OVER "
+                    f"(PARTITION BY use) AS count, row_number() OVER (PARTITION BY use) AS n FROM _all) a WHERE n <= {KEYS} "
+                    "UNION ALL SELECT NULL, leaf, NULL, count(DISTINCT place) FROM _all GROUP BY leaf"):
+                if use is None:
+                    by_leaf[leaf] = count, []
+                else:
+                    by_use.setdefault(use, (leaf, count, []))[2].append(place)
         # the same query, where each use of a table has the makers of that use and no other row; each row on its own,
         # as among the makers of another a missing one would go unseen
-        alone, contents = self.query.copy(), {}
-        followed = {u.number for u in self.uses}
+        alone, contents, sql = self.query.copy(), {}, {u.number: sql for u, sql in found}
         for n, t in enumerate(list(alone.find_all(exp.Table))):
             if t.name in self.leaves:
                 leaf, own = t.name, f"{t.name}#{n}"
                 t.set("this", name(own))
-                contents[own] = f"SELECT * FROM ({self.table(leaf)}) t WHERE " + (
-                    self.among(leaf, f"_made{n}") if n in followed else "false")
-        found = "".join(f"_made{u.number} AS MATERIALIZED (SELECT * FROM ({self.found(u)}) f WHERE row = {literal(row)} "
-                        f"AND {PLACE} IS NOT NULL), " for u in self.uses)
-        places = " UNION ".join(f"SELECT {literal(u.table.name)} AS leaf, {PLACE}::text AS place FROM _made{u.number}"
-                                for u in self.uses) or "SELECT NULL::text AS leaf, NULL::text AS place WHERE false"
-        by_leaf, proven = {}, False
-        for leaf, place, count in self.ask(
-                f"WITH {found} _proof AS MATERIALIZED (SELECT {ROW} AS row FROM ({self.whole(alone, contents)}) z {self.cond}) "
-                f"SELECT DISTINCT NULL, NULL, 0::bigint FROM _proof WHERE row = {literal(row)} UNION ALL "
-                "SELECT leaf, place, count FROM (SELECT leaf, place, count(*) OVER (PARTITION BY leaf) AS count, "
-                f"row_number() OVER (PARTITION BY leaf ORDER BY place) AS n FROM ({places}) p) q WHERE n <= {KEYS}"):
-            if leaf is None:
-                proven = True
-            else:
-                by_leaf.setdefault(leaf, (count, []))[1].append(loads(place))
-        return {"proven": proven, "made_of": [{"table": leaf, "count": count, "rows": rows}
-                                              for leaf, (count, rows) in sorted(by_leaf.items())]}
+                _, count, places = by_use.get(n, (leaf, 0, []))
+                # as constants: of a query's result the planner thinks that it is one row, and computes sums in a loop
+                contents[own] = f"SELECT * FROM ({self.table(leaf)}) t WHERE " + ("false" if not count else self.among(
+                    leaf, f"({sql[n]}) m" if count > len(places) else f"unnest({array(places)}::jsonb[]) AS m({PLACE})"))
+        proven = bool(self.ask(f"SELECT 1 FROM (SELECT {ROW} AS row FROM ({self.whole(alone, contents)}) z {self.cond}) p "
+                               f"WHERE row = {literal(row)} LIMIT 1"))
+        for leaf, _, places in by_use.values():
+            by_leaf[leaf][1].extend(places)
+        return {"proven": proven, "made_of": [{"table": leaf, "count": count, "rows": [
+            loads(place) for place in sorted(set(places))[:KEYS]]} for leaf, (count, places) in sorted(by_leaf.items())]}
 
     # the other way round
 
@@ -456,7 +465,7 @@ class Question:
         return {"table": table, "where": where, "count": count, "touches": out, "notes": self.notes}
 
     def touched_by(self, use):
-        return f"SELECT row FROM ({self.found(use)}) f WHERE {PLACE} IS NOT NULL"
+        return f"SELECT DISTINCT row FROM ({self.found(use)}) f WHERE {PLACE} IS NOT NULL"
 
     def above(self, table):
         """(kind, name, function that gives its start) of what may be made from a table: the models and tests of dbt, and the views."""
@@ -509,7 +518,12 @@ class Question:
                       for n, r in self.logs.items()}
         out, after = [], now
         for moment, before_it in zip(reversed(order), reversed([start, *order[:-1]])):
-            before = self.rows(self.state(before_it), MATCHED + 1)
+            try:
+                with self.tried():
+                    before = self.rows(self.state(before_it), MATCHED + 1)
+            except Refused as e:
+                self.notes.append(f"over the rows before {moment} the SQL does not run: {e}; not looked at further back")
+                break
             if len(before) > MATCHED:
                 self.notes.append(f"more than {MATCHED} rows matched before {moment}: not looked at further back")
                 break
@@ -599,44 +613,55 @@ class Question:
             return {n: "VALUES " + ", ".join(those) for n, those in out.items()}
 
         def together(moved):
-            """The rows asked for when, of this publish, only the rows `moved` had come."""
-            return self.rows(self.state(before_it, moved, moment))
-        listed, counts, moved = [], {}, {}
-        for n in runs:
-            [(count,)] = self.ask(f"SELECT count(*) FROM {self.log(n)} WHERE _loaded_at = {literal(moment)}")
-            rows = None
-            if count > SHOWN and any(u.table.name == n for u in self.uses or ()):
-                those = " UNION ALL ".join(self.places_of(n, self.state(m)) for m in (before_it, moment))
-                with contextlib.suppress(Refused), self.tried():
-                    rows, moved[n] = self.logged(n, moment, f"AND {self.place(n, 'l')} IN ({those})"), those
-            rows = self.logged(n, moment) if rows is None else rows
-            counts[n] = rows[0][4] if rows else 0
-            listed += [(n, row[1], changed(*row[:4])) for row in rows]
-        # one whose absence counted is no maker (NOT EXISTS): then it may be any
-        if moved and together({**places(listed), **moved}) != after:
+            """The rows asked for when, of this publish, only the rows `moved` had come. None where the SQL does not run
+            over that, which never was: two rows may be the current one."""
+            with contextlib.suppress(Refused), self.tried():
+                return self.rows(self.state(before_it, moved, moment))
+
+        def listing(among):
+            """([(table, place, row)] of the changed rows, how many there are by table); `among` the makers, as SQL."""
             listed, counts = [], {}
             for n in runs:
-                rows = self.logged(n, moment)
-                counts[n] = rows[0][4]
-                listed += [(n, row[1], changed(*row[:4])) for row in rows]
-            self.notes.append(f"which of the {sum(counts.values()):,} changed rows did it at {moment} is not known: it is "
-                              "none of the makers, as with NOT EXISTS")
+                if among is None or n in among:
+                    rows = self.logged(n, moment, f"AND {self.place(n, 'l')} IN ({among[n]})" if among else "")
+                    counts[n] = rows[0][4] if rows else 0
+                    listed += [(n, row[1], changed(*row[:4])) for row in rows]
+            return listed, counts
+
+        def of_makers():
+            """The listing of those that are makers before or after, None where that is not all there is to it: one whose
+            absence counted is no maker (NOT EXISTS)."""
+            among = {n: " UNION ALL ".join(self.places_of(n, self.state(m)) for m in (before_it, moment))
+                     for n in runs if any(u.table.name == n for u in self.uses or ())}
+            with contextlib.suppress(Refused), self.tried():
+                if among and together(among) == after:
+                    return listing(among)
+        listed, counts = listing(None)
+        if (total := sum(counts.values())) > SHOWN:
+            if some := of_makers():
+                listed, counts = some
+            else:
+                self.notes.append(f"which of the {total:,} changed rows did it at {moment} is not known: it is none of the "
+                                  "makers, as with NOT EXISTS")
         # which of them did it: each alone, on what was before; and those that did, together, must give what came after
         if len(listed) == sum(counts.values()) > 1:
             did = []
             for one in listed:
                 alone = together(places([one]))
-                one[2]["alone"] = [loads(r) for r in sorted(alone - before)]
+                if alone is not None:
+                    one[2]["alone"] = [loads(r) for r in sorted(alone - before)]
                 if alone != before:
                     did.append(one)
             if did and (len(did) == len(listed) or together(places(did)) == after):
                 listed, counts = did, {n: sum(leaf == n for leaf, _, _ in did) for n in runs}
+            elif not did and (some := of_makers()):  # none alone, as with a threshold
+                listed, counts = some
             if len(listed) == 1:
-                del listed[0][2]["alone"]  # what came after says it
+                listed[0][2].pop("alone", None)  # what came after says it
         return {"at": moment, "before": [loads(r) for r in sorted(before - after)],
                 "after": [loads(r) for r in sorted(after - before)],
                 "by": [{"table": n, "run": run, "count": counts[n], "rows": [row for leaf, _, row in listed if leaf == n]}
-                       for n, run in runs.items() if counts[n]]}
+                       for n, run in runs.items() if counts.get(n)]}
 
     def logged(self, leaf, moment, condition=""):
         """Rows a publish wrote to a change log: what, the place, the row after and before, and how many there are."""
@@ -721,6 +746,11 @@ def quote(text):
 
 def quoted(relation):
     return f"{quote(relation['schema'])}.{quote(relation['name'])}"
+
+
+def array(texts):
+    """The literal of an array of texts."""
+    return literal("{" + ",".join('"' + t.replace("\\", "\\\\").replace('"', '\\"') + '"' for t in texts) + "}")
 
 
 def literal(value):

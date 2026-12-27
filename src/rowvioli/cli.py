@@ -327,6 +327,8 @@ def why_lines(answer):
                 did = {"I": "came", "D": "went"}.get(row["op"]) or both(row["before"], row["after"])
                 alone = row.get("alone")
                 yield f"      {values(row['key'])}: {did}" + (f"; alone it gives {'; '.join(map(values, alone))}" if alone else "")
+            if (more := by["count"] - len(by["rows"])) > 0:
+                yield f"      and {more:,} more"
     for note in answer["notes"]:
         yield f"note: {note}"
 
